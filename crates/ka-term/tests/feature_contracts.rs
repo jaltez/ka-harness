@@ -1073,7 +1073,7 @@ fn theme_files_contract() {
         Some(&Color::Rgb(0x10, 0x20, 0x30))
     );
     apply(None);
-    assert!(tint().is_none(), "default restores Nocturne");
+    assert!(tint().is_none(), "default restores Essence Dark");
 }
 
 /// Emoji shortcodes: a small curated table, `:`-led words only, Tab

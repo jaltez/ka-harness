@@ -1,0 +1,50 @@
+# Essence Light — the paper-and-ink counterpart to the built-in Essence
+# Dark palette. Pick it with `/theme essence-light` or `[tui] theme =
+# "essence-light"`; a file of the same name shadows this built-in.
+[color]
+# surfaces
+bg = "#FBF8F3"
+bg_panel = "#F2EEE8"
+bg_surface = "#FFFFFF"
+bg_code = "#F3EFE9"
+bg_user = "#F9EDE3"
+bg_tool = "#F3EFE9"
+bg_err_tint = "#FCECEE"
+bg_select = "#EBE4F7"
+bg_hover = "#EAE5DD"
+shadow = "#E7E2DC"
+
+# text ramp
+fg = "#201E1C"
+strong = "#11100E"
+ink_dim = "#3C3935"
+meta = "#5D5954"
+faint = "#746F6A"
+chip_fg = "#FBF8F3"
+
+# lines
+border = "#D3CFC8"
+border_focus = "#6A43B0"
+border_quiet = "#E7E2DC"
+rule = "#DDD8D0"
+
+# accent wheel
+accent = "#6A43B0"
+user = "#AE4F0C"
+tool = "#087485"
+think = "#9F337F"
+ok = "#417820"
+warn = "#91680A"
+err = "#B12532"
+link = "#1063AE"
+sel_bg = "#EBE4F7"
+sel_fg = "#11100E"
+
+# markdown roles
+heading = "#6A43B0"
+code_inline = "#AE4F0C"
+code_block = "#201E1C"
+syntax_comment = "#746F6A"
+syntax_keyword = "#6A43B0"
+syntax_string = "#417820"
+syntax_number = "#AE4F0C"

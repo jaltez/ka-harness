@@ -127,7 +127,7 @@ static XTERM_256: [[u8; 3]; 256] = xterm_256();
 /// Below this lightness a color is a surface or a line, not a color
 /// anyone reads: at sixteen colors it becomes the terminal's black.
 /// Every surface and plain border in the palette sits under 0.35 and
-/// the focus border, the darkest color that must stay one, at 0.57.
+/// the focus border, the darkest color that must stay one, at 0.61.
 const DARK: f32 = 0.40;
 
 /// A color in OKLab, a space where the distance between two colors
@@ -164,6 +164,10 @@ impl Lab {
     fn distance_to(self, other: Self) -> f32 {
         (self.l - other.l).powi(2) + (self.a - other.a).powi(2) + (self.b - other.b).powi(2)
     }
+
+    fn chroma(self) -> f32 {
+        (self.a * self.a + self.b * self.b).sqrt()
+    }
 }
 
 static LABS_256: LazyLock<[Lab; 256]> = LazyLock::new(|| XTERM_256.map(Lab::of));
@@ -176,6 +180,29 @@ fn nearest(pool: &[Lab], rgb: [u8; 3]) -> usize {
         .map(|(index, candidate)| (query.distance_to(*candidate), index))
         .min_by(|x, y| x.0.total_cmp(&y.0))
         .map_or(0, |(_, index)| index)
+}
+
+/// The ANSI entries that carry a hue: `Gray` (7) and `White` (15) are
+/// lightness, and Black is the dark threshold.
+const ANSI_CHROMATIC: [usize; 12] = [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14];
+
+/// Above this OKLab chroma a color is a hue, not a neutral.
+const CHROMA_FLOOR: f32 = 0.06;
+
+/// The nearest ANSI color that carries a hue. A pale violet can sit a
+/// hair closer to the terminal's gray than to cyan, but dropping the
+/// hue reads worse than the extra distance.
+fn nearest_chromatic(rgb: [u8; 3]) -> usize {
+    let query = Lab::of(rgb);
+    ANSI_CHROMATIC
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            query
+                .distance_to(LABS_256[*a])
+                .total_cmp(&query.distance_to(LABS_256[*b]))
+        })
+        .unwrap_or(ANSI_CHROMATIC[0])
 }
 
 impl Depth {
@@ -205,8 +232,19 @@ impl Depth {
             _ => return None,
         };
         Some(match self {
-            Self::Sixteen if Lab::of(rgb).l < DARK => 0,
-            Self::Sixteen => nearest(&LABS_256[..16], rgb),
+            Self::Sixteen => {
+                let query = Lab::of(rgb);
+                if query.l < DARK {
+                    0
+                } else {
+                    let index = nearest(&LABS_256[..16], rgb);
+                    if query.chroma() > CHROMA_FLOOR && !ANSI_CHROMATIC.contains(&index) {
+                        nearest_chromatic(rgb)
+                    } else {
+                        index
+                    }
+                }
+            }
             _ => nearest(&LABS_256[..], rgb),
         })
     }
@@ -244,14 +282,14 @@ mod tests {
     }
 
     const ACCENTS: [[u8; 3]; 8] = [
-        [189, 155, 255],
-        [255, 158, 100],
-        [95, 215, 240],
-        [246, 142, 224],
-        [163, 226, 107],
-        [255, 216, 102],
-        [255, 107, 120],
-        [108, 182, 255],
+        [192, 163, 255],
+        [252, 161, 105],
+        [96, 211, 233],
+        [239, 147, 217],
+        [157, 214, 119],
+        [236, 200, 101],
+        [254, 133, 137],
+        [124, 187, 252],
     ];
 
     #[test]
@@ -292,12 +330,12 @@ mod tests {
     fn at_256_no_24_bit_color_leaves_and_accents_stay_apart() {
         // the known answers, so a change in the math shows up as a number
         assert_eq!(
-            Depth::TwoFiftySix.fit(Color::Rgb(189, 155, 255)),
+            Depth::TwoFiftySix.fit(Color::Rgb(192, 163, 255)),
             Color::Indexed(147)
         );
         assert_eq!(
-            Depth::TwoFiftySix.fit(Color::Rgb(255, 107, 120)),
-            Color::Indexed(203)
+            Depth::TwoFiftySix.fit(Color::Rgb(254, 133, 137)),
+            Color::Indexed(210)
         );
         assert_eq!(
             Depth::TwoFiftySix.fit(Color::Rgb(23, 22, 21)),
@@ -319,23 +357,22 @@ mod tests {
     fn at_256_text_stays_as_readable_on_its_surface() {
         // (text, surface) pairs the transcript, composer and panels draw
         for (text, surface) in [
-            ([233, 230, 225], [23, 22, 21]),
-            ([233, 230, 225], [50, 31, 29]),
-            ([233, 230, 225], [56, 30, 25]),
-            ([170, 165, 159], [50, 31, 29]),
-            ([150, 145, 139], [23, 22, 21]),
-            ([253, 252, 250], [43, 38, 54]),
-            ([20, 19, 18], [255, 216, 102]),
-            ([255, 107, 120], [69, 26, 27]),
+            ([227, 224, 220], [23, 22, 21]),
+            ([227, 224, 220], [31, 30, 28]),
+            ([227, 224, 220], [38, 30, 25]),
+            ([167, 162, 156], [31, 30, 28]),
+            ([148, 144, 138], [23, 22, 21]),
+            ([244, 242, 239], [43, 38, 54]),
+            ([20, 19, 18], [236, 200, 101]),
+            ([254, 133, 137], [45, 26, 28]),
         ] {
             let before = contrast(text, surface);
             let after = contrast(
                 shown(Depth::TwoFiftySix, text),
                 shown(Depth::TwoFiftySix, surface),
             );
-            // readable, and close to what it was: the widest loss is the
-            // error text on the error panel, 5.38 to 4.75, because the
-            // palette has no entry near that dark red tint
+            // readable, and close to what it was after fitting both the
+            // text and its surface to the nearest xterm entry
             assert!(
                 after >= 4.5 && after >= before * 0.85,
                 "{text:?} on {surface:?}: {before:.2} before, {after:.2} after"
@@ -347,10 +384,10 @@ mod tests {
     fn at_sixteen_tinted_surfaces_are_black_and_accents_stay_colors() {
         // the selection and hover fills and the error tint, which would land on pure red
         for surface in [
-            [66u8, 40, 46],
-            [65, 40, 44],
-            [69, 26, 27],
-            [50, 31, 29],
+            [43u8, 38, 54],
+            [39, 37, 35],
+            [45, 26, 28],
+            [31, 30, 28],
             [23, 22, 21],
         ] {
             assert_eq!(
@@ -359,12 +396,12 @@ mod tests {
                 "{surface:?}"
             );
         }
-        assert_eq!(Depth::Sixteen.fit(Color::Rgb(233, 230, 225)), Color::Gray);
+        assert_eq!(Depth::Sixteen.fit(Color::Rgb(227, 224, 220)), Color::Gray);
         // text on every one of those surfaces is still readable
-        for surface in [[66u8, 40, 46], [50, 31, 29], [23, 22, 21]] {
+        for surface in [[43u8, 38, 54], [31, 30, 28], [23, 22, 21]] {
             assert!(
                 contrast(
-                    shown(Depth::Sixteen, [233, 230, 225]),
+                    shown(Depth::Sixteen, [227, 224, 220]),
                     shown(Depth::Sixteen, surface)
                 ) >= 4.5
             );

@@ -760,8 +760,9 @@ pub struct Tui {
     pub header_glyph: Option<String>,
     /// Theme name: `.ka/themes/<name>.toml` (project, trust-gated) or
     /// `~/.config/ka/themes/<name>.toml` (user), TOML with `color` and
-    /// optional `symbols` tables over the palette tokens. Unknown = the
-    /// built-in Nocturne palette. `/theme` switches live.
+    /// `symbols` tables over the palette tokens; `essence-light` is
+    /// built in. Unknown = the built-in Essence Dark palette. `/theme`
+    /// switches live.
     pub theme: Option<String>,
     /// Set the terminal title (tab/window label) to
     /// `ka · <session title>` and update it as the session state

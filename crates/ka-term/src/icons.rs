@@ -1,4 +1,4 @@
-//! Every glyph in one place. Nocturne speaks a monochrome icon
+//! Every glyph in one place. Essence Dark speaks a monochrome icon
 //! language: single-column Unicode symbols that take the palette's
 //! color instead of emoji that bring their own. One column wide each
 //! (so layout math never meets a double-width surprise) and drawn from
@@ -45,7 +45,7 @@ pub fn set_symbols(overrides: Option<&std::collections::HashMap<String, String>>
 }
 
 /// The glyph for slot `i`: the theme override when set, else the
-/// Nocturne default. Owned — the override lives in the lock, the
+/// Essence Dark default. Owned — the override lives in the lock, the
 /// default in static storage, and callers embed the text into spans.
 fn sym(i: usize, default: &'static str) -> String {
     let slot = SYMBOLS.read().ok().and_then(|s| s.get(i).cloned());

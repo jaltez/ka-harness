@@ -3149,7 +3149,7 @@ fn modal_scenes() -> Vec<Scene> {
             "modal-theme",
             "Theme picker (/theme)",
             "modal",
-            ["theme", "default (Nocturne)", "apply live"],
+            ["theme", "default (Essence Dark)", "apply live"],
             |_| {
                 opens(Modal::Theme {
                     names: ids(&[

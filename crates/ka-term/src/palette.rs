@@ -1,8 +1,9 @@
-//! TUI palette — "Nocturne": a neutral warm-graphite ground (no blue
+//! TUI palette — Essence Dark: a neutral warm-graphite ground (no blue
 //! cast) under a vivid accent wheel. The ground carries almost no
 //! chroma, so saturated accents glow against it; each *role* owns its
 //! own hue, spread around the wheel, so neighbors pop apart instead of
-//! melting into one wash:
+//! melting into one wash. The accent lightness band is OKLCH-calibrated,
+//! so no hue overpowers or recedes:
 //!
 //! | role | hue |
 //! |---|---|
@@ -32,59 +33,60 @@ use ratatui::style::{Color, Modifier, Style};
 pub const BG: Color = Color::Rgb(23, 22, 21); // #171615 canvas
 /// Chrome: header bar, status line, composer fill (recedes below the
 /// canvas so content owns the light).
-pub const BG_PANEL: Color = Color::Rgb(17, 16, 16); // #111010
+pub const BG_PANEL: Color = Color::Rgb(16, 16, 15); // #10100F
 /// Overlays: modals, popups, pickers — one step above the canvas so the
 /// drop shadow beneath them reads as depth.
-pub const BG_SURFACE: Color = Color::Rgb(32, 31, 29); // #201F1D
+pub const BG_SURFACE: Color = Color::Rgb(31, 30, 28); // #1F1E1C
 /// Fenced code panels and inline-code chips.
-pub const BG_CODE: Color = Color::Rgb(29, 28, 27); // #1D1C1B
+pub const BG_CODE: Color = Color::Rgb(28, 27, 26); // #1C1B1A
 /// User turns: the one warm stratum, an ember band under the orange rail.
 pub const BG_USER: Color = Color::Rgb(38, 30, 25); // #261E19
-/// Expanded tool output and the live tool preview.
-pub const BG_TOOL: Color = Color::Rgb(28, 27, 29); // #1C1B1D
+/// Expanded tool output and the live tool preview: Essence keeps tool
+/// output on the same warm code stratum, with no cool cast.
+pub const BG_TOOL: Color = Color::Rgb(28, 27, 26); // #1C1B1A
 /// Failed tool output: red breathing through the graphite.
-pub const BG_ERR_TINT: Color = Color::Rgb(45, 26, 27); // #2D1A1B
+pub const BG_ERR_TINT: Color = Color::Rgb(45, 26, 28); // #2D1A1C
 /// Drag-selection band.
-pub const BG_SELECT: Color = Color::Rgb(42, 40, 46); // #2A282E
+pub const BG_SELECT: Color = Color::Rgb(43, 38, 54); // #2B2636
 /// Hover lift: the block under the pointer.
-pub const BG_HOVER: Color = Color::Rgb(41, 40, 44); // #29282C
+pub const BG_HOVER: Color = Color::Rgb(39, 37, 35); // #272523
 /// Drop shadow cast by overlays (one column right, one row down).
-pub const SHADOW: Color = Color::Rgb(7, 6, 6); // #070606
+pub const SHADOW: Color = Color::Rgb(9, 8, 7); // #090807
 
 // ── text ramp: warm white → stone ─────────────────────────────────
-pub const FG: Color = Color::Rgb(233, 230, 225); // #E9E6E1 primary prose
+pub const FG: Color = Color::Rgb(227, 224, 220); // #E3E0DC primary prose
 /// Emphasis by brightness: bold prose, selected rows, hover glow.
-pub const STRONG: Color = Color::Rgb(253, 252, 250); // #FDFCFA
+pub const STRONG: Color = Color::Rgb(244, 242, 239); // #F4F2EF
 /// Secondary card text (tool output).
-pub const INK_DIM: Color = Color::Rgb(201, 197, 191); // #C9C5BF
-pub const META: Color = Color::Rgb(170, 165, 159); // #AAA59F chrome text
-pub const FAINT: Color = Color::Rgb(150, 145, 139); // #96918B quietest text tier
+pub const INK_DIM: Color = Color::Rgb(195, 191, 185); // #C3BFB9
+pub const META: Color = Color::Rgb(167, 162, 156); // #A7A29C chrome text
+pub const FAINT: Color = Color::Rgb(148, 144, 138); // #94908A quietest text tier
 /// Dark ink for text on bright chips (mode pill).
 pub const CHIP_FG: Color = Color::Rgb(20, 19, 18); // #141312
 
 // ── lines: borders, rails, rules (decoration, never text) ─────────
 /// Composer + overlay frames at rest.
-pub const BORDER: Color = Color::Rgb(60, 57, 54); // #3C3936
+pub const BORDER: Color = Color::Rgb(60, 57, 53); // #3C3935
 /// Focused frames: a composer with a draft, an open overlay.
-pub const BORDER_FOCUS: Color = Color::Rgb(128, 102, 184); // #8066B8
+pub const BORDER_FOCUS: Color = Color::Rgb(138, 111, 208); // #8A6FD0
 /// The quietest line: scrollbar track, separators.
-pub const BORDER_QUIET: Color = Color::Rgb(38, 37, 36); // #262524
+pub const BORDER_QUIET: Color = Color::Rgb(39, 37, 35); // #272523
 /// Rails and rules inside the transcript: tool threads, turn rules,
 /// thinking rails.
-pub const RULE: Color = Color::Rgb(54, 51, 48); // #363330
+pub const RULE: Color = Color::Rgb(51, 48, 45); // #33302D
 
-// ── the accent wheel (vivid, matched brightness) ──────────────────
+// ── the accent wheel (OKLCH-matched lightness) ────────────────────
 /// ka's voice: headings, bullets, key caps, selection pointer, spinner.
-pub const ACCENT: Color = Color::Rgb(189, 155, 255); // #BD9BFF violet
+pub const ACCENT: Color = Color::Rgb(192, 163, 255); // #C0A3FF violet
 /// The human: user rail, composer prompt, inline code.
-pub const USER: Color = Color::Rgb(255, 158, 100); // #FF9E64 orange
-pub const TOOL: Color = Color::Rgb(95, 215, 240); // #5FD7F0 cyan
+pub const USER: Color = Color::Rgb(252, 161, 105); // #FCA169 orange
+pub const TOOL: Color = Color::Rgb(96, 211, 233); // #60D3E9 cyan
 /// Thinking head label.
-pub const THINK: Color = Color::Rgb(246, 142, 224); // #F68EE0 magenta-pink
-pub const OK: Color = Color::Rgb(163, 226, 107); // #A3E26B lime
-pub const WARN: Color = Color::Rgb(255, 216, 102); // #FFD866 yellow
-pub const ERR: Color = Color::Rgb(255, 107, 120); // #FF6B78 red
-pub const LINK: Color = Color::Rgb(108, 182, 255); // #6CB6FF azure
+pub const THINK: Color = Color::Rgb(239, 147, 217); // #EF93D9 magenta-pink
+pub const OK: Color = Color::Rgb(157, 214, 119); // #9DD677 lime
+pub const WARN: Color = Color::Rgb(236, 200, 101); // #ECC865 yellow
+pub const ERR: Color = Color::Rgb(254, 133, 137); // #FE8589 red
+pub const LINK: Color = Color::Rgb(124, 187, 252); // #7CBBFC azure
 /// Selection: a lifted violet-graphite row with bright ink (the
 /// pointer rail `▌` in [`ACCENT`] marks it — see `tui::selection_style`).
 pub const SEL_BG: Color = Color::Rgb(43, 38, 54); // #2B2636
@@ -108,7 +110,7 @@ pub fn mode_color(mode: Mode) -> Color {
 // markdown roles
 pub const HEADING: Color = ACCENT;
 pub const CODE_INLINE: Color = USER;
-pub const CODE_BLOCK: Color = Color::Rgb(211, 216, 239); // #D3D8EF fenced code base
+pub const CODE_BLOCK: Color = FG; // fenced code base: Essence's primary ink
 pub const SYNTAX_COMMENT: Color = FAINT;
 pub const SYNTAX_KEYWORD: Color = ACCENT;
 pub const SYNTAX_STRING: Color = OK;
@@ -220,17 +222,36 @@ mod tests {
         assert!(contrast(BG_PANEL, SHADOW) < contrast(BG, SHADOW));
     }
 
+    /// OKLab hue angle in degrees. The wheel is calibrated in OKLCH,
+    /// so hue separation — not raw RGB distance, which punishes an
+    /// even lightness band — is what keeps roles from melting together.
+    fn hue(c: Color) -> f64 {
+        fn linear(v: u8) -> f64 {
+            let x = f64::from(v) / 255.0;
+            if x <= 0.040_45 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        let Color::Rgb(r, g, b) = c else {
+            panic!("palette colors are Rgb");
+        };
+        let (r, g, b) = (linear(r), linear(g), linear(b));
+        let l = 0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b;
+        let m = 0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b;
+        let s = 0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b;
+        let (l, m, s) = (l.cbrt(), m.cbrt(), s.cbrt());
+        let a = 1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s;
+        let b = 0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s;
+        b.atan2(a).to_degrees().rem_euclid(360.0)
+    }
+
     /// The roles that sit side by side in the transcript and chrome
     /// must read as different colors at a glance, not one wash: every
-    /// pair keeps a clear RGB distance.
+    /// pair keeps its own slice of the hue wheel.
     #[test]
     fn role_hues_stay_apart() {
-        fn rgb(c: Color) -> (f64, f64, f64) {
-            let Color::Rgb(r, g, b) = c else {
-                panic!("palette colors are Rgb");
-            };
-            (f64::from(r), f64::from(g), f64::from(b))
-        }
         let roles = [
             ("ACCENT", ACCENT),
             ("USER", USER),
@@ -242,9 +263,9 @@ mod tests {
         ];
         for (i, (an, a)) in roles.iter().enumerate() {
             for (bn, b) in &roles[i + 1..] {
-                let (a, b) = (rgb(*a), rgb(*b));
-                let d = ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2) + (a.2 - b.2).powi(2)).sqrt();
-                assert!(d >= 50.0, "{an} vs {bn} too close: {d:.0}");
+                let d = (hue(*a) - hue(*b)).abs();
+                let d = d.min(360.0 - d);
+                assert!(d >= 30.0, "{an} vs {bn} too close in hue: {d:.1}°");
             }
         }
     }

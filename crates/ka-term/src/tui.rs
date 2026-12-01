@@ -1769,8 +1769,8 @@ fn thought_head(
     match shimmer_ms {
         Some(ms) => spans.extend(crate::fx::shimmer(
             "Thinking",
-            crate::palette::THINK,
-            crate::palette::STRONG,
+            crate::theme::resolve(crate::palette::THINK),
+            crate::theme::resolve(crate::palette::STRONG),
             ms,
             Style::new(),
         )),
@@ -2787,8 +2787,8 @@ fn working_row(
     )];
     spans.extend(crate::fx::shimmer(
         "Working",
-        crate::palette::META,
-        crate::palette::STRONG,
+        crate::theme::resolve(crate::palette::META),
+        crate::theme::resolve(crate::palette::STRONG),
         ms,
         Style::new(),
     ));
@@ -5363,7 +5363,7 @@ pub enum Modal {
     Theme {
         /// Available theme names (the default palette is selected 0).
         names: Vec<String>,
-        /// Selected row index (0 = Nocturne default).
+        /// Selected row index (0 = Essence Dark default).
         selected: usize,
     },
     /// Style picker (/style, EXT-09): "built-in" plus every discovered
@@ -5657,7 +5657,7 @@ type TuiTerminal = ratatui::Terminal<ThemeBackend>;
 
 /// Delegates to the crossterm backend and remaps every cell's
 /// fg/bg/underline color through the active theme's default→override
-/// map (Nocturne RGB values are the keys — anything else, content
+/// map (Essence Dark RGB values are the keys — anything else, content
 /// colors included, passes through untouched), then, on a terminal
 /// without 24-bit color, through [`crate::color_depth`], so no color
 /// leaves that the terminal can only approximate. Modifiers and
@@ -5802,7 +5802,7 @@ pub async fn run(
     // The keyboard: resolve [keybindings] (hard error naming the
     // offenders when chords collide or ids don't exist), then the
     // startup theme ([tui] theme; a broken or missing theme file
-    // degrades to Nocturne with a note the app loop prints).
+    // degrades to Essence Dark with a note the app loop prints).
     let bindings = crate::keys::Bindings::resolve(surface.keybindings.as_ref())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let mut startup_notes: Vec<String> = Vec::new();
@@ -7493,7 +7493,7 @@ async fn app(
                                         *selected += 1;
                                     }
                                 }
-                                // 0 / "default" restores Nocturne; n picks a
+                                // 0 / "default" restores Essence Dark; n picks a
                                 // theme. Loading is best-effort: a broken file
                                 // keeps the old palette and explains itself.
                                 KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
@@ -7512,7 +7512,7 @@ async fn app(
                                     let applied = match picked.as_deref() {
                                         None => {
                                             crate::theme::apply(None);
-                                            Ok("theme · default (Nocturne)".to_string())
+                                            Ok("theme · default (Essence Dark)".to_string())
                                         }
                                         Some(name) => {
                                             let cwd = PLAN_CWD.get().cloned().unwrap_or_default();
@@ -8446,7 +8446,7 @@ async fn app(
                                     Some("default") => {
                                         crate::theme::apply(None);
                                         needs_repaint = true;
-                                        pop_toast(&mut toast, "theme · default (Nocturne)");
+                                        pop_toast(&mut toast, "theme · default (Essence Dark)");
                                     }
                                     Some(name) => {
                                         let cwd = PLAN_CWD.get().cloned().unwrap_or_default();
@@ -15018,6 +15018,7 @@ fn welcome_rows(
     };
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let faint = Style::new().fg(crate::palette::FAINT);
+    let brand = crate::palette::BRAND.map(crate::theme::resolve);
     let glyph = if glyph.is_empty() {
         crate::icons::brand()
     } else {
@@ -15026,16 +15027,12 @@ fn welcome_rows(
     let mut rows: Vec<TuiLine<'static>> = Vec::new();
     if width >= 44 && height >= 16 {
         for row in WELCOME_LOGO {
-            rows.push(center(crate::fx::gradient(
-                row,
-                &crate::palette::BRAND,
-                bold,
-            )));
+            rows.push(center(crate::fx::gradient(row, &brand, bold)));
         }
     } else {
         rows.push(center(crate::fx::gradient(
             &format!("{glyph} ka"),
-            &crate::palette::BRAND,
+            &brand,
             bold,
         )));
     }
@@ -15188,9 +15185,13 @@ fn drop_shadow(buf: &mut ratatui::buffer::Buffer, rect: ratatui::layout::Rect) {
         return;
     }
     let shade = |cell: &mut ratatui::buffer::Cell| {
-        cell.set_bg(crate::palette::SHADOW);
+        cell.set_bg(crate::theme::resolve(crate::palette::SHADOW));
         if let ratatui::style::Color::Rgb(..) = cell.fg {
-            cell.set_fg(crate::fx::lerp(cell.fg, crate::palette::SHADOW, 0.6));
+            cell.set_fg(crate::fx::lerp(
+                crate::theme::resolve(cell.fg),
+                crate::theme::resolve(crate::palette::SHADOW),
+                0.6,
+            ));
         }
     };
     let (right, bottom) = (rect.right(), rect.bottom());
@@ -15215,7 +15216,11 @@ fn dim_backdrop(buf: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect) 
             if let Some(cell) = buf.cell_mut((x, y))
                 && let ratatui::style::Color::Rgb(..) = cell.fg
             {
-                cell.set_fg(crate::fx::lerp(cell.fg, crate::palette::BG, 0.55));
+                cell.set_fg(crate::fx::lerp(
+                    crate::theme::resolve(cell.fg),
+                    crate::theme::resolve(crate::palette::BG),
+                    0.55,
+                ));
             }
         }
     }
@@ -15719,9 +15724,10 @@ fn render(
         } else {
             header_glyph.to_string()
         };
+        let brand = crate::palette::BRAND.map(crate::theme::resolve);
         let mut left: Vec<Span<'static>> = crate::fx::gradient(
             &format!(" {glyph} ka "),
-            &crate::palette::BRAND,
+            &brand,
             panel.add_modifier(Modifier::BOLD),
         );
         left.push(Span::styled(" › ", crate::palette::FAINT));
@@ -15882,7 +15888,12 @@ fn render(
     // idle with a draft → BORDER_FOCUS; idle empty → BORDER. The
     // /mode and /thinking pickers borrow the box. The title carries
     // structure only (picker name, reverse search, queue count).
-    let busy_base = crate::fx::lerp(crate::palette::BORDER, crate::palette::TOOL, 0.5);
+    let busy_base = crate::fx::lerp(
+        crate::theme::resolve(crate::palette::BORDER),
+        crate::theme::resolve(crate::palette::TOOL),
+        0.5,
+    );
+    let brand = crate::palette::BRAND.map(crate::theme::resolve);
     let border_fg = if ask.is_some() {
         crate::palette::WARN
     } else if overlay {
@@ -16084,7 +16095,7 @@ fn render(
                 if let Some(cell) = buf.cell_mut((composer.x + i as u16, composer.y))
                     && matches!(cell.symbol(), "─" | "╭" | "╮")
                 {
-                    let hi = crate::fx::ramp(&crate::palette::BRAND, i as f32 / span);
+                    let hi = crate::fx::ramp(&brand, i as f32 / span);
                     let t = crate::fx::sweep(i, len, ms, COMET_STEP_MS, COMET_RADIUS);
                     cell.set_fg(crate::fx::lerp(busy_base, hi, t));
                 }
@@ -17128,7 +17139,7 @@ fn render(
                 };
                 for i in offset..(names.len() + 1).min(offset + cap) {
                     let label = if i == 0 {
-                        "default (Nocturne)".to_string()
+                        "default (Essence Dark)".to_string()
                     } else {
                         names[i - 1].clone()
                     };
@@ -20577,7 +20588,7 @@ mod tests {
             draw_overlay(None, None, Some(&Modal::Todos { rows: vec![] }), None);
         let rect = modal_zone.get().expect("modal rect published");
         let buf = terminal.backend().buffer();
-        let shadow = crate::palette::SHADOW;
+        let shadow = crate::theme::resolve(crate::palette::SHADOW);
         // one column right and one row down, offset by one cell
         assert_eq!(buf[(rect.right(), rect.y + 1)].bg, shadow);
         assert_eq!(buf[(rect.right(), rect.bottom())].bg, shadow);
@@ -20607,7 +20618,14 @@ mod tests {
         };
         let plain = draw(None);
         let dimmed = draw(Some(&Modal::Todos { rows: vec![] }));
-        assert_eq!(dimmed, crate::fx::lerp(plain, crate::palette::BG, 0.55));
+        assert_eq!(
+            dimmed,
+            crate::fx::lerp(
+                crate::theme::resolve(plain),
+                crate::theme::resolve(crate::palette::BG),
+                0.55
+            )
+        );
         assert_ne!(dimmed, plain);
     }
 

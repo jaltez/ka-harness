@@ -1,8 +1,9 @@
-//! Theme loading (`[tui] theme`): a TOML file recolors the Nocturne
+//! Theme loading (`[tui] theme`): a TOML file recolors the Essence Dark
 //! palette token by token, live. Files live in `.ka/themes/<name>.toml`
 //! (project, trust-gated — an untrusted project's themes never load)
 //! and `~/.config/ka/themes/<name>.toml` (user); the project layer
-//! shadows the user layer.
+//! shadows the user layer, and both shadow the built-in
+//! `essence-light` theme (`/theme essence-light`, no file needed).
 //!
 //! Format:
 //!
@@ -15,12 +16,14 @@
 //! ```
 //!
 //! Every palette token in [`TOKENS`] is a valid `color` key; tokens the
-//! file omits keep the Nocturne value, tokens it invents are rejected
+//! file omits keep the Essence Dark value, tokens it invents are rejected
 //! with a note (the rest still applies). The recolor itself rides the
 //! render backend: each cell's style colors are mapped
 //! default→override at draw time (see `TuiTerminal`), so switching a
 //! theme needs no re-render pass — only a full repaint, which
-//! `/theme`'s `terminal.clear()` already triggers.
+//! `/theme`'s `terminal.clear()` already triggers. Effects that blend
+//! palette colors resolve the endpoints through [`resolve`] first, so
+//! gradient and dim intermediates stay inside the active theme's range.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -30,7 +33,22 @@ use ratatui::style::Color;
 
 use crate::icons;
 
-/// Every palette token a theme may set: `(token name, Nocturne
+/// Themes compiled into the binary. A same-named file in the project or
+/// user theme directory shadows the built-in.
+const BUILTIN: &[(&str, &str)] = &[(
+    "essence-light",
+    include_str!("../themes/essence-light.toml"),
+)];
+
+/// The embedded TOML for `name`, if any.
+fn builtin(name: &str) -> Option<&'static str> {
+    BUILTIN
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, text)| *text)
+}
+
+/// Every palette token a theme may set: `(token name, Essence Dark
 /// default)`. Aliased tokens (`heading` = `accent`, `sel_fg` =
 /// `strong`, …) are their own entries: the map is built in this order,
 /// so when a theme sets two aliases that share a default to different
@@ -116,7 +134,7 @@ pub fn parse_color(value: &str) -> Option<Color> {
     }
 }
 
-/// Parse a theme TOML. Missing tokens fall back to Nocturne (they are
+/// Parse a theme TOML. Missing tokens fall back to Essence Dark (they are
 /// simply absent from `colors`); unknown tokens and unparsable values
 /// become notes — the rest of the theme still applies.
 pub fn from_toml(name: &str, text: &str) -> Result<Theme, String> {
@@ -231,12 +249,18 @@ pub fn available(cwd: &Path, project_trusted: bool) -> Vec<String> {
             }
         }
     }
+    for (name, _) in BUILTIN {
+        if !names.iter().any(|n| n == name) {
+            names.push((*name).to_string());
+        }
+    }
     names.sort();
     names
 }
 
-/// Resolve + parse one theme by name: project layer shadows user.
-/// `Err` when the name exists in neither layer or the TOML is broken.
+/// Resolve + parse one theme by name: project layer shadows user, and
+/// both shadow a built-in. `Err` when the name exists nowhere or the
+/// TOML is broken.
 pub fn load(name: &str, cwd: &Path, project_trusted: bool) -> Result<Theme, String> {
     for dir in theme_dirs(cwd, project_trusted) {
         let path = dir.join(format!("{name}.toml"));
@@ -244,26 +268,47 @@ pub fn load(name: &str, cwd: &Path, project_trusted: bool) -> Result<Theme, Stri
             return from_toml(name, &text);
         }
     }
+    if let Some(text) = builtin(name) {
+        return from_toml(name, text);
+    }
     Err(format!(
-        "theme {name:?} not found — look in .ka/themes/ (trusted projects) and ~/.config/ka/themes/"
+        "theme {name:?} not found — look in .ka/themes/ (trusted projects), \
+         ~/.config/ka/themes/, or a built-in ({})",
+        BUILTIN
+            .iter()
+            .map(|(n, _)| *n)
+            .collect::<Vec<_>>()
+            .join(", ")
     ))
 }
 
 // ── runtime recolor ───────────────────────────────────────────────
 
-/// default Nocturne color → themed color. `None` = the built-in
+/// default Essence Dark color → themed color. `None` = the built-in
 /// palette (no mapping work per cell).
 static TINT: RwLock<Option<Arc<HashMap<Color, Color>>>> = RwLock::new(None);
 
 /// The live default→override map the render backend consults. `None`
-/// when Nocturne is active (every color passes through untouched).
+/// when Essence Dark is active (every color passes through untouched).
 pub fn tint() -> Option<Arc<HashMap<Color, Color>>> {
     TINT.read().ok().and_then(|g| g.clone())
 }
 
+/// Resolve one palette default through the active theme. Content
+/// colors (indices, named colors, non-palette RGB) pass through
+/// untouched. Effects call this before blending, so gradients and
+/// dimmed backdrops land inside the active theme's range instead of
+/// leaving dark-mode intermediates on a light canvas.
+pub fn resolve(color: Color) -> Color {
+    TINT.read()
+        .ok()
+        .and_then(|guard| guard.as_ref().and_then(|map| map.get(&color).copied()))
+        .unwrap_or(color)
+}
+
 /// Activate a theme (live): rebuild the tint map from the token
 /// overrides and push the glyph overrides into the icon layer. `None`
-/// restores the Nocturne defaults.
+/// restores the Essence Dark defaults.
 pub fn apply(theme: Option<&Theme>) {
     let map = theme.map(|t| {
         let mut map: HashMap<Color, Color> = HashMap::with_capacity(TOKENS.len());
@@ -321,8 +366,8 @@ mod tests {
 
     #[test]
     fn parse_color_reads_hex_and_index() {
-        assert_eq!(parse_color("#ff9e64"), Some(crate::palette::USER));
-        assert_eq!(parse_color("ff9e64"), Some(crate::palette::USER));
+        assert_eq!(parse_color("#fca169"), Some(crate::palette::USER));
+        assert_eq!(parse_color("fca169"), Some(crate::palette::USER));
         assert_eq!(parse_color("#f91"), parse_color("#ff9911"));
         assert_eq!(parse_color("9"), Some(Color::Indexed(9)));
         assert_eq!(parse_color("256"), None, "ANSI indexes stop at 255");
@@ -343,7 +388,7 @@ mod tests {
         );
         assert!(
             !theme.colors.contains_key("bg"),
-            "missing tokens stay Nocturne"
+            "missing tokens stay Essence Dark"
         );
         assert_eq!(theme.symbols.get("prompt").map(String::as_str), Some(">"));
         assert_eq!(
@@ -360,7 +405,7 @@ mod tests {
     fn from_toml_rejects_broken_files() {
         assert!(from_toml("x", "color = 3").is_err());
         // named colors are unsupported: a note, and the token stays
-        // Nocturne — the rest of the file still applies
+        // Essence Dark — the rest of the file still applies
         let t = from_toml("x", "[color]\naccent = \"lime\"\nbg = 4\n").expect("parses");
         assert!(
             t.notes.len() == 1 && t.notes[0].contains("accent"),
@@ -384,7 +429,7 @@ mod tests {
     #[test]
     fn token_names_cover_the_palette_aliases() {
         // every constant a renderer can reach through palette:: must be
-        // settable, or a theme silently keeps Nocturne there
+        // settable, or a theme silently keeps Essence Dark there
         let names: Vec<_> = TOKENS.iter().map(|(t, _)| *t).collect();
         for token in [
             "bg",
@@ -407,11 +452,46 @@ mod tests {
         apply(Some(&theme));
         let map = tint().expect("theme active");
         assert_eq!(map.get(&crate::palette::ACCENT), Some(&Color::Rgb(1, 2, 3)));
+        assert_eq!(resolve(crate::palette::ACCENT), Color::Rgb(1, 2, 3));
         assert!(
             !map.contains_key(&crate::palette::BG),
             "unset tokens unmapped"
         );
+        assert_eq!(
+            resolve(crate::palette::BG),
+            crate::palette::BG,
+            "content and unset palette colors pass through"
+        );
+        assert_eq!(resolve(Color::Indexed(9)), Color::Indexed(9));
         apply(None);
         assert!(tint().is_none());
+        assert_eq!(resolve(crate::palette::ACCENT), crate::palette::ACCENT);
+    }
+
+    #[test]
+    fn builtin_essence_light_covers_every_token() {
+        let text = builtin("essence-light").expect("essence-light is built in");
+        let theme = from_toml("essence-light", text).expect("built-in parses");
+        assert!(theme.notes.is_empty(), "{:?}", theme.notes);
+        for (token, _) in TOKENS {
+            assert!(
+                theme.colors.contains_key(*token),
+                "built-in omits {token:?}; a dark token would leak through"
+            );
+        }
+        assert_eq!(
+            theme.colors.get("accent"),
+            Some(&Color::Rgb(0x6A, 0x43, 0xB0))
+        );
+        assert_eq!(theme.colors.get("bg"), Some(&Color::Rgb(0xFB, 0xF8, 0xF3)));
+    }
+
+    #[test]
+    fn builtin_essence_light_is_listed_with_local_themes() {
+        let names = available(std::path::Path::new("."), false);
+        assert!(
+            names.iter().any(|name| name == "essence-light"),
+            "the /theme picker lists built-ins: {names:?}"
+        );
     }
 }

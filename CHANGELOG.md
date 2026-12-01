@@ -87,7 +87,7 @@
 ## 0.8.0 — 2026-11-23
 
 ### Batch 5 — customizable TUI
-- Themes as data: `[tui] theme` + `/theme` picker (`.ka/themes/*.toml`, user dir; Nocturne fallback).
+- Themes as data: `[tui] theme` + `/theme` picker (`.ka/themes/*.toml`, user dir; Essence Dark fallback).
 - Remappable keybindings: `[keybindings]` action-id → chord table (hard error on unknown action or doubled key); `/help` shows effective bindings.
 - Segmented status line: `[tui] status_line = [...]` (model/mode/session/effort/context/cost/tokens/cache/toggles/update).
 - Notification tuning: `[tui] notify_on = [...]`, `[tui] notify_unfocused` (focus reporting where the terminal supports it).

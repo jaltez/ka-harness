@@ -1,4 +1,4 @@
-//! Markdown renderer for the TUI transcript, tuned to the Nocturne
+//! Markdown renderer for the TUI transcript, tuned to the Essence Dark
 //! palette in [`crate::palette`]. Assistant prose sits directly on the
 //! canvas (no parent surface), so structure comes from type weight,
 //! rails and rules: an h1 in gold over a `─` rule, `▍` marked h2s, accent
