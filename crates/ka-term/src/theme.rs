@@ -2,8 +2,9 @@
 //! palette token by token, live. Files live in `.ka/themes/<name>.toml`
 //! (project, trust-gated — an untrusted project's themes never load)
 //! and `~/.config/ka/themes/<name>.toml` (user); the project layer
-//! shadows the user layer, and both shadow the built-in
-//! `essence-light` theme (`/theme essence-light`, no file needed).
+//! shadows the user layer, and both shadow the built-in `essence-dark`
+//! (the default palette) and `essence-light` themes. `default` is an
+//! alias for `essence-dark`; no file is needed for either.
 //!
 //! Format:
 //!
@@ -33,12 +34,19 @@ use ratatui::style::Color;
 
 use crate::icons;
 
+/// The built-in default theme's internal name.
+pub const DEFAULT_NAME: &str = "essence-dark";
+
 /// Themes compiled into the binary. A same-named file in the project or
 /// user theme directory shadows the built-in.
-const BUILTIN: &[(&str, &str)] = &[(
-    "essence-light",
-    include_str!("../themes/essence-light.toml"),
-)];
+const BUILTIN: &[(&str, &str)] = &[
+    // No overrides: `palette.rs` is the source of the default.
+    (DEFAULT_NAME, ""),
+    (
+        "essence-light",
+        include_str!("../themes/essence-light.toml"),
+    ),
+];
 
 /// The embedded TOML for `name`, if any.
 fn builtin(name: &str) -> Option<&'static str> {
@@ -46,6 +54,15 @@ fn builtin(name: &str) -> Option<&'static str> {
         .iter()
         .find(|(n, _)| *n == name)
         .map(|(_, text)| *text)
+}
+
+/// Picker label: internal names, with the default theme marked.
+pub fn label(name: &str) -> String {
+    if name == DEFAULT_NAME {
+        format!("{name} (default)")
+    } else {
+        name.to_string()
+    }
 }
 
 /// Every palette token a theme may set: `(token name, Essence Dark
@@ -244,7 +261,8 @@ pub fn available(cwd: &Path, project_trusted: bool) -> Vec<String> {
                 continue;
             }
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            if !name.is_empty() && !names.iter().any(|n| *n == name) {
+            // `default` is the essence-dark alias, never a file row.
+            if !name.is_empty() && name != "default" && !names.iter().any(|n| *n == name) {
                 names.push(name.into_owned());
             }
         }
@@ -262,6 +280,13 @@ pub fn available(cwd: &Path, project_trusted: bool) -> Vec<String> {
 /// both shadow a built-in. `Err` when the name exists nowhere or the
 /// TOML is broken.
 pub fn load(name: &str, cwd: &Path, project_trusted: bool) -> Result<Theme, String> {
+    // `default` is the same theme as `essence-dark`, not a separate
+    // row or file.
+    let name = if name == "default" {
+        DEFAULT_NAME
+    } else {
+        name
+    };
     for dir in theme_dirs(cwd, project_trusted) {
         let path = dir.join(format!("{name}.toml"));
         if let Ok(text) = std::fs::read_to_string(&path) {
@@ -310,7 +335,7 @@ pub fn resolve(color: Color) -> Color {
 /// overrides and push the glyph overrides into the icon layer. `None`
 /// restores the Essence Dark defaults.
 pub fn apply(theme: Option<&Theme>) {
-    let map = theme.map(|t| {
+    let map = theme.and_then(|t| {
         let mut map: HashMap<Color, Color> = HashMap::with_capacity(TOKENS.len());
         // TOKENS order fixes alias resolution: later tokens win
         for (token, default) in TOKENS {
@@ -318,7 +343,9 @@ pub fn apply(theme: Option<&Theme>) {
                 map.insert(*default, *over);
             }
         }
-        map
+        // `essence-dark` carries no overrides: the built-in palette is
+        // the mapping-free default, identical to `apply(None)`.
+        (!map.is_empty()).then_some(map)
     });
     if let Ok(mut g) = TINT.write() {
         *g = map.map(Arc::new);
@@ -466,6 +493,15 @@ mod tests {
         apply(None);
         assert!(tint().is_none());
         assert_eq!(resolve(crate::palette::ACCENT), crate::palette::ACCENT);
+
+        // essence-dark carries no overrides: applying it is the default.
+        let dark = from_toml(
+            DEFAULT_NAME,
+            builtin(DEFAULT_NAME).expect("essence-dark is built in"),
+        )
+        .expect("built-in parses");
+        apply(Some(&dark));
+        assert!(tint().is_none(), "essence-dark == apply(None)");
     }
 
     #[test]
@@ -487,11 +523,44 @@ mod tests {
     }
 
     #[test]
-    fn builtin_essence_light_is_listed_with_local_themes() {
+    fn builtin_essence_dark_is_the_default() {
+        let text = builtin(DEFAULT_NAME).expect("essence-dark is built in");
+        let theme = from_toml(DEFAULT_NAME, text).expect("built-in parses");
+        assert!(theme.colors.is_empty(), "palette.rs is the source");
+        assert!(theme.symbols.is_empty());
+        assert!(theme.notes.is_empty());
+    }
+
+    #[test]
+    fn default_is_an_alias_for_essence_dark() {
+        let cwd = std::path::Path::new(".");
+        let dark = load(DEFAULT_NAME, cwd, false).expect("built-in essence-dark");
+        let alias = load("default", cwd, false).expect("default alias");
+        assert_eq!(alias.name, dark.name);
+        assert_eq!(alias.colors, dark.colors);
+        assert_eq!(alias.symbols, dark.symbols);
+        assert_eq!(alias.notes, dark.notes);
+    }
+
+    #[test]
+    fn default_label_marks_only_essence_dark() {
+        assert_eq!(label(DEFAULT_NAME), "essence-dark (default)");
+        assert_eq!(label("essence-light"), "essence-light");
+        assert_eq!(label("my-theme"), "my-theme");
+    }
+
+    #[test]
+    fn builtin_themes_are_listed_with_local_themes() {
         let names = available(std::path::Path::new("."), false);
+        for name in [DEFAULT_NAME, "essence-light"] {
+            assert!(
+                names.iter().any(|n| n == name),
+                "the /theme picker lists {name}: {names:?}"
+            );
+        }
         assert!(
-            names.iter().any(|name| name == "essence-light"),
-            "the /theme picker lists built-ins: {names:?}"
+            !names.iter().any(|n| n == "default"),
+            "default is an alias, not a row: {names:?}"
         );
     }
 }

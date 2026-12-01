@@ -5358,12 +5358,13 @@ pub enum Modal {
         /// Top offset into the rows (None = top).
         scroll: Option<usize>,
     },
-    /// Theme picker (/theme, ctrl+g): "default" plus every discovered
-    /// theme; ⏎ applies live (palette rebuild + full repaint).
+    /// Theme picker (/theme, ctrl+g): every discovered theme plus the
+    /// built-in essence-dark and essence-light; ⏎ applies live (palette
+    /// rebuild + full repaint).
     Theme {
-        /// Available theme names (the default palette is selected 0).
+        /// Available theme names, built-ins included.
         names: Vec<String>,
-        /// Selected row index (0 = Essence Dark default).
+        /// Selected row index into `names`.
         selected: usize,
     },
     /// Style picker (/style, EXT-09): "built-in" plus every discovered
@@ -5933,6 +5934,36 @@ pub async fn run(
         println!("{hint}");
     }
     Ok(exit)
+}
+
+/// The theme picker with the default theme selected.
+fn theme_picker(cwd: &std::path::Path) -> Modal {
+    let names = crate::theme::available(cwd, crate::theme::surface_trusted(cwd));
+    let selected = names
+        .iter()
+        .position(|name| name == crate::theme::DEFAULT_NAME)
+        .unwrap_or(0);
+    Modal::Theme { names, selected }
+}
+
+/// Load and apply a theme by name for `/theme` and the picker. Notes
+/// ride the transcript; `default` resolves to `essence-dark`.
+fn apply_theme(
+    name: &str,
+    transcript: &mut Transcript,
+    cwd: &std::path::Path,
+) -> Result<String, String> {
+    let resolved = if name == "default" {
+        crate::theme::DEFAULT_NAME
+    } else {
+        name
+    };
+    let theme = crate::theme::load(resolved, cwd, crate::theme::surface_trusted(cwd))?;
+    for note in &theme.notes {
+        transcript.push_separated(Line::Info(note.clone()));
+    }
+    crate::theme::apply(Some(&theme));
+    Ok(format!("theme · {}", crate::theme::label(resolved)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7489,51 +7520,27 @@ async fn app(
                                     *selected = selected.saturating_sub(1);
                                 }
                                 KeyCode::Down => {
-                                    if *selected + 1 < names.len() + 1 {
+                                    if *selected + 1 < names.len() {
                                         *selected += 1;
                                     }
                                 }
-                                // 0 / "default" restores Essence Dark; n picks a
-                                // theme. Loading is best-effort: a broken file
+                                // Digits pick a row; ⏎ applies it live.
+                                // Loading is best-effort: a broken file
                                 // keeps the old palette and explains itself.
                                 KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
                                     let n = c.to_digit(10).unwrap_or(1) as usize - 1;
-                                    if n < names.len() + 1 {
+                                    if n < names.len() {
                                         *selected = n;
                                     }
                                 }
                                 KeyCode::Enter => {
-                                    let picked = if *selected == 0 {
-                                        None
-                                    } else {
-                                        names.get(*selected - 1).cloned()
-                                    };
+                                    let name = names
+                                        .get(*selected)
+                                        .cloned()
+                                        .unwrap_or_else(|| crate::theme::DEFAULT_NAME.to_string());
                                     modal = None;
-                                    let applied = match picked.as_deref() {
-                                        None => {
-                                            crate::theme::apply(None);
-                                            Ok("theme · default (Essence Dark)".to_string())
-                                        }
-                                        Some(name) => {
-                                            let cwd = PLAN_CWD.get().cloned().unwrap_or_default();
-                                            match crate::theme::load(
-                                                name,
-                                                &cwd,
-                                                crate::theme::surface_trusted(&cwd),
-                                            ) {
-                                                Ok(theme) => {
-                                                    for note in &theme.notes {
-                                                        transcript
-                                                            .push_separated(Line::Info(note.clone()));
-                                                    }
-                                                    crate::theme::apply(Some(&theme));
-                                                    Ok(format!("theme · {name}"))
-                                                }
-                                                Err(e) => Err(e),
-                                            }
-                                        }
-                                    };
-                                    match applied {
+                                    let cwd = PLAN_CWD.get().cloned().unwrap_or_default();
+                                    match apply_theme(&name, &mut transcript, &cwd) {
                                         Ok(note) => {
                                             // the palette changed under the
                                             // frame cache: force a full repaint
@@ -8005,13 +8012,7 @@ async fn app(
                         // slash commands run
                         _ if bindings.matches(&key, "theme.picker") => {
                             let cwd = PLAN_CWD.get().cloned().unwrap_or_default();
-                            modal = Some(Modal::Theme {
-                                names: crate::theme::available(
-                                    &cwd,
-                                    crate::theme::surface_trusted(&cwd),
-                                ),
-                                selected: 0,
-                            });
+                            modal = Some(theme_picker(&cwd));
                             continue;
                         }
                         _ if bindings.matches(&key, "changelog") => {
@@ -8435,34 +8436,14 @@ async fn app(
                                 match name {
                                     None => {
                                         let cwd = PLAN_CWD.get().cloned().unwrap_or_default();
-                                        modal = Some(Modal::Theme {
-                                            names: crate::theme::available(
-                                                &cwd,
-                                                crate::theme::surface_trusted(&cwd),
-                                            ),
-                                            selected: 0,
-                                        });
-                                    }
-                                    Some("default") => {
-                                        crate::theme::apply(None);
-                                        needs_repaint = true;
-                                        pop_toast(&mut toast, "theme · default (Essence Dark)");
+                                        modal = Some(theme_picker(&cwd));
                                     }
                                     Some(name) => {
                                         let cwd = PLAN_CWD.get().cloned().unwrap_or_default();
-                                        match crate::theme::load(
-                                            name,
-                                            &cwd,
-                                            crate::theme::surface_trusted(&cwd),
-                                        ) {
-                                            Ok(theme) => {
-                                                for note in &theme.notes {
-                                                    transcript
-                                                        .push_separated(Line::Info(note.clone()));
-                                                }
-                                                crate::theme::apply(Some(&theme));
+                                        match apply_theme(name, &mut transcript, &cwd) {
+                                            Ok(note) => {
                                                 needs_repaint = true;
-                                                pop_toast(&mut toast, format!("theme · {name}"));
+                                                pop_toast(&mut toast, note);
                                             }
                                             Err(e) => transcript.push_separated(Line::Warn(e)),
                                         }
@@ -17128,22 +17109,17 @@ fn render(
                 (width, height, modal_title(title), text)
             }
             Modal::Theme { names, selected } => {
-                // "default" + one row per theme; borders(2)+padding(2)
-                let height = ((names.len() + 1) as u16 + 4).clamp(6, 20).min(fh);
+                // one row per theme; borders(2)+padding(2)
+                let height = (names.len() as u16 + 4).clamp(6, 20).min(fh);
                 let width = 60.min(fw);
                 let cap = (height as usize).saturating_sub(4);
-                let offset = window_of(*selected, names.len() + 1, cap);
+                let offset = window_of(*selected, names.len(), cap);
                 let mut text = Vec::new();
                 let row = |label: String, on: bool| -> TuiLine<'static> {
                     list_row(label, on, inner(width), Style::new())
                 };
-                for i in offset..(names.len() + 1).min(offset + cap) {
-                    let label = if i == 0 {
-                        "default (Essence Dark)".to_string()
-                    } else {
-                        names[i - 1].clone()
-                    };
-                    text.push(row(label, i == *selected));
+                for (i, name) in names.iter().enumerate().skip(offset).take(cap) {
+                    text.push(row(crate::theme::label(name), i == *selected));
                 }
                 if names.is_empty() {
                     text.push(TuiLine::styled(

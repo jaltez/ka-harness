@@ -343,10 +343,11 @@ pub fn modal_lines(
             ("help".into(), rows.iter().map(flatten_line).collect())
         }
         Modal::Theme { names, selected } => {
-            let mut rows = vec![format!("{} default (Essence Dark)", marker(0, *selected))];
-            for (i, name) in names.iter().enumerate() {
-                rows.push(format!("{} {name}", marker(i + 1, *selected)));
-            }
+            let rows = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| format!("{} {}", marker(i, *selected), crate::theme::label(name)))
+                .collect();
             ("theme".into(), rows)
         }
         Modal::Style { names, selected } => {
