@@ -577,7 +577,7 @@ pub fn registry_with_pathfinder(
         std::sync::Arc::new(read::ReadHand),
         std::sync::Arc::new(edit::EditHand),
         std::sync::Arc::new(write::WriteHand),
-        std::sync::Arc::new(bash::BashHand),
+        std::sync::Arc::new(bash::BashHand::new(tables.session_env.clone())),
         std::sync::Arc::new(glob::GlobHand),
         std::sync::Arc::new(grep::GrepHand),
         std::sync::Arc::new(pathfinder::PathfinderHand::from_slot(slot)),
@@ -585,7 +585,9 @@ pub fn registry_with_pathfinder(
         std::sync::Arc::new(jobs::JobsHand::new(tables.jobs)),
         std::sync::Arc::new(checkpoint::CheckpointHand::new(tables.checkpoints)),
         std::sync::Arc::new(cron::CronHand::new(tables.cron)),
-        std::sync::Arc::new(monitor::MonitorHand::new(tables.monitors)),
+        std::sync::Arc::new(
+            monitor::MonitorHand::new(tables.monitors).with_session_env(tables.session_env.clone()),
+        ),
         std::sync::Arc::new(tool_search::ToolSearchHand::new(
             tables.hand_catalog,
             tables.mcp_catalog,
@@ -616,6 +618,8 @@ pub struct Tables {
     pub mcp_catalog: std::sync::Arc<parking_lot::RwLock<Vec<crate::mcp::McpShared>>>,
     /// Model-facing context snapshot & queued edits (`context` hand).
     pub context: context::ContextSlot,
+    /// The MCP servers this voice's session admits, for its children.
+    pub session_env: crate::mcp::SessionSlot,
 }
 
 impl Default for Tables {
@@ -635,6 +639,7 @@ impl Tables {
             hand_catalog: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
             mcp_catalog: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
             context: std::sync::Arc::new(parking_lot::Mutex::new(context::ContextState::default())),
+            session_env: Default::default(),
         }
     }
 }

@@ -312,23 +312,19 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]
     async fn discovers_models_from_endpoint() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = sock.read(&mut buf).await;
-            let body = r#"{"data":[{"id":"qwen3:8b"},{"id":"llama4:latest"}]}"#;
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
+            serve_json(
+                &listener,
+                "GET /v1/models",
+                r#"{"data":[{"id":"qwen3:8b"},{"id":"llama4:latest"}]}"#,
+            )
+            .await;
         });
         let client = reqwest::Client::new();
         let found = discover_openai_compatible(
@@ -360,46 +356,167 @@ mod tests {
         assert!(found.is_empty());
     }
 
-    /// Serve one JSON response per accepted connection, draining the
-    /// request fully (headers + Content-Length body) first.
-    async fn serve_json(listener: &tokio::net::TcpListener, body: &str) {
-        let (sock, _) = listener.accept().await.unwrap();
+    /// Serve one JSON response to the first request that opens with
+    /// `request_line` — the method and path the code under test sends —
+    /// draining it fully (headers + Content-Length body) first. Stray
+    /// connections are answered `404` and never consume the response.
+    async fn serve_json(listener: &tokio::net::TcpListener, request_line: &str, body: &str) {
+        let (sock, _) = accept_request(listener, request_line).await;
         serve_json_on(sock, body).await;
     }
 
-    /// Drain one request from an accepted socket, then answer with one
-    /// JSON response.
+    /// Answer a socket whose own request [`accept_request`] has drained
+    /// with one JSON response.
     async fn serve_json_on(mut sock: tokio::net::TcpStream, body: &str) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut buf = vec![0u8; 8192];
-        let mut got = 0;
-        loop {
-            let n = sock.read(&mut buf[got..]).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            got += n;
-            let head_end = buf[..got].windows(4).position(|w| w == b"\r\n\r\n");
-            if let Some(h) = head_end {
-                let cl = buf[..h]
-                    .split(|&b| b == b'\n')
-                    .find_map(|line| {
-                        let line = std::str::from_utf8(line).ok()?;
-                        let rest = line.strip_prefix("Content-Length:")?;
-                        rest.trim().parse::<usize>().ok()
-                    })
-                    .unwrap_or(0);
-                if got >= h + 4 + cl {
-                    break;
-                }
-            }
-        }
         let resp = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );
         sock.write_all(resp.as_bytes()).await.unwrap();
+    }
+
+    /// Accept connections until one opens with `request_line` — the method
+    /// and path the code under test sends — and return its socket with the
+    /// request drained (headers + Content-Length body). Anything else that
+    /// reaches the port is answered `404` and skipped: port probers on the
+    /// host reach a fresh loopback listener with bare `GET /` requests, and
+    /// a stray must never consume a canned response.
+    async fn accept_request(
+        listener: &tokio::net::TcpListener,
+        request_line: &str,
+    ) -> (tokio::net::TcpStream, Vec<u8>) {
+        accept_request_waiting(listener, request_line, std::time::Duration::from_secs(10)).await
+    }
+
+    /// [`accept_request`] with an explicit read timeout: a connection that
+    /// never speaks is dropped once the timeout expires instead of holding
+    /// the canned response for the real request behind it.
+    async fn accept_request_waiting(
+        listener: &tokio::net::TcpListener,
+        request_line: &str,
+        read_timeout: std::time::Duration,
+    ) -> (tokio::net::TcpStream, Vec<u8>) {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                // a stray that keeps dribbling bytes is dropped rather
+                // than drained forever
+                if buf.len() >= 64 * 1024 {
+                    break;
+                }
+                let read = tokio::time::timeout(read_timeout, sock.read(&mut tmp)).await;
+                let Ok(Ok(n)) = read else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if request_complete(&buf) {
+                    break;
+                }
+                // bail as soon as the buffered prefix can no longer be
+                // the request the code under test sends
+                let line = request_line.as_bytes();
+                if !(buf.starts_with(line) || line.starts_with(&buf)) {
+                    break;
+                }
+            }
+            if buf.starts_with(request_line.as_bytes()) {
+                return (sock, buf);
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = sock.shutdown().await;
+        }
+    }
+
+    /// Whether `buf` holds a whole request: its head plus the body a
+    /// `Content-Length` header announces.
+    fn request_complete(buf: &[u8]) -> bool {
+        let Ok(s) = std::str::from_utf8(buf) else {
+            return false;
+        };
+        let Some(pos) = s.find("\r\n\r\n") else {
+            return false;
+        };
+        s.to_ascii_lowercase()
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .is_none_or(|cl| buf.len().saturating_sub(pos + 4) >= cl)
+    }
+
+    /// An oversized `Content-Length` must not overflow the completeness
+    /// check: the request simply is not complete yet.
+    #[test]
+    fn request_complete_rejects_an_oversized_content_length() {
+        let req = format!(
+            "GET /v1/models HTTP/1.1\r\nContent-Length: {}\r\n\r\nbody",
+            usize::MAX
+        );
+        assert!(!request_complete(req.as_bytes()));
+    }
+
+    /// Stray connections never consume a canned response: a port prober's
+    /// `GET /` and a connection closed without a word are skipped ahead of
+    /// the list request, and one held open past the read timeout ahead of
+    /// a detail probe — the code's own requests still get both bodies.
+    #[tokio::test]
+    async fn serve_json_skips_stray_connections() {
+        async fn fetch(addr: std::net::SocketAddr, raw: &[u8]) -> String {
+            let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+            sock.write_all(raw).await.unwrap();
+            let mut response = Vec::new();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                sock.read_to_end(&mut response),
+            )
+            .await;
+            String::from_utf8_lossy(&response).into_owned()
+        }
+        const LIST: &str = r#"{"data":[{"id":"m"}]}"#;
+        const DETAIL: &str = r#"{"data":{"context_length":1024}}"#;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            serve_json(&listener, "GET /v1/models", LIST).await;
+            let (sock, _) = accept_request_waiting(
+                &listener,
+                "GET /v1/models/",
+                std::time::Duration::from_millis(50),
+            )
+            .await;
+            serve_json_on(sock, DETAIL).await;
+        });
+        // a port prober's probe
+        let probe_response = fetch(addr, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(
+            probe_response.starts_with("HTTP/1.1 404"),
+            "{probe_response}"
+        );
+        // a connection closed without a word
+        drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+        // the code's own list request still gets its body
+        let list = fetch(addr, b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await;
+        assert!(list.ends_with(LIST), "{list}");
+        // one held open past the read timeout
+        let held = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // the code's own detail request behind it still gets its body
+        let detail = fetch(
+            addr,
+            b"GET /v1/models/m HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )
+        .await;
+        drop(held);
+        assert!(detail.ends_with(DETAIL), "{detail}");
     }
 
     #[test]
@@ -463,9 +580,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            serve_json(&listener, r#"{"data":[{"id":"custom-owl:3b"}]}"#).await;
             serve_json(
                 &listener,
+                "GET /v1/models",
+                r#"{"data":[{"id":"custom-owl:3b"}]}"#,
+            )
+            .await;
+            serve_json(
+                &listener,
+                "POST /api/show",
                 r#"{"model_info":{"custom.context_length":8192},"capabilities":["completion","tools","vision"]}"#,
             )
             .await;
@@ -493,9 +616,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            serve_json(&listener, r#"{"data":[{"id":"hf-owl"}]}"#).await;
+            serve_json(&listener, "GET /v1/models", r#"{"data":[{"id":"hf-owl"}]}"#).await;
             serve_json(
                 &listener,
+                "GET /v1/models/hf-owl",
                 r#"{"data":{"context_window":4096,"supports_vision":true}}"#,
             )
             .await;
@@ -530,10 +654,13 @@ mod tests {
                 .join(",")
         );
         let server = tokio::spawn(async move {
-            serve_json(&listener, &list).await;
+            serve_json(&listener, "GET /v1/models", &list).await;
             let mut detail_hits = 0usize;
-            while let Ok(Ok((sock, _))) =
-                tokio::time::timeout(std::time::Duration::from_millis(750), listener.accept()).await
+            while let Ok((sock, _)) = tokio::time::timeout(
+                std::time::Duration::from_millis(750),
+                accept_request(&listener, "GET /v1/models/"),
+            )
+            .await
             {
                 serve_json_on(sock, r#"{"data":{"context_length":1024}}"#).await;
                 detail_hits += 1;

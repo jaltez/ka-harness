@@ -30,7 +30,25 @@ pub const PREVIEW_LINES: usize = 8;
 pub const PREVIEW_BYTES: usize = 600;
 
 /// The bash tool.
-pub struct BashHand;
+pub struct BashHand {
+    /// The session's child-env policy (admitted MCP servers + config
+    /// layers), carried into the shell prelude so it survives
+    /// env-clearing sandbox backends.
+    session_env: crate::mcp::SessionSlot,
+}
+
+impl BashHand {
+    /// Hand over the voice's session slot.
+    pub fn new(session_env: crate::mcp::SessionSlot) -> Self {
+        Self { session_env }
+    }
+}
+
+impl Default for BashHand {
+    fn default() -> Self {
+        Self::new(Default::default())
+    }
+}
 
 impl Hand for BashHand {
     fn def(&self) -> HandDef {
@@ -62,7 +80,7 @@ impl Hand for BashHand {
     ) -> Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
         Box::pin(async move {
             let noop = |_: String| {};
-            Self.execute_streaming(args, ctx, &noop).await
+            self.execute_streaming(args, ctx, &noop).await
         })
     }
 }
@@ -115,8 +133,15 @@ impl BashHand {
             };
             restrict_spill_perms(&spill_path);
             let done_path = super::jobs::done_path(&spill_path);
+            // The session's MCP policy rides *inside* the child shell: a
+            // `ka mcp` grandchild enforces toggles it cannot see itself,
+            // and env-clearing sandbox backends (bwrap --clearenv, the
+            // landlock trampoline) cannot drop it because the shell sets
+            // it after the backend starts.
+            let session_pairs = crate::mcp::session_env_pairs(self.session_env.read().as_deref());
             let script = format!(
-                "( {command} ) > {} 2>&1; echo $? > {}",
+                "{}( {command} ) > {} 2>&1; echo $? > {}",
+                crate::mcp::session_env_prelude(&session_pairs),
                 sh_quote(&spill_path.to_string_lossy()),
                 sh_quote(&done_path.to_string_lossy()),
             );
@@ -458,7 +483,7 @@ mod tests {
         let got: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = got.clone();
         let progress = move |excerpt: String| sink.lock().push(excerpt);
-        let out = BashHand
+        let out = BashHand::default()
             .execute_streaming(
                 &json!({
                     "command": "for i in 1 2 3 4 5 6; do echo line-$i; sleep 0.12; done"
@@ -528,12 +553,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ka-bash-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ctx = ctx_for(&dir);
-        let out = BashHand
+        let out = BashHand::default()
             .execute(&json!({"command": "echo hello"}), &ctx)
             .await;
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("hello"));
-        let out = BashHand.execute(&json!({"command": "exit 3"}), &ctx).await;
+        let out = BashHand::default()
+            .execute(&json!({"command": "exit 3"}), &ctx)
+            .await;
         assert!(out.is_error);
         assert!(out.content.contains("(exit 3)"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -544,7 +571,7 @@ mod tests {
     // environment cannot break the fixture itself.
 
     async fn probe(ctx: &HandContext, expr: &str) -> String {
-        let out = BashHand
+        let out = BashHand::default()
             .execute(&json!({"command": format!("echo {expr}")}), ctx)
             .await;
         assert!(!out.is_error, "{expr}: {}", out.content);
@@ -564,7 +591,7 @@ mod tests {
     /// test process always has it and a stripped shell never
     /// fabricates it (unlike PATH, which bash rebuilds when absent).
     async fn child_env(ctx: &HandContext, var: &str) -> Option<String> {
-        let out = BashHand
+        let out = BashHand::default()
             .execute(&json!({"command": format!("printenv {var}")}), ctx)
             .await;
         if out.is_error {
@@ -646,7 +673,14 @@ mod tests {
             Some(ka_sandbox::proxy::NO_PROXY_LOOPBACK)
         );
         let http = child_env(&ctx, "http_proxy").await;
-        assert_eq!(http, Some(proxy.clone()), "lowercase variant injected too");
+        // the port can be re-created by a concurrent policy swap in the
+        // process-global proxy slot (test runs share one process); the
+        // injected loopback shape is what this test pins
+        assert!(
+            http.as_deref()
+                .is_some_and(|v| v.starts_with("http://127.0.0.1:")),
+            "lowercase variant injected too: {http:?}"
+        );
         // unrestricted policies inject nothing (proxy inert)
         ctx.sandbox = ka_sandbox::Policy::Off;
         ctx.shell_env.set.remove("HTTPS_PROXY");
@@ -656,6 +690,31 @@ mod tests {
     }
 
     /// `none` strips everything except `env_keep` and `env_set`.
+    /// The session's MCP policy reaches the child even though it is set
+    /// inside the shell (so env-clearing sandbox backends cannot drop it).
+    #[tokio::test]
+    async fn session_env_rides_the_child_shell() {
+        let dir = std::env::temp_dir().join(format!("ka-bash-session-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ctx_for(&dir);
+        let slot: crate::mcp::SessionSlot = Default::default();
+        *slot.write() = Some(vec!["ghost".to_string()]);
+        let out = BashHand::new(slot)
+            .execute(&json!({"command": "printenv KA_SESSION_MCP"}), &ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let line = out
+            .content
+            .lines()
+            .rev()
+            .find(|l| !l.starts_with("$ "))
+            .map(|l| l.trim().to_string())
+            .unwrap_or_default();
+        assert_eq!(line, r#"["ghost"]"#, "{}", out.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn env_policy_none_keeps_only_keep_and_set() {
         let dir = std::env::temp_dir().join(format!("ka-bash-env-none-{}", std::process::id()));
@@ -743,7 +802,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ctx = ctx_for(&dir);
         let started = std::time::Instant::now();
-        let out = BashHand
+        let out = BashHand::default()
             .execute(&json!({"command": "sleep 5", "timeout_ms": 300}), &ctx)
             .await;
         assert!(out.is_error);
@@ -760,7 +819,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ka-bash-cap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ctx = ctx_for(&dir);
-        let out = BashHand
+        let out = BashHand::default()
             .execute(&json!({"command": "seq 1 60000"}), &ctx)
             .await;
         assert!(!out.is_error);
@@ -783,7 +842,9 @@ mod tests {
         let meta = std::fs::metadata(&f).unwrap();
         ctx.ledger.lock().mint(&f, &meta);
         assert_eq!(ctx.ledger.lock().len(), 1);
-        BashHand.execute(&json!({"command": "true"}), &ctx).await;
+        BashHand::default()
+            .execute(&json!({"command": "true"}), &ctx)
+            .await;
         assert!(
             ctx.ledger.lock().is_empty(),
             "any bash run must invalidate the ledger"
@@ -815,7 +876,7 @@ mod tests {
         let ctx = ctx_for(&dir);
         let pidfile = dir.join("sleeper.pid");
         let cmd = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
-        let hand = BashHand;
+        let hand = BashHand::default();
         let args = json!({"command": cmd});
         let noop = |_: String| {};
         let task = tokio::spawn(async move { hand.execute_streaming(&args, &ctx, &noop).await });
@@ -848,7 +909,7 @@ mod tests {
         ctx.bash_background_ms = 80;
         let jobs = ctx.jobs.clone();
 
-        let out = BashHand
+        let out = BashHand::default()
             .execute(&json!({"command": "echo started; sleep 30"}), &ctx)
             .await;
         assert!(!out.is_error, "{}", out.content);
@@ -902,7 +963,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ka-bash-bg0-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let ctx = ctx_for(&dir);
-        let out = BashHand
+        let out = BashHand::default()
             .execute(&json!({"command": "echo quick"}), &ctx)
             .await;
         assert!(!out.is_error, "{}", out.content);

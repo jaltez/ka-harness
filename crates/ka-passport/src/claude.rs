@@ -721,9 +721,15 @@ mod tests {
         assert_eq!(src.vendors(), &[VENDOR.to_string()]);
     }
 
-    /// Local OAuth-token fake: asserts the request is a proper token
-    /// exchange/refresh, answers one JSON blob, records the body. The
-    /// listener lives in the spawned task for the rest of the test.
+    /// Local OAuth-token fake: serves the source's own `POST /token`
+    /// (`token_request` posts the endpoint URL as is), answers one JSON
+    /// blob and records the request. Anything else that reaches the
+    /// port is a stray — port probers on the host connect to fresh
+    /// loopback listeners with bare `GET /` requests — and is answered
+    /// `404` without consuming the response; a peer that never speaks,
+    /// closes early or resets is dropped, and the listener keeps
+    /// waiting. The listener lives in the spawned task for the rest of
+    /// the test.
     async fn serve_token_json(
         body: &'static str,
         captured: Arc<parking_lot::Mutex<Vec<String>>>,
@@ -732,29 +738,48 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut buf: Vec<u8> = Vec::new();
-            let mut tmp = [0u8; 8192];
             loop {
-                let n = sock.read(&mut tmp).await.unwrap();
-                if n == 0 {
-                    break;
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf: Vec<u8> = Vec::new();
+                let mut tmp = [0u8; 8192];
+                loop {
+                    let read = tokio::time::timeout(
+                        std::time::Duration::from_secs(10),
+                        sock.read(&mut tmp),
+                    )
+                    .await;
+                    let Ok(Ok(n)) = read else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if request_complete(&buf) {
+                        break;
+                    }
                 }
-                buf.extend_from_slice(&tmp[..n]);
-                if request_complete(&buf) {
-                    break;
+                if !buf.starts_with(b"POST /token") {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = sock.shutdown().await;
+                    continue;
                 }
+                captured
+                    .lock()
+                    .push(String::from_utf8_lossy(&buf).into_owned());
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(http.as_bytes()).await.unwrap();
+                sock.shutdown().await.ok();
+                return;
             }
-            captured
-                .lock()
-                .push(String::from_utf8_lossy(&buf).into_owned());
-            let http = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
-                 connection: close\r\n\r\n{body}",
-                body.len()
-            );
-            sock.write_all(http.as_bytes()).await.unwrap();
-            sock.shutdown().await.ok();
         });
         format!("http://{addr}/token")
     }
@@ -771,7 +796,18 @@ mod tests {
             .lines()
             .find_map(|l| l.strip_prefix("content-length:"))
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .is_none_or(|cl| buf.len() >= pos + 4 + cl)
+            .is_none_or(|cl| buf.len().saturating_sub(pos + 4) >= cl)
+    }
+
+    /// An oversized `Content-Length` must not overflow the completeness
+    /// check: the request simply is not complete yet.
+    #[test]
+    fn request_complete_rejects_an_oversized_content_length() {
+        let req = format!(
+            "POST /token HTTP/1.1\r\nContent-Length: {}\r\n\r\nbody",
+            usize::MAX
+        );
+        assert!(!request_complete(req.as_bytes()));
     }
 
     #[tokio::test]
@@ -814,6 +850,43 @@ mod tests {
             .unwrap();
         let err = src.wait_for_code(&listener, "st-42").await.unwrap_err();
         assert!(matches!(err, AuthError::Protocol { .. }), "got: {err:?}");
+    }
+
+    /// Stray connections never consume the loopback callback: a port
+    /// prober's bare `GET /` is answered `404`, a connection closed
+    /// without a word is dropped, and `wait_for_code` keeps waiting for
+    /// the browser's own `GET /callback`.
+    #[tokio::test]
+    async fn wait_for_code_ignores_stray_connections() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let src = ClaudePlanSource::with_store(Arc::new(MemoryStore::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // a port prober's probe
+        let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+        probe
+            .write_all(b"GET / HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        // a connection closed without a word
+        drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+        // the browser's own callback still lands
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /callback?code=abc123&state=st-42 HTTP/1.1\r\nhost: x\r\n\r\n")
+            .await
+            .unwrap();
+        let code = src.wait_for_code(&listener, "st-42").await.unwrap();
+        assert_eq!(code, "abc123");
+
+        let mut probe_response = Vec::new();
+        let _ = probe.read_to_end(&mut probe_response).await;
+        let probe_response = String::from_utf8_lossy(&probe_response).into_owned();
+        assert!(
+            probe_response.starts_with("HTTP/1.1 404"),
+            "stray answered: {probe_response}"
+        );
     }
 
     #[tokio::test]
@@ -863,6 +936,53 @@ mod tests {
         let st = src.status();
         assert!(st.logged_in);
         assert!(st.expires_at.unwrap() > unix_now() + 3_600);
+    }
+
+    /// Stray connections never consume the token fake's response: a
+    /// port prober's bare `GET /` is answered `404`, a connection
+    /// closed without a word is dropped, and the source's own
+    /// `POST /token` still gets the JSON blob.
+    #[tokio::test]
+    async fn serve_token_json_serves_only_the_token_request() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let captured = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let url = serve_token_json(
+            r#"{"access_token":"at-9","refresh_token":"rt-9","expires_in":7200}"#,
+            captured.clone(),
+        )
+        .await;
+        // host:port of the fake (its URL is `http://<addr>/token`)
+        let addr = url.trim_start_matches("http://").trim_end_matches("/token");
+        // a port prober's probe
+        let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+        probe
+            .write_all(b"GET / HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        // a connection closed without a word
+        drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+        // the source's own exchange still gets the blob
+        let src = test_source(Arc::new(MemoryStore::default()), &url);
+        let tokens = src
+            .exchange("the-code", "the-verifier", "http://127.0.0.1:5173/callback")
+            .await
+            .unwrap();
+        assert_eq!(tokens.access_token, "at-9");
+
+        let mut probe_response = Vec::new();
+        let _ = probe.read_to_end(&mut probe_response).await;
+        let probe_response = String::from_utf8_lossy(&probe_response).into_owned();
+        assert!(
+            probe_response.starts_with("HTTP/1.1 404"),
+            "stray answered: {probe_response}"
+        );
+        let captured = captured.lock().clone();
+        assert_eq!(captured.len(), 1, "only the token request: {captured:?}");
+        assert!(
+            captured[0].starts_with("POST /token HTTP/1.1"),
+            "{}",
+            captured[0]
+        );
     }
 
     #[tokio::test]

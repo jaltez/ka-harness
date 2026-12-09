@@ -1638,8 +1638,126 @@ pub(crate) fn wire_name(server: &str, raw: &str) -> String {
 /// The prefix every wire name from `server` shares. Feature toggles
 /// hide a server's eager hands through it — same cleaning as
 /// [`wire_name`], so an off-pattern server name still matches.
-pub(crate) fn wire_prefix(server: &str) -> String {
+pub fn wire_prefix(server: &str) -> String {
     format!("{}__", clean(server))
+}
+
+/// Per-voice slot holding the MCP servers its session admits (`None` =
+/// this voice owns no session: a read-only or team-member voice).
+pub type SessionSlot = std::sync::Arc<parking_lot::RwLock<Option<Vec<String>>>>;
+
+/// Child env carrying the session's admitted MCP server names as a JSON
+/// array (empty array = none). A `ka mcp tools|call` run through `bash`
+/// — CLI-mode discovery has no hand to hide — refuses any server it does
+/// not list: the fail-closed twin of the feature toggles, allowlist and
+/// safe mode, which a child process cannot see. JSON keeps names
+/// containing the old comma separator unambiguous.
+pub const SESSION_MCP_ENV: &str = "KA_SESSION_MCP";
+
+/// The names in `servers` the live toggles admit: neither `mcp` nor
+/// `mcp:<name>` disabled and — unless discovery is CLI mode, where MCP
+/// rides `bash` instead of hands — admitted by the positive allowlist.
+pub(crate) fn admitted_servers(
+    features: &crate::features::FeatureToggles,
+    servers: &[String],
+    mcp_cli: bool,
+) -> Vec<String> {
+    servers
+        .iter()
+        .filter(|name| features.server_enabled(name) && (mcp_cli || features.server_allowed(name)))
+        .cloned()
+        .collect()
+}
+
+/// The env keys the session exports; nothing a child inherits from an
+/// outer `ka` session may survive into it.
+pub(crate) const SESSION_ENV_KEYS: [&str; 4] = [
+    SESSION_MCP_ENV,
+    SESSION_CONFIG_ENV,
+    SESSION_PROFILE_ENV,
+    SESSION_NO_USER_CONFIG_ENV,
+];
+
+/// The session's child env pairs: the admitted servers (JSON; only when
+/// this voice owns a session) plus the process-wide config layers. The
+/// values are names and paths, never secrets.
+pub(crate) fn session_env_pairs(admitted: Option<&[String]>) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    if let Some(names) = admitted {
+        pairs.push((
+            SESSION_MCP_ENV.to_string(),
+            serde_json::to_string(names).unwrap_or_else(|_| "[]".to_string()),
+        ));
+    }
+    if let Some(config) = SESSION_CONFIG.read().clone() {
+        if !config.configs.is_empty() {
+            if let Ok(list) = std::env::join_paths(&config.configs) {
+                pairs.push((
+                    SESSION_CONFIG_ENV.to_string(),
+                    list.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        if let Some(profile) = &config.profile {
+            pairs.push((
+                SESSION_PROFILE_ENV.to_string(),
+                profile.to_string_lossy().into_owned(),
+            ));
+        }
+        if config.skip_user {
+            pairs.push((SESSION_NO_USER_CONFIG_ENV.to_string(), "1".to_string()));
+        }
+    }
+    pairs
+}
+
+/// A POSIX shell prelude carrying the session pairs *inside* the child
+/// shell. Used instead of `Command::env`: env-clearing sandbox backends
+/// (bwrap `--clearenv`, the landlock trampoline) re-add only the
+/// configured pass-through, so anything set on the backend process would
+/// be dropped before the command runs. The four keys are cleared first:
+/// a nested session must enforce only its own policy, not vars inherited
+/// from an outer `ka`.
+pub(crate) fn session_env_prelude(pairs: &[(String, String)]) -> String {
+    let mut out = String::from("unset ");
+    out.push_str(&SESSION_ENV_KEYS.join(" "));
+    out.push('\n');
+    for (name, value) in pairs {
+        out.push_str(&format!("export {name}={}\n", shell_quote(value)));
+    }
+    out
+}
+
+/// POSIX single-quote quoting for one shell word.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// The config layers the running session was built from, for `ka mcp`
+/// children. `None` = no session owns this process.
+static SESSION_CONFIG: parking_lot::RwLock<Option<SessionConfig>> = parking_lot::RwLock::new(None);
+
+/// Child env vars carrying [`SessionConfig`]: a path list of `--config`
+/// files, the profile file, and whether the user layer was skipped.
+pub const SESSION_CONFIG_ENV: &str = "KA_SESSION_CONFIG";
+pub const SESSION_PROFILE_ENV: &str = "KA_SESSION_PROFILE";
+pub const SESSION_NO_USER_CONFIG_ENV: &str = "KA_SESSION_NO_USER_CONFIG";
+
+/// A session's non-default config layers, so a `ka mcp` child spawned by
+/// `bash` resolves the same `[[mcp]]` servers the session did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionConfig {
+    /// Extra `--config` files, in load order.
+    pub configs: Vec<std::path::PathBuf>,
+    /// The profile layer.
+    pub profile: Option<std::path::PathBuf>,
+    /// `--ignore-user-config` was given.
+    pub skip_user: bool,
+}
+
+/// Publish the config layers the running session was built from.
+pub fn set_session_config_sources(config: SessionConfig) {
+    *SESSION_CONFIG.write() = Some(config);
 }
 
 /// Concatenate a tool result's text content parts.
@@ -2386,8 +2504,142 @@ for line in sys.stdin:
 
     // ------------------------------------------------------------- HTTP
 
+    /// The endpoint every HTTP fixture below is configured at, so the
+    /// request line the client's own requests carry is `POST /mcp`
+    /// (`HttpRpc::post_once` POSTs to the configured URL).
+    const MCP_REQUEST_LINE: &str = "POST /mcp";
+
+    /// How long a connection gets to finish its request before a
+    /// fixture stops waiting for it.
+    const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Read one complete HTTP request (head + body) off `sock`; `None`
+    /// when its request line does not start with one of `request_lines`
+    /// — the fate too of a connection that closes, resets, or fails to
+    /// finish within `read_timeout`. Stray connections — port probers on
+    /// the host reach a fresh loopback listener with bare `GET /`
+    /// requests — are answered `404` and closed here, so they never
+    /// reach a fixture's handler or consume a response meant for the
+    /// client.
+    async fn read_request(
+        mut sock: tokio::net::TcpStream,
+        request_lines: &[&str],
+        read_timeout: std::time::Duration,
+    ) -> Option<(tokio::net::TcpStream, Vec<u8>)> {
+        use tokio::io::AsyncReadExt;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 8192];
+        while !request_complete(&buf) {
+            let read = tokio::time::timeout(read_timeout, sock.read(&mut tmp)).await;
+            let Ok(Ok(n)) = read else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let own = request_lines
+            .iter()
+            .any(|line| buf.starts_with(line.as_bytes()));
+        if !own {
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = sock.shutdown().await;
+            return None;
+        }
+        Some((sock, buf))
+    }
+
+    /// Whether `buf` holds a whole request: the head ended and its
+    /// `Content-Length` body arrived.
+    fn request_complete(buf: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(buf) else {
+            return false;
+        };
+        let Some(head_end) = text.find("\r\n\r\n") else {
+            return false;
+        };
+        let cl = text
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("content-length:")
+                    .or_else(|| l.strip_prefix("Content-Length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        buf.len() >= head_end + 4 + cl
+    }
+
+    /// Stray connections never reach a fixture's handler: a port
+    /// prober's `GET /` is answered `404`, a connection closed without
+    /// a word and one held open past the read timeout are dropped, and
+    /// the client's own request still gets the canned response.
+    #[tokio::test]
+    async fn read_request_serves_only_the_client_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const CANNED: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fixture = tokio::spawn(async move {
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                let Some((mut sock, req)) = read_request(
+                    sock,
+                    &[MCP_REQUEST_LINE],
+                    std::time::Duration::from_millis(50),
+                )
+                .await
+                else {
+                    continue;
+                };
+                sock.write_all(CANNED).await.unwrap();
+                return req;
+            }
+        });
+        // a port prober's probe
+        let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+        probe
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut probe_response = Vec::new();
+        let _ = probe.read_to_end(&mut probe_response).await;
+        let probe_response = String::from_utf8_lossy(&probe_response).into_owned();
+        assert!(
+            probe_response.starts_with("HTTP/1.1 404"),
+            "{probe_response}"
+        );
+        // a connection closed without a word
+        drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+        // one held open past the read timeout
+        let held = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // the client's own request still gets the canned response
+        let mut own = tokio::net::TcpStream::connect(addr).await.unwrap();
+        own.write_all(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        let _ = own.read_to_end(&mut response).await;
+        let response = String::from_utf8_lossy(&response).into_owned();
+        assert!(response.ends_with("hello"), "{response}");
+        drop(held);
+        let captured = fixture.await.unwrap();
+        assert!(
+            captured.starts_with(b"POST /mcp "),
+            "{}",
+            String::from_utf8_lossy(&captured)
+        );
+    }
+
     /// Serve one raw HTTP request per connection; `handler` decides the
-    /// response from the request body.
+    /// response from the request body. Only the client's own requests
+    /// reach `handler` — strays are turned away first (see
+    /// [`read_request`]).
     type Handler = std::sync::Arc<
         dyn Fn(String, Vec<u8>) -> std::pin::Pin<Box<dyn Future<Output = Vec<u8>> + Send>>
             + Send
@@ -2396,37 +2648,16 @@ for line in sys.stdin:
 
     async fn serve_http(listener: tokio::net::TcpListener, handler: Handler) {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
+            let Ok((sock, _)) = listener.accept().await else {
                 return;
             };
             let handler = handler.clone();
             tokio::spawn(async move {
-                use tokio::io::AsyncReadExt;
-                let mut buf: Vec<u8> = Vec::new();
-                let mut tmp = [0u8; 8192];
-                loop {
-                    match sock.read(&mut tmp).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&tmp[..n]);
-                            if let Ok(text) = std::str::from_utf8(&buf) {
-                                if let Some(head_end) = text.find("\r\n\r\n") {
-                                    let cl = text
-                                        .lines()
-                                        .find_map(|l| {
-                                            l.strip_prefix("content-length:")
-                                                .or_else(|| l.strip_prefix("Content-Length:"))
-                                                .and_then(|v| v.trim().parse::<usize>().ok())
-                                        })
-                                        .unwrap_or(0);
-                                    if buf.len() >= head_end + 4 + cl {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                let Some((mut sock, buf)) =
+                    read_request(sock, &[MCP_REQUEST_LINE], REQUEST_READ_TIMEOUT).await
+                else {
+                    return;
+                };
                 let text = String::from_utf8_lossy(&buf).into_owned();
                 let split = text.find("\r\n\r\n").map(|p| (p, p + 4)).unwrap_or((0, 0));
                 let head = text[..split.0].to_string();
@@ -2558,8 +2789,9 @@ for line in sys.stdin:
     /// Minimal legacy-SSE server: GET /sse emits the endpoint event then
     /// forwards JSON-RPC responses written to the channel; POST
     /// /messages answers 202 and dispatches the response over SSE.
+    /// Stray connections are turned away before any branch runs (see
+    /// [`read_request`]).
     async fn legacy_sse_server(listener: tokio::net::TcpListener) {
-        use tokio::io::AsyncReadExt;
         let (tx, rx) = mpsc::channel::<Vec<u8>>(16);
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
         loop {
@@ -2569,20 +2801,19 @@ for line in sys.stdin:
             let tx = tx.clone();
             let rx = rx.clone();
             tokio::spawn(async move {
-                let mut sock = sock;
-                let mut buf: Vec<u8> = Vec::new();
-                let mut tmp = [0u8; 8192];
-                loop {
-                    match sock.read(&mut tmp).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&tmp[..n]);
-                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                    }
-                }
+                // the client's three request lines: the streamable probe
+                // POSTs to the configured URL, the fallback GETs it for
+                // the SSE stream, and requests then POST to the endpoint
+                // the `endpoint` event named
+                let Some((mut sock, buf)) = read_request(
+                    sock,
+                    &["GET /sse", "POST /sse", "POST /messages"],
+                    REQUEST_READ_TIMEOUT,
+                )
+                .await
+                else {
+                    return;
+                };
                 let req = String::from_utf8_lossy(&buf).into_owned();
                 if req.starts_with("GET /sse") {
                     let _ = sock
@@ -3129,6 +3360,105 @@ for line in sys.stdin:
         assert_eq!(
             elicitation_result(Some(0), &ask),
             json!({"action": "accept"})
+        );
+    }
+
+    #[test]
+    fn admitted_servers_follow_toggles_allowlist_and_cli_mode() {
+        use ka_protocol::FeatureSpec;
+        let servers = vec!["github".to_string(), "gitlab".to_string()];
+        let all = crate::features::FeatureToggles::slot_with(Vec::new(), Vec::new());
+        assert_eq!(
+            admitted_servers(&all.read(), &servers, false),
+            ["github", "gitlab"]
+        );
+
+        let off = crate::features::FeatureToggles::slot_with(
+            vec![FeatureSpec::McpServer("github".into())],
+            Vec::new(),
+        );
+        assert_eq!(admitted_servers(&off.read(), &servers, true), ["gitlab"]);
+
+        // hands hide behind the allowlist; the CLI path rides bash
+        let narrow = crate::features::FeatureToggles::slot_with(
+            Vec::new(),
+            vec!["read".to_string(), "mcp:gitlab".to_string()],
+        );
+        assert_eq!(
+            admitted_servers(&narrow.read(), &servers, false),
+            ["gitlab"]
+        );
+        assert_eq!(
+            admitted_servers(&narrow.read(), &servers, true),
+            ["github", "gitlab"]
+        );
+    }
+
+    #[test]
+    fn session_env_carries_the_admitted_names_as_json() {
+        let names = vec!["github".to_string(), "a,b".to_string()];
+        let pairs = session_env_pairs(Some(&names));
+        let mcp = pairs
+            .iter()
+            .find(|(k, _)| k == SESSION_MCP_ENV)
+            .expect("admitted pair");
+        assert_eq!(mcp.1, r#"["github","a,b"]"#);
+        let parsed: Vec<String> = serde_json::from_str(&mcp.1).unwrap();
+        assert_eq!(parsed, names, "a comma-bearing name stays one server");
+        // no session: nothing to enforce, and no key exported at all
+        assert!(
+            !session_env_pairs(None)
+                .iter()
+                .any(|(k, _)| k == SESSION_MCP_ENV)
+        );
+    }
+
+    #[test]
+    fn session_env_carries_the_config_layers() {
+        set_session_config_sources(SessionConfig {
+            configs: vec!["/a.toml".into(), "/b.toml".into()],
+            profile: Some("/p.toml".into()),
+            skip_user: true,
+        });
+        let exported = session_env_pairs(Some(&["github".to_string()]));
+        let list = std::env::join_paths(["/a.toml", "/b.toml"])
+            .map(|l| l.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        assert!(
+            exported.contains(&(SESSION_CONFIG_ENV.to_string(), list)),
+            "{exported:?}"
+        );
+        assert!(
+            exported.contains(&(SESSION_PROFILE_ENV.to_string(), "/p.toml".to_string())),
+            "{exported:?}"
+        );
+        assert!(
+            exported.contains(&(SESSION_NO_USER_CONFIG_ENV.to_string(), "1".to_string())),
+            "{exported:?}"
+        );
+    }
+
+    #[test]
+    fn session_env_prelude_clears_inherited_keys_and_quotes_values() {
+        let pairs = vec![
+            (SESSION_MCP_ENV.to_string(), r#"["github"]"#.to_string()),
+            ("KA_TEST_QUOTED".to_string(), "a'b c".to_string()),
+        ];
+        let prelude = session_env_prelude(&pairs);
+        assert!(
+            prelude.starts_with(
+                "unset KA_SESSION_MCP KA_SESSION_CONFIG KA_SESSION_PROFILE \
+                 KA_SESSION_NO_USER_CONFIG\n"
+            ),
+            "{prelude}"
+        );
+        assert!(
+            prelude.contains(r#"export KA_SESSION_MCP='["github"]'"#),
+            "{prelude}"
+        );
+        assert!(
+            prelude.contains(r#"export KA_TEST_QUOTED='a'\''b c'"#),
+            "{prelude}"
         );
     }
 }

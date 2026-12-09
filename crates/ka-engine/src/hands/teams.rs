@@ -223,7 +223,12 @@ impl TeamTable {
     /// member's own `SetName` path, queued before the opening prompt so
     /// it lands while the member is still idle). The opening prompt
     /// runs immediately — the member is born working.
-    pub async fn spawn(&self, name: &str, prompt: &str) -> Result<String, String> {
+    pub async fn spawn(
+        &self,
+        name: &str,
+        prompt: &str,
+        session_env: &crate::mcp::SessionSlot,
+    ) -> Result<String, String> {
         if crate::conventions::bare_mode() {
             return Err("team: unavailable in safe mode".to_string());
         }
@@ -269,8 +274,12 @@ impl TeamTable {
         member_cfg.cwd = Some(self.inner.cwd.to_string_lossy().into_owned());
         member_cfg.mode = Some(*self.inner.mode.read());
         let speaker = self.inner.speakers.as_ref().map(|f| f());
-        let (handle, task) =
-            crate::engine::spawn_leaf(member_cfg, self.inner.catalog.clone(), speaker);
+        let (handle, task) = crate::engine::spawn_leaf(
+            member_cfg,
+            self.inner.catalog.clone(),
+            speaker,
+            session_env.clone(),
+        );
         // order matters: the strand name lands first (the member is
         // idle during bootstrap), the opening prompt second. Both
         // buffer in the engine's command channel.
@@ -696,12 +705,24 @@ async fn watch_member(
 /// tier via [`Hand::clearance_for`].
 pub struct TeamsHand {
     table: TeamTable,
+    /// The parent session's child-env policy: members are part of the
+    /// same session, so their bash children enforce it too.
+    session_env: crate::mcp::SessionSlot,
 }
 
 impl TeamsHand {
     /// Hand over the shared table.
     pub fn new(table: TeamTable) -> Self {
-        Self { table }
+        Self {
+            table,
+            session_env: Default::default(),
+        }
+    }
+
+    /// Carry the parent session's env slot into spawned members.
+    pub fn with_session_env(mut self, session_env: crate::mcp::SessionSlot) -> Self {
+        self.session_env = session_env;
+        self
     }
 }
 
@@ -776,7 +797,7 @@ impl Hand for TeamsHand {
                     let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
                         return ToolOutput::err("team spawn: missing required 'prompt'");
                     };
-                    match self.table.spawn(name, prompt).await {
+                    match self.table.spawn(name, prompt, &self.session_env).await {
                         Ok(msg) => ToolOutput::ok(msg),
                         Err(e) => ToolOutput::err(e),
                     }

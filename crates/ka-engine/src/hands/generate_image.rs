@@ -728,40 +728,157 @@ mod tests {
         );
     }
 
+    /// How long a connection gets to finish its request before the
+    /// fixture stops waiting for it.
+    const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Accept the next connection whose request line starts with
+    /// `request_line` and read its whole request (head + body); `None`
+    /// only once the listener stops accepting. Stray connections — port
+    /// probers on the host reach a fresh loopback listener with bare
+    /// `GET /` requests — are answered `404` and skipped, so they never
+    /// take the fixture's canned response; one that closes without a
+    /// word, resets, or fails to finish within `read_timeout` is dropped
+    /// the same way.
+    fn accept_request(
+        listener: &std::net::TcpListener,
+        request_line: &str,
+        read_timeout: std::time::Duration,
+    ) -> Option<(std::net::TcpStream, Vec<u8>)> {
+        use std::io::{Read as _, Write as _};
+        loop {
+            let (mut stream, _) = listener.accept().ok()?;
+            let _ = stream.set_read_timeout(Some(read_timeout));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            while !request_complete(&buf) {
+                // a stray that keeps dribbling bytes is dropped rather
+                // than drained forever
+                if buf.len() >= 64 * 1024 {
+                    break;
+                }
+                match stream.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+                // bail as soon as the buffered prefix can no longer be
+                // the request the fixture expects
+                let line = request_line.as_bytes();
+                if !(buf.starts_with(line) || line.starts_with(&buf)) {
+                    break;
+                }
+            }
+            if !buf.starts_with(request_line.as_bytes()) {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+                continue;
+            }
+            return Some((stream, buf));
+        }
+    }
+
+    /// Whether `buf` holds a whole request: the head ended and the
+    /// `Content-Length` body arrived (none declared = no body).
+    fn request_complete(buf: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(buf);
+        let Some(head_end) = text.find("\r\n\r\n") else {
+            return false;
+        };
+        text.lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .is_none_or(|cl| buf.len().saturating_sub(head_end + 4) >= cl)
+    }
+
+    /// An oversized `Content-Length` must not overflow the completeness
+    /// check: the request simply is not complete yet.
+    #[test]
+    fn request_complete_rejects_an_oversized_content_length() {
+        let req = format!(
+            "POST /v1/images/generations HTTP/1.1\r\nContent-Length: {}\r\n\r\nbody",
+            usize::MAX
+        );
+        assert!(!request_complete(req.as_bytes()));
+    }
+
+    /// Stray connections never take the fixture's canned response: a
+    /// port prober's `GET /` is answered `404`, a connection closed
+    /// without a word and one held open past the read timeout are
+    /// dropped, and the hand's own request is still served.
+    #[test]
+    fn accept_request_serves_only_the_hand_request() {
+        use std::io::{Read as _, Write as _};
+        const CANNED: &[u8] =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fixture = std::thread::spawn(move || {
+            let (mut stream, req) = accept_request(
+                &listener,
+                "POST /v1/images/generations",
+                std::time::Duration::from_millis(50),
+            )
+            .unwrap();
+            stream.write_all(CANNED).unwrap();
+            req
+        });
+        // a port prober's probe
+        let mut probe = std::net::TcpStream::connect(addr).unwrap();
+        probe
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut probe_response = Vec::new();
+        let _ = probe.read_to_end(&mut probe_response);
+        let probe_response = String::from_utf8_lossy(&probe_response).into_owned();
+        assert!(
+            probe_response.starts_with("HTTP/1.1 404"),
+            "{probe_response}"
+        );
+        // a connection closed without a word
+        drop(std::net::TcpStream::connect(addr).unwrap());
+        // one held open past the read timeout
+        let held = std::net::TcpStream::connect(addr).unwrap();
+        // the hand's own request still gets the canned response
+        let mut own = std::net::TcpStream::connect(addr).unwrap();
+        own.write_all(
+            b"POST /v1/images/generations HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        let _ = own.read_to_end(&mut response);
+        let response = String::from_utf8_lossy(&response).into_owned();
+        assert!(response.ends_with("hello"), "{response}");
+        drop(held);
+        let captured = fixture.join().unwrap();
+        assert!(
+            captured.starts_with(b"POST /v1/images/generations "),
+            "{}",
+            String::from_utf8_lossy(&captured)
+        );
+    }
+
     #[tokio::test]
     async fn write_path_against_a_local_fixture() {
-        use std::io::{Read as _, Write as _};
+        use std::io::Write as _;
         // a tiny local images API: one POST that answers openai-style
-        // b64_json with the canonical 1x1 PNG
+        // b64_json with the canonical 1x1 PNG; stray connections are
+        // turned away by `accept_request`
         let png1x1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 8192];
-            loop {
-                match stream.read(&mut tmp) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        buf.extend_from_slice(&tmp[..n]);
-                        let s = String::from_utf8_lossy(&buf).into_owned();
-                        let Some(pos) = s.find("\r\n\r\n") else {
-                            continue;
-                        };
-                        let complete = s.lines().find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .map(|v| v.trim().parse::<usize>().ok())
-                        });
-                        if let Some(Some(cl)) = complete {
-                            if buf.len() >= pos + 4 + cl {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            // the hand POSTs `build_request`'s URL, `{base}/v1/images/generations`
+            let (mut stream, _) = accept_request(
+                &listener,
+                "POST /v1/images/generations",
+                REQUEST_READ_TIMEOUT,
+            )
+            .unwrap();
             let body = format!("{{\"data\": [{{\"b64_json\": \"{png1x1}\"}}]}}");
             let http = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\

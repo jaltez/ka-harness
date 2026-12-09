@@ -489,6 +489,29 @@ async fn handle_responses_event(
         "response.completed" | "response.incomplete" => {
             *saw_terminal = true;
             let response = &v["response"];
+            // a refusal the stream announced only inside the final
+            // response object (no `response.refusal.*` event forwarded)
+            let refusal_part = response
+                .get("output")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("content")
+                            .and_then(Value::as_array)
+                            .is_some_and(|parts| {
+                                parts.iter().any(|part| {
+                                    part.get("type").and_then(Value::as_str) == Some("refusal")
+                                })
+                            })
+                    })
+                });
+            if refusal_part {
+                return Err(WireError {
+                    class: ka_protocol::ErrorClass::Protocol,
+                    retryable: false,
+                    message: "safety classifier refused this turn (refusal)".to_string(),
+                });
+            }
             if response
                 .pointer("/incomplete_details/reason")
                 .and_then(Value::as_str)

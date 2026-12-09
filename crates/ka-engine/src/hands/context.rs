@@ -10,12 +10,17 @@
 //! - Pair preservation: dropping an `assistant` message with tool calls
 //!   automatically includes its paired `tool` message (and vice versa), so
 //!   the wire never sees an orphaned `tool_use` / `tool_result`.
+//! - User words stay the user's: `replace` never rewrites a `user`
+//!   message, and the live prompt / operator steers (rows not yet
+//!   persisted) cannot be dropped — the strand would have no original
+//!   to keep.
 //! - Append-only persistence: the engine translates committed edits to
 //!   persisted history into `ka_strand::Record::ContextEdit` records,
 //!   leaving the underlying JSONL strand immutable and replayable.
 //! - Automatic rollback: if the provider rejects the edited history on the
-//!   very next request, the voice restores the pre-edit snapshot and feeds
-//!   the error back to the model.
+//!   very next request, the voice restores the pre-edit state and tells
+//!   the model — on the wire only, never in the strand — that the edit
+//!   did not take effect.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -67,6 +72,9 @@ pub struct ContextState {
     /// Editable entries snapshot (excludes the current step's in-flight
     /// assistant call message so the model cannot amputate the active call).
     pub entries: Vec<ContextEntryView>,
+    /// Rows in `entries[..persisted_len]` are already in the strand; an
+    /// unpersisted `user` row is the live prompt or an operator steer.
+    pub persisted_len: usize,
     /// Validated edits queued during the current step.
     pub pending: Vec<ContextOp>,
 }
@@ -100,7 +108,7 @@ impl Hand for ContextHand {
                     "action": {
                         "type": "string",
                         "enum": ["inspect", "drop", "replace"],
-                        "description": "inspect: list messages with token sizes; drop: remove stale indices or start..=end range; replace: replace one message with a concise summary"
+                        "description": "inspect: list messages with token sizes; drop: remove stale indices or start..=end range; replace: replace one assistant or tool message with a concise summary (never a user message)"
                     },
                     "indices": {
                         "type": "array",
@@ -158,6 +166,11 @@ impl Hand for ContextHand {
     }
 }
 
+/// Rows `inspect` lists at most. Past the cap only the biggest entries
+/// are shown: the tool exists to save tokens, and the small rows are not
+/// where the tokens are.
+const INSPECT_MAX_ROWS: usize = 64;
+
 fn render_inspect(entries: &[ContextEntryView]) -> String {
     if entries.is_empty() {
         return "context: no prior messages to edit yet".to_string();
@@ -168,12 +181,32 @@ fn render_inspect(entries: &[ContextEntryView]) -> String {
         entries.len(),
         total
     );
-    for e in entries {
+    let shown: Vec<&ContextEntryView> = if entries.len() <= INSPECT_MAX_ROWS {
+        entries.iter().collect()
+    } else {
+        let mut ranked: Vec<&ContextEntryView> = entries.iter().collect();
+        ranked.sort_by_key(|e| std::cmp::Reverse(e.tokens));
+        ranked.truncate(INSPECT_MAX_ROWS);
+        let hidden_tokens: u64 = total - ranked.iter().map(|e| e.tokens).sum::<u64>();
+        out.push_str(&format!(
+            "(showing the {INSPECT_MAX_ROWS} largest of {} entries; the other {} hold ~{} \
+             tokens)\n",
+            entries.len(),
+            entries.len() - INSPECT_MAX_ROWS,
+            hidden_tokens
+        ));
+        ranked.sort_by_key(|e| e.index);
+        ranked
+    };
+    for e in shown {
         out.push_str(&format!(
             "#{:<3} [{:<9}] ~{:>6} tok  {}\n",
             e.index, e.role, e.tokens, e.summary
         ));
     }
+    out.push_str(
+        "(indices are this request's view — re-inspect after any edit, drop or compaction)\n",
+    );
     out
 }
 
@@ -224,6 +257,16 @@ fn exec_drop(state: &mut ContextState, args: &Value) -> ToolOutput {
         return ToolOutput::err("context drop: pass 'indices' or 'start'+'end'");
     }
 
+    if let Some(i) = wanted
+        .iter()
+        .copied()
+        .find(|&i| state.entries[i].role == "user" && i >= state.persisted_len)
+    {
+        return ToolOutput::err(format!(
+            "context drop: #{i} is the live prompt or an operator steer — it cannot be dropped"
+        ));
+    }
+
     // Expand to preserve assistant(calls) <-> tool(results) adjacency pairs.
     let mut expanded = wanted.clone();
     for &i in &wanted {
@@ -242,11 +285,20 @@ fn exec_drop(state: &mut ContextState, args: &Value) -> ToolOutput {
 
     let indices: Vec<usize> = expanded.into_iter().collect();
     let freed: u64 = indices.iter().map(|&i| state.entries[i].tokens).sum();
-    let label: Vec<String> = indices.iter().map(|i| format!("#{i}")).collect();
+    // the tool exists to save tokens: never echo an unbounded index list
+    let mut shown = indices
+        .iter()
+        .take(16)
+        .map(|i| format!("#{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if indices.len() > 16 {
+        shown.push_str(&format!(" … and {} more", indices.len() - 16));
+    }
     state.pending.push(ContextOp::Drop(indices));
     ToolOutput::ok(format!(
         "scheduled drop of {} (~{freed} tokens freed after this step)",
-        label.join(", ")
+        shown
     ))
 }
 
@@ -264,6 +316,12 @@ fn exec_replace(state: &mut ContextState, args: &Value) -> ToolOutput {
             "context replace: index {index} out of range (valid: 0..{})",
             n.saturating_sub(1)
         ));
+    }
+
+    if state.entries[index].role == "user" {
+        return ToolOutput::err(
+            "context replace: user messages are never rewritten — drop a stale turn instead",
+        );
     }
     let Some(replacement) = args.get("replacement").and_then(Value::as_str) else {
         return ToolOutput::err("context replace: missing required 'replacement'");
@@ -321,6 +379,7 @@ mod tests {
     fn drop_expands_tool_call_pair_automatically() {
         let mut state = ContextState {
             entries: sample_entries(),
+            persisted_len: 0,
             pending: Vec::new(),
         };
         let out = exec_drop(&mut state, &json!({"indices": [2]}));
@@ -334,6 +393,7 @@ mod tests {
         let mut state = ContextState {
             entries: sample_entries(),
             pending: Vec::new(),
+            persisted_len: 0,
         };
         let out = exec_drop(&mut state, &json!({"start": 0, "end": 2}));
         assert!(out.is_error);
@@ -345,6 +405,7 @@ mod tests {
         let mut state = ContextState {
             entries: sample_entries(),
             pending: Vec::new(),
+            persisted_len: 0,
         };
         let out = exec_replace(
             &mut state,
@@ -366,5 +427,102 @@ mod tests {
         assert!(text.contains("3 messages, ~9130 tokens"));
         assert!(text.contains("#2"));
         assert!(text.contains("huge file output"));
+        assert!(
+            text.contains("re-inspect"),
+            "stale-index warning rides the view: {text}"
+        );
+    }
+
+    #[test]
+    fn drop_confirmation_is_bounded() {
+        // a token-saving tool must not echo an unbounded index list
+        let entries: Vec<ContextEntryView> = (0..40)
+            .map(|index| ContextEntryView {
+                index,
+                role: "tool",
+                tokens: 1,
+                has_calls: false,
+                has_results: false,
+                summary: String::new(),
+            })
+            .collect();
+        let mut state = ContextState {
+            entries,
+            persisted_len: 0,
+            pending: Vec::new(),
+        };
+        let out = exec_drop(&mut state, &json!({"start": 0, "end": 38}));
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("… and 23 more"), "{}", out.content);
+        assert!(out.content.len() < 400, "bounded: {}", out.content.len());
+    }
+
+    #[test]
+    fn replace_never_rewrites_a_user_message() {
+        let mut state = ContextState {
+            persisted_len: 1,
+            ..Default::default()
+        };
+        state.entries = sample_entries();
+        let out = exec_replace(
+            &mut state,
+            &json!({"index": 0, "replacement": "summarized"}),
+        );
+        assert!(out.is_error, "user words are not the model's to rewrite");
+        assert!(state.pending.is_empty());
+    }
+
+    #[test]
+    fn drop_spares_the_live_prompt_but_may_drop_a_persisted_user_turn() {
+        let mut entries = sample_entries();
+        entries.push(ContextEntryView {
+            index: 3,
+            role: "user",
+            tokens: 50,
+            has_calls: false,
+            has_results: false,
+            summary: "the live prompt".into(),
+        });
+        let mut state = ContextState {
+            entries,
+            persisted_len: 3,
+            pending: Vec::new(),
+        };
+        let out = exec_drop(&mut state, &json!({"indices": [3]}));
+        assert!(out.is_error, "{}", out.content);
+        assert!(state.pending.is_empty());
+        // a range that sweeps it up is refused too
+        let out = exec_drop(&mut state, &json!({"start": 2, "end": 3}));
+        assert!(out.is_error, "{}", out.content);
+        // the persisted user turn is a stale turn like any other
+        let out = exec_drop(&mut state, &json!({"indices": [0]}));
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(state.pending, vec![ContextOp::Drop(vec![0])]);
+    }
+
+    #[test]
+    fn inspect_lists_the_largest_entries_once_the_history_is_long() {
+        let entries: Vec<ContextEntryView> = (0..100)
+            .map(|index| ContextEntryView {
+                index,
+                role: "tool",
+                tokens: 100 * index as u64,
+                has_calls: false,
+                has_results: true,
+                summary: format!("row {index}"),
+            })
+            .collect();
+        let text = render_inspect(&entries);
+        let rows = text.lines().filter(|l| l.starts_with('#')).count();
+        assert_eq!(rows, INSPECT_MAX_ROWS, "the listing is bounded");
+        assert!(
+            text.contains("showing the 64 largest of 100 entries"),
+            "{text}"
+        );
+        assert!(text.contains("#99 "), "the biggest row is listed");
+        assert!(
+            !text.contains("#0 "),
+            "the smallest rows are the ones left out"
+        );
     }
 }

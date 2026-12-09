@@ -279,14 +279,16 @@ pub struct Guards {
 }
 
 /// Shell environment policy ([shell]): what environment bash (and
-/// monitor-spawned) children inherit. Default `all` — today's
-/// behavior, the full parent environment.
+/// monitor-spawned) children inherit from the parent. Default `all` —
+/// the full parent environment. The internal `KA_SESSION_*` policy vars
+/// always ride the sandboxed command's shell prelude, whatever the mode.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct Shell {
     /// `"all"` (default: inherit everything), `"core"` (only the
     /// core shell vars: PATH/HOME/SHELL/TERM/TMPDIR/USER/LOGNAME/LANG)
-    /// or `"none"` (empty environment).
+    /// or `"none"` (inherit no parent vars; the internal `KA_SESSION_*`
+    /// policy vars still come from the shell prelude).
     pub env: Option<ShellEnvMode>,
     /// Extra vars to pass through under `"core"`/`"none"` (names, not
     /// values — the parent's value for each name is inherited). Under
@@ -308,7 +310,9 @@ pub enum ShellEnvMode {
     All,
     /// Only the core shell vars (plus `env_keep`/`env_set`).
     Core,
-    /// An empty environment (plus `env_keep`/`env_set`).
+    /// No inherited parent environment (plus `env_keep`/`env_set`);
+    /// the always-carried internal `KA_SESSION_*` policy vars still
+    /// arrive via the sandboxed command's shell prelude.
     None,
 }
 
@@ -951,7 +955,8 @@ pub struct LintRule {
 #[serde(deny_unknown_fields, default)]
 pub struct Pokes {
     /// Maximum auto-poke rounds per user prompt (0 disables; unset
-    /// layers keep the lower layer, default 3).
+    /// layers keep the lower layer — default 3, 0 under
+    /// `posture = "minimal"`).
     pub max: Option<u32>,
 }
 
@@ -995,9 +1000,10 @@ pub struct Context {
     /// `off`.
     pub cache_warming: Option<String>,
     /// Append a one-line resource meter (`[ka] step N | ctx ...`) to
-    /// tool results and follow-up turns so the model sees its own
-    /// context consumption, cache hit rate, cost, and elapsed time.
-    /// Default false (`true` in the `minimal` posture).
+    /// the latest tool result and to follow-up turns so the model sees
+    /// its own context consumption, cache hit rate, cost, and elapsed
+    /// time. An overlay on outgoing requests only: nothing is persisted
+    /// into the strand. Default false (`true` in the `minimal` posture).
     pub model_meter: Option<bool>,
     /// Expose the append-only `context` hand so the model can inspect,
     /// shorten, or drop stale messages from its own working memory
@@ -1078,17 +1084,25 @@ pub enum Posture {
     #[default]
     Standard,
     /// Lean posture for frontier models: core hands only
-    /// (`MINIMAL_CORE_HANDS`), model-facing meter, append-only model
-    /// context editing, overflow-only compaction, zero auto-pokes, and
-    /// CLI-mode MCP discovery. Any explicitly set config field still
-    /// overrides the posture default.
+    /// (`MINIMAL_CORE_HANDS`; `mcp` hands join when discovery is
+    /// explicitly `eager` or `lazy`), model-facing meter, append-only
+    /// model context editing, overflow-only compaction, zero auto-pokes,
+    /// and CLI-mode MCP discovery. Any explicitly set config field still
+    /// overrides the posture default. An explicit `[features] allow`
+    /// REPLACES the core list (it is not additive); an explicitly empty
+    /// `allow = []` is treated as unset, so the core list stands. Other
+    /// tiers stay hidden even when enabled (LSP, debug, web): name their
+    /// hands in `[features] allow` to use them under `minimal`.
     Minimal,
 }
 
 /// Default positive hand allowlist under `posture = "minimal"` when
-/// `[features] allow` is left empty.
-pub const MINIMAL_CORE_HANDS: [&str; 7] =
-    ["read", "edit", "write", "bash", "glob", "grep", "context"];
+/// `[features] allow` is left empty. `jobs` is core by necessity: `bash`
+/// promotes any command still running after `background_after_ms` to a
+/// job and answers "poll with jobs".
+pub const MINIMAL_CORE_HANDS: [&str; 8] = [
+    "read", "edit", "write", "bash", "glob", "grep", "jobs", "context",
+];
 
 /// Engine configuration. All fields optional at the data level; resolution
 /// order is applied by [`Config::overlay`] consumers.
@@ -1821,18 +1835,33 @@ impl Config {
         self.effective_posture() == Posture::Minimal && self.context.autocompact_pct.is_none()
     }
 
-    /// Effective positive hand allowlist: explicit `[features] allow`
-    /// wins; otherwise `minimal` posture narrows to `MINIMAL_CORE_HANDS`,
-    /// and `standard` keeps all registered hands.
+    /// The hand allowlist `posture = "minimal"` derives when
+    /// `[features] allow` is empty: the core hands, plus `mcp` when
+    /// discovery is explicitly `eager`/`lazy` — those spawn servers
+    /// whose hands must then be visible (`cli` needs no hand).
+    pub fn minimal_core_allow(mcp_hands: bool) -> Vec<String> {
+        MINIMAL_CORE_HANDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .chain(mcp_hands.then(|| "mcp".to_string()))
+            .collect()
+    }
+
+    /// Effective positive hand allowlist: an explicit `[features] allow`
+    /// wins and REPLACES the posture's core list (it is not additive; an
+    /// empty list counts as unset); otherwise `minimal` posture narrows
+    /// to [`Config::minimal_core_allow`], and `standard` keeps all
+    /// registered hands.
     pub fn effective_features_allow(&self) -> Vec<String> {
         if !self.features.allow.is_empty() {
             return self.features.allow.clone();
         }
         if self.effective_posture() == Posture::Minimal {
-            return MINIMAL_CORE_HANDS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect();
+            let mcp_hands = matches!(
+                self.tools.mcp.discovery,
+                Some(McpDiscovery::Eager | McpDiscovery::Lazy)
+            );
+            return Self::minimal_core_allow(mcp_hands);
         }
         Vec::new()
     }
@@ -3595,6 +3624,21 @@ rules = [
         assert!(Config::parse_layer("[shell]\nnonsense = 1\n", "u").is_err());
     }
 
+    /// `[snapshots] mode` is pinned by contract: `"git"` selects the git
+    /// store, the default is per-file, and a misspelled key names itself
+    /// instead of silently falling back.
+    #[test]
+    fn snapshots_mode_parses_and_rejects_unknown_keys() {
+        let git = Config::parse_layer("[snapshots]\nmode = \"git\"\n", "user").unwrap();
+        assert_eq!(git.effective_snapshot_mode(), SnapshotMode::Git);
+        let err = Config::parse_layer("[snapshots]\nmodes = \"git\"\n", "user").unwrap_err();
+        assert!(err.to_string().contains("modes"), "{err}");
+        assert_eq!(
+            Config::default().effective_snapshot_mode(),
+            SnapshotMode::Files
+        );
+    }
+
     /// PERM-02/07/08: guard + permission vocabulary parses; unknown
     /// values hard-error through the typed enums.
     #[test]
@@ -3718,11 +3762,22 @@ mod tui_config_tests {
         assert!(!min.effective_mcp_lazy());
         assert_eq!(
             min.effective_features_allow(),
-            MINIMAL_CORE_HANDS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect::<Vec<_>>()
+            Config::minimal_core_allow(false)
         );
+        // an explicit eager/lazy discovery spawns servers: their hands
+        // must be visible under minimal too (cli needs none)
+        for (discovery, mcp_hands) in [("eager", true), ("lazy", true), ("cli", false)] {
+            let cfg = Config::parse_layer(
+                &format!("posture = \"minimal\"\n[tools.mcp]\ndiscovery = \"{discovery}\"\n"),
+                "user",
+            )
+            .unwrap();
+            assert_eq!(
+                cfg.effective_features_allow(),
+                Config::minimal_core_allow(mcp_hands),
+                "discovery = {discovery}"
+            );
+        }
 
         // Explicit field overrides win over posture defaults
         let mut custom = min;

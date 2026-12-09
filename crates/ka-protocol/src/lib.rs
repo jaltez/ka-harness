@@ -679,7 +679,10 @@ pub struct ReplayedMessage {
 pub struct McpSummary {
     /// Configured server name.
     pub name: String,
-    /// Whether spawn + handshake + tool listing succeeded.
+    /// Whether the server is usable under the session's discovery mode
+    /// (not necessarily "spawn + handshake succeeded"): `eager`/`lazy`
+    /// report `true` only after spawn, handshake and tool listing
+    /// succeed; `cli` discovery reports `true` without spawning at all.
     pub ok: bool,
     /// Tools the server advertises (0 when `ok` is false).
     pub tools: usize,

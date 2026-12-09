@@ -2518,15 +2518,17 @@ fn ask_detail_rows(detail: &str, max: usize, width: usize) -> Vec<ratatui::text:
     // one rendered row and the budget is exact
     let mut rows: Vec<ratatui::text::Line<'static>> = Vec::new();
     let mut budget = max;
-    if budget >= 3 && !picked.is_empty() {
+    let path = detail
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("+++ b/")
+                .or_else(|| l.strip_prefix("--- a/"))
+        })
+        .unwrap_or("");
+    // the `path +N -M` summary leads only a real change: a bash
+    // description or other prose gets no empty `  +0 -0` row
+    if budget >= 3 && !picked.is_empty() && !(path.is_empty() && adds == 0 && dels == 0) {
         // a summary leads only when a change can still follow it
-        let path = detail
-            .lines()
-            .find_map(|l| {
-                l.strip_prefix("+++ b/")
-                    .or_else(|| l.strip_prefix("--- a/"))
-            })
-            .unwrap_or("");
         rows.push(ratatui::text::Line::from(vec![Span::styled(
             trunc_cols(&format!("{path}  +{adds} -{dels}"), width),
             faint,
@@ -3658,6 +3660,21 @@ fn rewind_items_from(
                     ka_strand::Record::Rewind { kept_from, .. } => {
                         if let Some(pos) = msgs.iter().position(|(i, _)| i == &kept_from.0) {
                             msgs.truncate(pos + 1);
+                        } else {
+                            // unknown anchor (behind a digest): replay drops
+                            // everything, so the menu must too
+                            msgs.clear();
+                        }
+                    }
+                    ka_strand::Record::ContextEdit {
+                        target,
+                        new_content: None,
+                        ..
+                    } => {
+                        // a dropped record (a host edit, or the model's
+                        // `context` hand) is no longer a rewind target
+                        if let Some(pos) = msgs.iter().rposition(|(i, _)| i == &target.0) {
+                            msgs.remove(pos);
                         }
                     }
                     _ => {}
@@ -26021,6 +26038,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ask_detail_rows_show_prose_without_a_change_summary() {
+        // a bash description: the model's words, not a diff
+        let rows = ask_detail_rows("model: list the build directory", 6, 60);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let text: String = rows[0].spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "model: list the build directory");
+        assert!(
+            !text.contains("+0 -0"),
+            "prose never grows an empty change summary"
+        );
+    }
+
     /// The options are the decision: a tall question and a long diff give
     /// way to them, and the body never exceeds the box.
     #[test]
@@ -29217,6 +29247,117 @@ mod tests {
         assert!(
             items.len() > tx_users,
             "the menu counts records, not transcript rows"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn rewind_menu_skips_a_record_a_context_edit_dropped() {
+        let dir = std::env::temp_dir().join(format!("ka-rewind-ctx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        ka_strand::set_data_dir_for_tests(dir.clone());
+        let msg = |id: &str, role: ka_strand::Role, content: &str| ka_strand::Record::Message {
+            id: ka_protocol::RecordId(id.to_string()),
+            images: Vec::new(),
+            role,
+            content: content.to_string(),
+            calls: Vec::new(),
+            results: Vec::new(),
+            thinking: None,
+        };
+        let mut strand = ka_strand::StrandFile::create(&dir, None).unwrap();
+        strand
+            .append(msg("m1", ka_strand::Role::User, "first prompt"))
+            .unwrap();
+        strand
+            .append(msg("m2", ka_strand::Role::Assistant, "first answer"))
+            .unwrap();
+        strand
+            .append(msg("m3", ka_strand::Role::User, "stale prompt"))
+            .unwrap();
+        strand
+            .append(ka_strand::Record::ContextEdit {
+                id: ka_protocol::RecordId("e1".to_string()),
+                target: ka_protocol::RecordId("m3".to_string()),
+                new_content: None,
+            })
+            .unwrap();
+        let sessions = vec![ka_strand::StrandSummary {
+            path: strand.path().unwrap().to_path_buf(),
+            id: "s1".to_string(),
+            ts: "2026-01-01T00:00:00Z".to_string(),
+            title: "fix the parser".to_string(),
+            messages: 3,
+            cost: 0.0,
+            tokens: 0,
+            parent: None,
+            name: None,
+            pinned: false,
+            recap: None,
+        }];
+        let items = rewind_items_from(Some("s1"), &sessions);
+        assert_eq!(
+            items,
+            vec![(1, "first prompt".to_string())],
+            "a dropped prompt is not a rewind target"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rewind_menu_clears_on_an_anchor_behind_a_digest() {
+        let dir = std::env::temp_dir().join(format!("ka-rewind-anchor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        ka_strand::set_data_dir_for_tests(dir.clone());
+        let msg = |id: &str, role: ka_strand::Role, content: &str| ka_strand::Record::Message {
+            id: ka_protocol::RecordId(id.to_string()),
+            images: Vec::new(),
+            role,
+            content: content.to_string(),
+            calls: Vec::new(),
+            results: Vec::new(),
+            thinking: None,
+        };
+        let mut strand = ka_strand::StrandFile::create(&dir, None).unwrap();
+        strand
+            .append(msg("m1", ka_strand::Role::User, "before digest"))
+            .unwrap();
+        strand
+            .append(ka_strand::Record::Digest {
+                id: ka_protocol::RecordId("d1".to_string()),
+                summary: "earlier work".to_string(),
+                kept_from: ka_protocol::RecordId("m1".to_string()),
+            })
+            .unwrap();
+        strand
+            .append(msg("m2", ka_strand::Role::User, "after digest"))
+            .unwrap();
+        // a rewind whose anchor the digest dropped: replay clears all
+        // replayable history, so no prompt may stay a menu target
+        strand
+            .append(ka_strand::Record::Rewind {
+                id: ka_protocol::RecordId("r1".to_string()),
+                kept_from: ka_protocol::RecordId("gone".to_string()),
+            })
+            .unwrap();
+        let sessions = vec![ka_strand::StrandSummary {
+            path: strand.path().unwrap().to_path_buf(),
+            id: "s1".to_string(),
+            ts: "2026-01-01T00:00:00Z".to_string(),
+            title: "fix the parser".to_string(),
+            messages: 3,
+            cost: 0.0,
+            tokens: 0,
+            parent: None,
+            name: None,
+            pinned: false,
+            recap: None,
+        }];
+        let items = rewind_items_from(Some("s1"), &sessions);
+        assert!(
+            items.is_empty(),
+            "an unknown anchor clears the menu like replay: {items:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

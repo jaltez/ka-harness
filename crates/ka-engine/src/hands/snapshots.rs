@@ -157,11 +157,54 @@ impl Snapshots {
         let Some(root) = self.root.clone() else {
             return Ok(None);
         };
-        let root = root.as_path();
         let Some(idx) = self.manifest.iter().rposition(|e| e.strand == self.strand) else {
             return Ok(None);
         };
         let entry = self.manifest.remove(idx);
+        self.restore_entry(root.as_path(), &entry)?;
+        self.rewrite_journal(root.as_path(), std::slice::from_ref(&entry))?;
+        Ok(Some(entry))
+    }
+
+    /// Git-mode undo ([`crate::hands::git_snapshots`]): the turn snapshot
+    /// already restored every path `covered` accepts. Of the entries this
+    /// strand recorded after its `mark`-th one — the undone turn's — those
+    /// are dropped as superseded and the rest are replayed newest-first.
+    /// Returns how many were replayed.
+    pub fn undo_since(
+        &mut self,
+        mark: usize,
+        covered: &dyn Fn(&Path) -> bool,
+    ) -> io::Result<usize> {
+        let Some(root) = self.root.clone() else {
+            return Ok(0);
+        };
+        let mine: Vec<usize> = (0..self.manifest.len())
+            .filter(|&i| self.manifest[i].strand == self.strand)
+            .collect();
+        let mine = &mine[mark.min(mine.len())..];
+        let mut undone: Vec<SnapEntry> = Vec::new();
+        let mut replayed = 0usize;
+        // newest first, the order `undo` pops in
+        for &idx in mine.iter().rev() {
+            let entry = self.manifest[idx].clone();
+            if !covered(&entry.path) {
+                self.restore_entry(root.as_path(), &entry)?;
+                replayed += 1;
+            }
+            undone.push(entry);
+        }
+        if !undone.is_empty() {
+            for &idx in mine.iter().rev() {
+                self.manifest.remove(idx);
+            }
+            self.rewrite_journal(root.as_path(), &undone)?;
+        }
+        Ok(replayed)
+    }
+
+    /// Put one entry's pre-mutation state back on disk.
+    fn restore_entry(&self, root: &Path, entry: &SnapEntry) -> io::Result<()> {
         if entry.existed {
             // the blob name recorded at snapshot time — an undo from a
             // later session must read the snapshotting session's blob,
@@ -180,8 +223,7 @@ impl Snapshots {
         } else if entry.path.exists() {
             std::fs::remove_file(&entry.path)?;
         }
-        self.rewrite_journal(root, &entry)?;
-        Ok(Some(entry))
+        Ok(())
     }
 
     /// Journal entries, oldest first.
@@ -232,9 +274,9 @@ impl Snapshots {
     }
 
     /// Rewrite the journal from the ON-DISK manifest minus the undone
-    /// entry: sibling sessions may have appended lines this process's
+    /// entries: sibling sessions may have appended lines this process's
     /// in-memory copy never saw, and they must survive an undo.
-    fn rewrite_journal(&self, root: &Path, undone: &SnapEntry) -> io::Result<()> {
+    fn rewrite_journal(&self, root: &Path, undone: &[SnapEntry]) -> io::Result<()> {
         let disk: Vec<SnapEntry> = std::fs::read_to_string(root.join("manifest.jsonl"))
             .ok()
             .map(|text| {
@@ -245,7 +287,7 @@ impl Snapshots {
             .unwrap_or_default();
         let mut text = String::new();
         for entry in disk {
-            if &entry == undone {
+            if undone.iter().any(|u| u == &entry) {
                 continue;
             }
             if let Ok(line) = serde_json::to_string(&entry) {
@@ -423,5 +465,45 @@ mod tests {
             std::fs::read_to_string(snap_root.join("1-999999.blob")).unwrap(),
             "sibling bytes"
         );
+    }
+
+    #[test]
+    fn undo_since_replays_only_what_the_turn_snapshot_did_not_cover() {
+        let (mut snaps, dir) = store("since");
+        snaps.set_strand("s1");
+        // an earlier turn's entry, then the undone turn's two
+        let mut park = |name: &str, body: &str| {
+            let f = dir.join(name);
+            std::fs::write(&f, body).unwrap();
+            snaps.snapshot(&f).unwrap().unwrap();
+            std::fs::write(&f, format!("{body}changed")).unwrap();
+            f
+        };
+        let older = park("older.txt", "older ");
+        // one entry of this strand so far: the turn snapshot's mark
+        let mark = 1;
+        let covered = park("covered.txt", "covered ");
+        let outside = park("outside.txt", "outside ");
+
+        let replayed = snaps.undo_since(mark, &|p| p == covered.as_path()).unwrap();
+        assert_eq!(replayed, 1, "only the path the snapshot never held");
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside ");
+        assert_eq!(
+            std::fs::read_to_string(&covered).unwrap(),
+            "covered changed",
+            "a covered path was the git restore's job"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&older).unwrap(),
+            "older changed",
+            "entries from before the snapshot stay for their own undo"
+        );
+        let mine = snaps
+            .entries()
+            .iter()
+            .filter(|e| e.strand == "s1")
+            .map(|e| e.path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(mine, vec![older], "the undone turn left the journal");
     }
 }

@@ -86,7 +86,13 @@ impl MonitorTable {
         cmd: &str,
         env: &crate::config::ShellEnvPolicy,
     ) -> Result<(String, u32), String> {
-        self.spawn_in(cmd, None, env, &ka_sandbox::Policy::Off)
+        self.spawn_in(
+            cmd,
+            None,
+            env,
+            &ka_sandbox::Policy::Off,
+            &Default::default(),
+        )
     }
 
     /// Spawn `cmd` honoring `cwd`, `[shell]` env policy, and `[sandbox]`
@@ -98,6 +104,7 @@ impl MonitorTable {
         cwd: Option<&std::path::Path>,
         env: &crate::config::ShellEnvPolicy,
         sandbox: &ka_sandbox::Policy,
+        session_env: &crate::mcp::SessionSlot,
     ) -> Result<(String, u32), String> {
         {
             let t = self.inner.lock();
@@ -111,12 +118,16 @@ impl MonitorTable {
         let work_dir = cwd
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir()));
+        // The session's MCP policy rides inside the child shell (see
+        // bash's twin): env-clearing sandbox backends cannot drop it.
+        let session_pairs = crate::mcp::session_env_pairs(session_env.read().as_deref());
+        let cmd = format!("{}{cmd}", crate::mcp::session_env_prelude(&session_pairs));
         let mut command = if matches!(sandbox, ka_sandbox::Policy::Off) {
             let mut c = std::process::Command::new("sh");
-            c.arg("-c").arg(cmd);
+            c.arg("-c").arg(&cmd);
             c
         } else {
-            let argv = ka_sandbox::wrap_command(sandbox, cmd, &work_dir)?;
+            let argv = ka_sandbox::wrap_command(sandbox, &cmd, &work_dir)?;
             let mut c = std::process::Command::new(&argv[0]);
             c.args(&argv[1..]);
             c
@@ -362,13 +373,25 @@ fn pipe_into(mut pipe: impl Read, buffer: Arc<Mutex<String>>) {
 /// The monitor tool: spawn / read / kill in one hand, jobs-style.
 pub struct MonitorHand {
     table: Arc<MonitorTable>,
+    /// The session's child-env policy, carried into each command's
+    /// shell prelude so it survives env-clearing sandbox backends.
+    session_env: crate::mcp::SessionSlot,
 }
 
 impl MonitorHand {
     /// Hand over the shared table (must be the voice's table so the
     /// settle tick notes what this hand spawns).
     pub fn new(table: Arc<MonitorTable>) -> Self {
-        Self { table }
+        Self {
+            table,
+            session_env: Default::default(),
+        }
+    }
+
+    /// Carry the voice's session slot into spawned monitors.
+    pub fn with_session_env(mut self, session_env: crate::mcp::SessionSlot) -> Self {
+        self.session_env = session_env;
+        self
     }
 }
 
@@ -440,10 +463,13 @@ impl Hand for MonitorHand {
                     let Some(cmd) = args.get("command").and_then(Value::as_str) else {
                         return ToolOutput::err("monitor spawn: missing required 'command'");
                     };
-                    match self
-                        .table
-                        .spawn_in(cmd, Some(&ctx.cwd), &ctx.shell_env, &ctx.sandbox)
-                    {
+                    match self.table.spawn_in(
+                        cmd,
+                        Some(&ctx.cwd),
+                        &ctx.shell_env,
+                        &ctx.sandbox,
+                        &self.session_env,
+                    ) {
                         Ok((id, pid)) => ToolOutput::ok(format!(
                             "monitor {id} started (pid {pid}): `{cmd}` — read it with \
                              monitor {{\"action\": \"read\", \"id\": \"{id}\"}}"

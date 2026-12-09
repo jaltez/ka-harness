@@ -731,6 +731,29 @@ mod tests {
     const SEED: [u8; 32] = [7u8; 32];
     const TARGET: &str = "x86_64-unknown-linux-musl";
 
+    /// How long a fixture waits for the next bytes of a request head
+    /// before treating the connection as a stray (the regression tests
+    /// bound their own reads with it too, so a regressed fixture fails
+    /// instead of hanging).
+    const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// What a stray connection gets, and nothing else.
+    const STRAY_RESPONSE: &str =
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+    /// Request lines the update client sends to the fixtures — the
+    /// discriminator that keeps a stray connection from being served.
+    /// `latest_release` and `check_and_install` GET
+    /// `{api_base}/repos/{repo}/releases`; `check_and_install` then GETs
+    /// each asset's `browser_download_url`, which the releases body
+    /// points at `/artifact`, `/signature`, and `/checksum`.
+    const RELEASES: &str = "GET /repos/owner/ka/releases";
+    const ARTIFACT: &str = "GET /artifact";
+    const SIGNATURE: &str = "GET /signature";
+    const CHECKSUM: &str = "GET /checksum";
+    /// Every request line `fixture_server` answers.
+    const FIXTURE_REQUESTS: [&str; 4] = [RELEASES, ARTIFACT, SIGNATURE, CHECKSUM];
+
     fn b64(data: &[u8]) -> String {
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -755,7 +778,99 @@ mod tests {
         out
     }
 
-    /// Serve a releases list plus tarball/signature assets.
+    /// Upper bound on a buffered request head: a stray peer must never
+    /// grow the fixture's buffer without limit.
+    const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+    /// Whether `buf` holds a complete request: the blank-line-terminated
+    /// head, plus `Content-Length` body bytes when declared. The length
+    /// check subtracts with saturation, so a hostile `Content-Length:
+    /// 18446744073709551615` reports incomplete instead of overflowing.
+    fn request_complete(buf: &[u8]) -> bool {
+        let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return false;
+        };
+        let head = String::from_utf8_lossy(&buf[..pos]);
+        let content_length = head.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            if !name.trim().eq_ignore_ascii_case("content-length") {
+                return None;
+            }
+            value.trim().parse::<u64>().ok()
+        });
+        match content_length {
+            Some(cl) => (buf.len().saturating_sub(pos + 4) as u64) >= cl,
+            None => true,
+        }
+    }
+
+    /// Whether the bytes buffered so far could still become a request
+    /// line starting with `line`: while unterminated they must be a
+    /// prefix of it, and once the newline arrives the full line must
+    /// match — so a stray peer is drained no further than its divergence.
+    fn request_line_may_match(buf: &[u8], line: &str) -> bool {
+        match buf.iter().position(|b| *b == b'\n') {
+            Some(_) => {
+                let first = buf.split(|b| *b == b'\n').next().unwrap_or(buf);
+                let first = first.strip_suffix(b"\r").unwrap_or(first);
+                first.starts_with(line.as_bytes())
+            }
+            None => line.as_bytes().starts_with(buf),
+        }
+    }
+
+    /// Accept the next connection whose request line starts with one of
+    /// `own` and hand back its socket with the raw request. Only such a
+    /// request is the update client's: port probers on the host reach a
+    /// fresh loopback listener with bare `GET /` requests, so anything
+    /// else is answered `404` and skipped, and a connection that never
+    /// speaks, closes early, or resets is dropped once `read_timeout`
+    /// expires or the peer goes away. `None` once the listener closes.
+    async fn accept_request(
+        listener: &tokio::net::TcpListener,
+        own: &[&str],
+        read_timeout: std::time::Duration,
+    ) -> Option<(tokio::net::TcpStream, String)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return None;
+            };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                let read = tokio::time::timeout(read_timeout, sock.read(&mut tmp)).await;
+                let Ok(Ok(n)) = read else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.len() >= MAX_HEAD_BYTES {
+                    break;
+                }
+                if request_complete(&buf) {
+                    break;
+                }
+                // nothing this peer can still type will match an expected
+                // request line: stop draining its bytes
+                if !own.iter().any(|line| request_line_may_match(&buf, line)) {
+                    break;
+                }
+            }
+            let req = String::from_utf8_lossy(&buf).into_owned();
+            if own.iter().any(|line| req.starts_with(line)) {
+                return Some((sock, req));
+            }
+            let _ = sock.write_all(STRAY_RESPONSE.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    }
+
+    /// Serve a releases list plus tarball/signature assets. Only the
+    /// update client's own requests ([`FIXTURE_REQUESTS`]) are answered:
+    /// [`accept_request`] turns stray connections away.
     async fn fixture_server(
         listener: tokio::net::TcpListener,
         server_addr: std::net::SocketAddr,
@@ -764,26 +879,14 @@ mod tests {
         sha: String,
         wrong_sig: bool,
     ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
+            let Some((mut sock, req)) =
+                accept_request(&listener, &FIXTURE_REQUESTS, READ_TIMEOUT).await
+            else {
                 return;
             };
-            let mut buf: Vec<u8> = Vec::new();
-            let mut tmp = [0u8; 8192];
-            loop {
-                match sock.read(&mut tmp).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        buf.extend_from_slice(&tmp[..n]);
-                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                }
-            }
-            let req = String::from_utf8_lossy(&buf).into_owned();
-            let body: Vec<u8> = if req.starts_with("GET /repos/owner/ka/releases") {
+            let body: Vec<u8> = if req.starts_with(RELEASES) {
                 let releases = serde_json::json!([
                     {"tag_name": "v-unrelated", "assets": []},
                     {"tag_name": "ka-stable-9.9.9", "assets": [
@@ -796,18 +899,18 @@ mod tests {
                     ]}
                 ]);
                 releases.to_string().into_bytes()
-            } else if req.starts_with("GET /artifact") {
+            } else if req.starts_with(ARTIFACT) {
                 tarball.clone()
-            } else if req.starts_with("GET /signature") {
+            } else if req.starts_with(SIGNATURE) {
                 if wrong_sig {
                     format!("{}==", "A".repeat(86)).into_bytes()
                 } else {
                     format!("{sig}\n").into_bytes()
                 }
-            } else if req.starts_with("GET /checksum") {
+            } else if req.starts_with(CHECKSUM) {
                 format!("{sha}\n").into_bytes()
             } else {
-                b"not found".to_vec()
+                continue;
             };
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -837,30 +940,20 @@ mod tests {
         std::fs::read(&tar_path).unwrap()
     }
 
-    /// Serve a bare releases list (one `v9.9.9` tag), counting hits.
+    /// Serve a bare releases list (one `v9.9.9` tag), counting hits —
+    /// only the client's own request counts: [`accept_request`] answers
+    /// stray connections `404` without touching the counter.
     async fn releases_counter(
         listener: tokio::net::TcpListener,
         hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     ) {
         use std::sync::atomic::Ordering;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
+            let Some((mut sock, _)) = accept_request(&listener, &[RELEASES], READ_TIMEOUT).await
+            else {
                 return;
             };
-            let mut buf: Vec<u8> = Vec::new();
-            let mut tmp = [0u8; 8192];
-            loop {
-                match sock.read(&mut tmp).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        buf.extend_from_slice(&tmp[..n]);
-                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                }
-            }
             hits.fetch_add(1, Ordering::SeqCst);
             let releases = serde_json::json!([{"tag_name": "v-unrelated", "assets": []}, {"tag_name": "v9.9.9", "assets": []}]);
             let body = releases.to_string().into_bytes();
@@ -1184,5 +1277,166 @@ mod tests {
         assert_eq!(version_triple("0.1.0 (2c1f5fb)"), Some((0, 1, 0)));
         assert_eq!(version_triple("10.0.2"), Some((10, 0, 2)));
         assert_eq!(version_triple("no-version-here"), None);
+    }
+
+    /// Send one raw `GET` and read the whole response (status line,
+    /// headers, body). Fails instead of hanging when nothing answers.
+    async fn http_get(addr: std::net::SocketAddr, path: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        let answered = tokio::time::timeout(READ_TIMEOUT, sock.read_to_end(&mut buf)).await;
+        answered.expect("the fixture answers").unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// `Content-Length` drives completeness without arithmetic overflow,
+    /// and a stray request line stops matching as soon as it diverges.
+    #[test]
+    fn request_heads_parse_without_overflow_and_bail_on_divergence() {
+        assert!(request_complete(b"GET / HTTP/1.1\r\n\r\n"));
+        assert!(!request_complete(b"GET / HTTP/1.1\r\nHost: x\r\n"));
+        assert!(
+            !request_complete(b"GET / HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n"),
+            "u64::MAX body can never be buffered, and must not overflow"
+        );
+        assert!(request_complete(
+            b"POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi"
+        ));
+        assert!(!request_complete(
+            b"POST / HTTP/1.1\r\ncontent-length: 2\r\n\r\nh"
+        ));
+
+        assert!(request_line_may_match(b"GET /art", ARTIFACT));
+        assert!(request_line_may_match(
+            b"GET /artifact HTTP/1.1\r\n",
+            ARTIFACT
+        ));
+        assert!(
+            !request_line_may_match(b"GET /\r\n", ARTIFACT),
+            "a completed foreign line bails early"
+        );
+        assert!(
+            !request_line_may_match(b"GARBAGE", ARTIFACT),
+            "an unterminated line that already diverged bails too"
+        );
+    }
+
+    /// Stray connections never reach the caller: a port prober's `GET /`
+    /// is answered `404`, a connection closed without a word and one held
+    /// open past the read timeout are dropped, and the client's own
+    /// request still comes through intact.
+    #[tokio::test]
+    async fn accept_request_skips_stray_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // a port prober's probe, a connection closed without a word, and
+        // one held open past the read timeout — all queued ahead of the
+        // client's own request
+        let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+        probe
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+        let mut held = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /artifact HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+
+        let own = accept_request(&listener, &[ARTIFACT], std::time::Duration::from_millis(50));
+        let (mut sock, req) = tokio::time::timeout(READ_TIMEOUT, own)
+            .await
+            .expect("strays are skipped and the own request handed back")
+            .unwrap();
+        assert!(req.starts_with(ARTIFACT), "{req}");
+
+        // every stray is closed: the probe with `404`, the silent one
+        // once the read timeout expired
+        let mut probe_response = Vec::new();
+        probe.read_to_end(&mut probe_response).await.unwrap();
+        assert!(
+            probe_response.starts_with(b"HTTP/1.1 404"),
+            "{probe_response:?}"
+        );
+        let mut held_response = Vec::new();
+        held.read_to_end(&mut held_response).await.unwrap();
+        assert!(
+            held_response.starts_with(b"HTTP/1.1 404"),
+            "{held_response:?}"
+        );
+
+        // the caller's answer still reaches the client
+        let canned = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntar";
+        sock.write_all(canned).await.unwrap();
+        drop(sock);
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, canned);
+    }
+
+    /// Stray connections never reach the fixture's routes: a port
+    /// prober's `GET /` is answered `404` while the client's own requests
+    /// still get their canned bodies.
+    #[tokio::test]
+    async fn fixture_server_serves_only_update_requests() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(fixture_server(
+            listener,
+            addr,
+            b"canned tarball".to_vec(),
+            "canned sig".into(),
+            "canned sha".into(),
+            false,
+        ));
+
+        assert_eq!(http_get(addr, "/").await, STRAY_RESPONSE);
+
+        let releases = http_get(addr, "/repos/owner/ka/releases").await;
+        assert!(releases.starts_with("HTTP/1.1 200 OK"), "{releases}");
+        assert!(releases.contains("ka-stable-9.9.9"), "{releases}");
+        assert!(
+            releases.contains(&format!("http://{addr}/artifact")),
+            "{releases}"
+        );
+        for (path, body) in [
+            ("/artifact", "canned tarball"),
+            ("/signature", "canned sig\n"),
+            ("/checksum", "canned sha\n"),
+        ] {
+            let response = http_get(addr, path).await;
+            assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+            assert!(response.ends_with(body), "{response}");
+        }
+    }
+
+    /// Only the client's own releases request is a hit: a port prober's
+    /// `GET /` is answered `404` and leaves the counter alone, and the
+    /// releases request still gets the list.
+    #[tokio::test]
+    async fn releases_counter_counts_only_release_requests() {
+        use std::sync::atomic::Ordering;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn(releases_counter(listener, hits.clone()));
+
+        assert_eq!(http_get(addr, "/").await, STRAY_RESPONSE);
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "a stray is not a hit");
+
+        let releases = http_get(addr, "/repos/owner/ka/releases").await;
+        assert!(releases.starts_with("HTTP/1.1 200 OK"), "{releases}");
+        assert!(releases.contains("v9.9.9"), "{releases}");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "the client's request is one hit"
+        );
     }
 }

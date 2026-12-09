@@ -743,6 +743,9 @@ fn startup_args(cli: &Cli) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
     if let Some(model) = &cli.model {
         out.push(("--model", Some(model.into())));
     }
+    if let Some(posture) = &cli.posture {
+        out.push(("--posture", Some(posture.into())));
+    }
     if let Some(mode) = &cli.mode {
         out.push(("--mode", Some(mode.into())));
     }
@@ -963,6 +966,34 @@ fn load_surface_config(configs: &[PathBuf], cwd: &std::path::Path) -> Result<Con
         false,
         None,
     )
+}
+
+/// Tell the engine which config layers this session was built from: a
+/// `ka mcp` child spawned by `bash` then resolves the same `[[mcp]]`
+/// servers (profile and `--config` layers included).
+fn publish_session_config(configs: &[PathBuf], profile: Option<&PathBuf>, skip_user: bool) {
+    ka_engine::mcp::set_session_config_sources(ka_engine::mcp::SessionConfig {
+        configs: configs.to_vec(),
+        profile: profile.cloned(),
+        skip_user,
+    });
+}
+
+/// The config layers a running ka exported to this child: a `--config`
+/// path list, the profile file, and whether the user layer was skipped.
+/// Nothing, when `ka mcp` was run by hand.
+fn split_session_config(
+    configs: Option<std::ffi::OsString>,
+    profile: Option<std::ffi::OsString>,
+    no_user: Option<std::ffi::OsString>,
+) -> ka_engine::mcp::SessionConfig {
+    ka_engine::mcp::SessionConfig {
+        configs: configs
+            .map(|list| std::env::split_paths(&list).collect())
+            .unwrap_or_default(),
+        profile: profile.map(PathBuf::from),
+        skip_user: no_user.is_some(),
+    }
 }
 
 /// Defaults < user (unless skipped) < profile < project (if trusted) <
@@ -1193,7 +1224,7 @@ are file-edited only"
     match key {
         "model" => cfg.model = Some(value.to_string()),
         "posture" => {
-            cfg.posture = Some(parse_posture_str(value)?);
+            cfg.posture = Some(parse_posture_str(value).map_err(|e| format!("-- posture: {e}"))?);
         }
         "effort" => {
             cfg.effort = parse_effort(Some(value))?;
@@ -1453,7 +1484,13 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
             .context
             .autocompact_pct
             .map(|v| v.to_string())
-            .unwrap_or_else(|| "default".into())),
+            .unwrap_or_else(|| {
+                if cfg.effective_autocompact_overflow_only() {
+                    "overflow only".into()
+                } else {
+                    "default".into()
+                }
+            })),
         "context.idle_minutes" => Ok(cfg
             .context
             .idle_minutes
@@ -1469,7 +1506,7 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
             .recap_minutes
             .map(|v| v.to_string())
             .unwrap_or_else(|| "off".into())),
-        "pokes.max" => Ok(cfg.pokes.max.unwrap_or(3).to_string()),
+        "pokes.max" => Ok(cfg.effective_pokes_max().to_string()),
         "update.repo" => Ok(s(&cfg.update.repo)),
         "update.check" => Ok(match cfg.update.effective_check() {
             ka_engine::config::UpdateCheck::Startup => "startup".into(),
@@ -1492,11 +1529,14 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         "verify.test" => Ok(s(&cfg.verify.test)),
         "prompt.identity_file" => Ok(s(&cfg.prompt.identity_file)),
         "features.disable" => Ok(cfg.features.disable.join(",")),
-        "features.allow" => Ok(if cfg.features.allow.is_empty() {
-            "(all tools)".into()
-        } else {
-            cfg.features.allow.join(",")
-        }),
+        "features.allow" => {
+            let allow = cfg.effective_features_allow();
+            Ok(if allow.is_empty() {
+                "(all tools)".into()
+            } else {
+                allow.join(",")
+            })
+        }
         "project_doc_fallback_filenames" => Ok(cfg.project_doc_fallback_filenames.join(",")),
         "fallback.models" => Ok(cfg.fallback.models.join(",")),
         "sandbox.allow_write" => Ok(cfg.sandbox.allow_write.join(",")),
@@ -2137,6 +2177,20 @@ async fn run_headless(
 ) -> Result<ExitCode, String> {
     let trust = trust_for_cwd(force_trust);
     warn_untrusted_conventions(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let profile = match opts.profile.as_deref() {
+        Some(name) => {
+            let path = profile_layer_path(name)?;
+            if !path.exists() {
+                return Err(format!(
+                    "--profile {name}: no profile file at {}",
+                    path.display()
+                ));
+            }
+            Some(path)
+        }
+        None => None,
+    };
+    publish_session_config(configs, profile.as_ref(), opts.ignore_user_config);
     let mut cfg = load_config(
         configs,
         model,
@@ -2144,19 +2198,7 @@ async fn run_headless(
         trusted_project_cwd(trust),
         &features,
         opts.ignore_user_config,
-        match opts.profile.as_deref() {
-            Some(name) => {
-                let path = profile_layer_path(name)?;
-                if !path.exists() {
-                    return Err(format!(
-                        "--profile {name}: no profile file at {}",
-                        path.display()
-                    ));
-                }
-                Some(path)
-            }
-            None => None,
-        },
+        profile,
     )?;
     apply_run_opts(&mut cfg, &opts);
     if !opts.add_dirs.is_empty() {
@@ -2347,12 +2389,13 @@ async fn run_headless(
 /// effort/system-prompt/tool-allowlist shape the session, the cost
 /// budget rides the existing spend guard, max_turns caps steps, and
 /// offline drops the web hands entirely.
+/// `--posture <NAME>`: `standard` (the default) or `minimal`.
 fn parse_posture_str(raw: &str) -> Result<ka_engine::config::Posture, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "standard" => Ok(ka_engine::config::Posture::Standard),
         "minimal" => Ok(ka_engine::config::Posture::Minimal),
         other => Err(format!(
-            "--posture: expected standard|minimal, got {other:?}"
+            "unknown posture {other:?} (expected standard|minimal)"
         )),
     }
 }
@@ -2926,6 +2969,20 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
         cli.sandbox.clone(),
         &cli.exclude_tools,
     )?;
+    let profile = match cli.profile.as_deref() {
+        Some(name) => {
+            let path = profile_layer_path(name)?;
+            if !path.exists() {
+                return Err(format!(
+                    "--profile {name}: no profile file at {}",
+                    path.display()
+                ));
+            }
+            Some(path)
+        }
+        None => None,
+    };
+    publish_session_config(&cli.configs, profile.as_ref(), cli.ignore_user_config);
     let mut cfg = load_config(
         &cli.configs,
         cli.model.clone(),
@@ -2933,19 +2990,7 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
         trusted_project_cwd(trust),
         &features,
         cli.ignore_user_config,
-        match cli.profile.as_deref() {
-            Some(name) => {
-                let path = profile_layer_path(name)?;
-                if !path.exists() {
-                    return Err(format!(
-                        "--profile {name}: no profile file at {}",
-                        path.display()
-                    ));
-                }
-                Some(path)
-            }
-            None => None,
-        },
+        profile,
     )?;
     let run_opts = RunOpts {
         images: image_parts(&cli.image)?,
@@ -3320,6 +3365,18 @@ fn run_gc(dry_run: bool, max_age_days: u64) -> Result<ExitCode, String> {
             report.strand_bytes_reported as f64 / (1024.0 * 1024.0)
         );
     }
+    // Git snapshot stores are keyed by project path, so a renamed or
+    // deleted project leaves a full object store the strand gc above
+    // cannot see. The store API has no dry-run mode: report without
+    // removing on --dry-run rather than claiming an exact count.
+    if dry_run {
+        println!(
+            "git snapshot store(s): not reclaimed under --dry-run (would drop stores idle > {max_age_days} day(s))"
+        );
+    } else {
+        let stores = ka_engine::hands::git_snapshots::gc_abandoned_stores(&root, max_age_days);
+        println!("git snapshot store(s) reclaimed: {stores}");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -3528,6 +3585,10 @@ fn resolve_session_path(cwd: &Path, id: &str, archived: bool) -> Result<PathBuf,
 }
 
 /// `ka undo`: restore the newest session's latest snapshot (headless).
+/// Under `[snapshots] mode = "git"` that is the whole-tree turn snapshot
+/// the session left in its private store — the one `/undo` would
+/// restore — with the per-file journal answering for paths the snapshot
+/// never covered; otherwise it is the per-file undo alone.
 fn run_undo() -> Result<ExitCode, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let latest = ka_strand::latest(&cwd)
@@ -3535,6 +3596,10 @@ fn run_undo() -> Result<ExitCode, String> {
         .ok_or_else(|| "no sessions for this directory".to_string())?;
     let mut snaps = ka_engine::hands::snapshots::Snapshots::open(&cwd);
     snaps.set_strand(latest.id.clone());
+    if let Some(outcome) = git_undo(&cwd, &latest.id, &mut snaps)? {
+        println!("↩ {outcome}");
+        return Ok(ExitCode::SUCCESS);
+    }
     match snaps.undo() {
         Ok(Some(entry)) => {
             let what = if entry.existed {
@@ -3554,6 +3619,71 @@ fn run_undo() -> Result<ExitCode, String> {
         }
         Err(e) => Err(format!("undo failed: {e}")),
     }
+}
+
+/// The newest session's last turn snapshot, when the git store has one
+/// for it. `None` when the mode is `files`, the strand kept no snapshot
+/// (nothing was staged, or it was all undone already), or the store is
+/// unavailable here (a note explains the per-file fallback).
+fn git_undo(
+    cwd: &Path,
+    strand: &str,
+    journal: &mut ka_engine::hands::snapshots::Snapshots,
+) -> Result<Option<String>, String> {
+    // resolve the same chain the session was built from: a child of a
+    // running ka consumes its exported --config/profile layers
+    let session = split_session_config(
+        std::env::var_os(ka_engine::mcp::SESSION_CONFIG_ENV),
+        std::env::var_os(ka_engine::mcp::SESSION_PROFILE_ENV),
+        std::env::var_os(ka_engine::mcp::SESSION_NO_USER_CONFIG_ENV),
+    );
+    let trust = trust_for_cwd(false);
+    let cfg = load_config(
+        &session.configs,
+        None,
+        None,
+        trusted_project_cwd(trust),
+        &FeatureFlags::default(),
+        session.skip_user,
+        session.profile,
+    )?;
+    if cfg.effective_snapshot_mode() != ka_engine::config::SnapshotMode::Git {
+        return Ok(None);
+    }
+    let store = ka_engine::hands::git_snapshots::GitSnapshots::open(cwd);
+    store.set_strand(strand);
+    // a fresh process has no in-memory stack; rebuild it from the refs
+    let _ = store.reopen();
+    let undone = match store
+        .undo_detailed()
+        .map_err(|e| format!("undo failed: {e}"))?
+    {
+        ka_engine::hands::git_snapshots::UndoOutcome::Restored(undone) => undone,
+        ka_engine::hands::git_snapshots::UndoOutcome::NoSnapshot => return Ok(None),
+        ka_engine::hands::git_snapshots::UndoOutcome::Unavailable(reason) => {
+            eprintln!("git snapshot unavailable — per-file undo ran: {reason}");
+            return Ok(None);
+        }
+    };
+    let replayed = journal
+        .undo_since(undone.journal_mark, &|path| store.covers(path))
+        .map_err(|e| format!("per-file undo failed: {e}"))?;
+    let mut message = format!(
+        "restored snapshot {} ({} file(s) restored, {} created file(s) removed)",
+        ka_engine::checkpoint::short(&undone.commit),
+        undone.restored,
+        undone.removed
+    );
+    if replayed > 0 {
+        message.push_str(&format!(", {replayed} per-file snapshot(s) outside it"));
+    }
+    if let Some(parked) = &undone.parked {
+        message.push_str(&format!(
+            "; the tree it replaced is parked as {parked} in {}",
+            store.store_dir().display()
+        ));
+    }
+    Ok(Some(message))
 }
 
 /// `ka mcp`: spawn each configured server, list tools, exit.
@@ -3576,16 +3706,73 @@ fn run_agents() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Whether `ka mcp tools|call` may reach `server` — the fail-closed twin
+/// of a session's MCP hands, which the feature toggles hide. A running
+/// session exports the servers it admits to its children
+/// ([`ka_engine::mcp::SESSION_MCP_ENV`]) and is authoritative: its list
+/// already reflects the config layer plus runtime toggles and
+/// `--enable`/`--disable` overrides the on-disk config cannot show.
+/// Without a session, `[features] disable` applies on its own.
+fn mcp_policy_refusal(cfg: &Config, server: &str) -> Option<String> {
+    let session = std::env::var(ka_engine::mcp::SESSION_MCP_ENV).ok();
+    mcp_policy_decision(cfg, session.as_deref(), server)
+}
+
+/// [`mcp_policy_refusal`] with the session export injected (pure seam for
+/// tests): a present export is authoritative, absent falls back to the
+/// config disable list.
+fn mcp_policy_decision(cfg: &Config, session: Option<&str>, server: &str) -> Option<String> {
+    if let Some(reason) = session_mcp_refusal(session, server) {
+        return Some(reason);
+    }
+    if session.is_some() {
+        return None;
+    }
+    let want = ka_engine::mcp::wire_prefix(server);
+    let disabled = cfg.features.disable.iter().any(|spec| {
+        spec.as_str() == "mcp"
+            || spec
+                .strip_prefix("mcp:")
+                .is_some_and(|raw| ka_engine::mcp::wire_prefix(raw) == want)
+    });
+    disabled.then(|| format!("mcp {server}: disabled by [features] disable (mcp:{server})"))
+}
+
+/// The session half of [`mcp_policy_refusal`]: `session` is the
+/// `KA_SESSION_MCP` value a running ka exported to this child (a JSON
+/// array of admitted server names; `None` = run by hand). An unreadable
+/// export is treated as "nothing admitted" — fail closed.
+fn session_mcp_refusal(session: Option<&str>, server: &str) -> Option<String> {
+    let admitted = session?;
+    let names: Vec<String> = serde_json::from_str(admitted).unwrap_or_default();
+    let want = ka_engine::mcp::wire_prefix(server);
+    if names
+        .iter()
+        .any(|name| ka_engine::mcp::wire_prefix(name) == want)
+    {
+        return None;
+    }
+    Some(format!(
+        "mcp {server}: not available in this ka session (disabled by a feature toggle, \
+         the session allowlist or --safe-mode)"
+    ))
+}
 async fn run_mcp(cmd: Option<McpCmd>) -> Result<ExitCode, String> {
     let trust = trust_for_cwd(false);
+    // a session's child resolves the chain its session was built from
+    let session = split_session_config(
+        std::env::var_os(ka_engine::mcp::SESSION_CONFIG_ENV),
+        std::env::var_os(ka_engine::mcp::SESSION_PROFILE_ENV),
+        std::env::var_os(ka_engine::mcp::SESSION_NO_USER_CONFIG_ENV),
+    );
     let cfg = load_config(
-        &[],
+        &session.configs,
         None,
         None,
         trusted_project_cwd(trust),
         &FeatureFlags::default(),
-        false,
-        None,
+        session.skip_user,
+        session.profile,
     )?;
     match cmd {
         None => {
@@ -3593,7 +3780,15 @@ async fn run_mcp(cmd: Option<McpCmd>) -> Result<ExitCode, String> {
                 println!("no [[mcp]] servers configured (~/.config/ka/ka.toml or .ka/ka.toml)");
                 return Ok(ExitCode::SUCCESS);
             }
+            // one read for the whole arm: a session's export is authoritative
+            let session_env = std::env::var(ka_engine::mcp::SESSION_MCP_ENV).ok();
             for server in &cfg.mcp {
+                if let Some(reason) =
+                    mcp_policy_decision(&cfg, session_env.as_deref(), &server.name)
+                {
+                    println!("{:<16} refused: {reason}", server.name);
+                    continue;
+                }
                 println!(
                     "{:<16} {} {}",
                     server.name,
@@ -3628,6 +3823,9 @@ async fn run_mcp(cmd: Option<McpCmd>) -> Result<ExitCode, String> {
             let Some(srv) = cfg.mcp.iter().find(|s| s.name == server) else {
                 return Err(format!("no configured [[mcp]] server named {server:?}"));
             };
+            if let Some(reason) = mcp_policy_refusal(&cfg, &server) {
+                return Err(reason);
+            }
             let (_client, tools) = tokio::time::timeout(
                 std::time::Duration::from_secs(20),
                 ka_engine::mcp::McpClient::spawn_connect(srv),
@@ -3697,6 +3895,9 @@ async fn run_mcp(cmd: Option<McpCmd>) -> Result<ExitCode, String> {
             let Some(srv) = cfg.mcp.iter().find(|s| s.name == server) else {
                 return Err(format!("no configured [[mcp]] server named {server:?}"));
             };
+            if let Some(reason) = mcp_policy_refusal(&cfg, &server) {
+                return Err(reason);
+            }
             let parsed: serde_json::Value = serde_json::from_str(&args)
                 .map_err(|e| format!("mcp call: invalid JSON arguments: {e}"))?;
             if !parsed.is_object() {
@@ -3723,7 +3924,7 @@ async fn run_mcp(cmd: Option<McpCmd>) -> Result<ExitCode, String> {
                 .call_tool_timeout(&matched.raw_name, parsed, srv.effective_tool_timeout())
                 .await
                 .map_err(|e| format!("mcp {server} {}: {e}", matched.raw_name))?;
-            if let Some(cap) = srv.output_limit {
+            if let Some(cap) = srv.effective_output_limit() {
                 if out.chars().count() > cap {
                     let cut: String = out.chars().take(cap).collect();
                     out = format!("{cut}\n[truncated at {cap} chars by output_limit]");
@@ -4962,6 +5163,10 @@ mod init_import_tests {
     fn cli_parses_posture_and_mcp_subcommands() {
         let cli = Cli::try_parse_from(["ka", "--posture", "minimal"]).unwrap();
         assert_eq!(cli.posture.as_deref(), Some("minimal"));
+        assert!(
+            startup_args(&cli).contains(&("--posture", Some("minimal".into()))),
+            "--posture is replayed on /update and Herdr resume"
+        );
         assert_eq!(
             parse_posture_str("minimal").unwrap(),
             ka_engine::config::Posture::Minimal
@@ -4994,5 +5199,89 @@ mod init_import_tests {
             }
             _ => panic!("expected `ka mcp call`"),
         }
+    }
+
+    #[test]
+    fn ka_mcp_honors_the_session_and_config_policy() {
+        // run by hand (no session): only the config layer applies
+        assert_eq!(session_mcp_refusal(None, "github"), None);
+        let mut cfg = Config::default();
+        assert_eq!(mcp_policy_decision(&cfg, None, "github"), None);
+        cfg.features.disable = vec!["mcp:github".to_string()];
+        assert!(mcp_policy_decision(&cfg, None, "github").is_some());
+        assert_eq!(mcp_policy_decision(&cfg, None, "gitlab"), None);
+        // the disable spelling is normalized to the sanitized wire name
+        cfg.features.disable = vec!["mcp:my_srv".to_string()];
+        assert!(mcp_policy_decision(&cfg, None, "my.srv").is_some());
+        cfg.features.disable = vec!["mcp".to_string()];
+        assert!(mcp_policy_decision(&cfg, None, "gitlab").is_some());
+        // a session's export is authoritative: a server it re-enabled
+        // stays reachable even when the on-disk config disables it
+        cfg.features.disable = vec!["mcp:github".to_string()];
+        assert_eq!(
+            mcp_policy_decision(&cfg, Some(r#"["github"]"#), "github"),
+            None
+        );
+        // a session's child: only the exported names are reachable, and
+        // an empty export (safe mode) reaches nothing
+        let bare = Config::default();
+        assert!(mcp_policy_decision(&bare, Some("[]"), "github").is_some());
+        assert!(mcp_policy_decision(&bare, Some("[]"), "gitlab").is_some());
+        assert_eq!(
+            session_mcp_refusal(Some(r#"["github","gitlab"]"#), "github"),
+            None
+        );
+        assert!(session_mcp_refusal(Some(r#"["github","gitlab"]"#), "other").is_some());
+        assert!(session_mcp_refusal(Some("[]"), "github").is_some());
+        // an unreadable export fails closed
+        assert!(session_mcp_refusal(Some("github,gitlab"), "github").is_some());
+        assert!(session_mcp_refusal(Some(""), "github").is_some());
+    }
+
+    #[test]
+    fn session_config_layers_split_from_the_child_env() {
+        let list = std::env::join_paths(["/a.toml", "/b.toml"]).unwrap();
+        let parsed = split_session_config(
+            Some(list),
+            Some(std::ffi::OsString::from("/p.toml")),
+            Some(std::ffi::OsString::from("1")),
+        );
+        assert_eq!(
+            parsed.configs,
+            vec![PathBuf::from("/a.toml"), PathBuf::from("/b.toml")]
+        );
+        assert_eq!(parsed.profile, Some(PathBuf::from("/p.toml")));
+        assert!(parsed.skip_user);
+        // run by hand: nothing exported
+        let hand = split_session_config(None, None, None);
+        assert!(hand.configs.is_empty() && hand.profile.is_none() && !hand.skip_user);
+    }
+
+    #[test]
+    fn config_get_reports_posture_effective_values() {
+        let standard = Config::default();
+        assert_eq!(config_get(&standard, "pokes.max").unwrap(), "3");
+        assert_eq!(
+            config_get(&standard, "features.allow").unwrap(),
+            "(all tools)"
+        );
+
+        let minimal = Config::parse_layer("posture = \"minimal\"\n", "user").unwrap();
+        assert_eq!(config_get(&minimal, "pokes.max").unwrap(), "0");
+        // an unset pct under minimal is overflow-only, not a silent default
+        assert_eq!(
+            config_get(&minimal, "context.autocompact_pct").unwrap(),
+            "overflow only"
+        );
+        assert_eq!(
+            config_get(&standard, "context.autocompact_pct").unwrap(),
+            "default"
+        );
+        let core = ka_engine::config::MINIMAL_CORE_HANDS.join(",");
+        assert_eq!(config_get(&minimal, "features.allow").unwrap(), core);
+
+        // `ka config set posture=…` reports like its sibling keys
+        let err = apply_config_key(&mut Config::default(), "posture", "vibes").unwrap_err();
+        assert!(err.starts_with("-- posture: unknown posture"), "{err}");
     }
 }

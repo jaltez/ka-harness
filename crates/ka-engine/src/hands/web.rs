@@ -1167,16 +1167,45 @@ mod tests {
     }
 
     /// Serve a canned HTTP response; returns the bound address.
-    async fn serve(body: &'static str) -> std::net::SocketAddr {
-        serve_status("200 OK", "application/json", body).await.0
+    async fn serve(body: &'static str, request_line: &'static str) -> std::net::SocketAddr {
+        serve_status("200 OK", "application/json", body, request_line)
+            .await
+            .0
     }
 
     /// Serve a canned response with an explicit status line; the
-    /// request line (method + path) is captured for query assertions.
+    /// request line (method + path, query included) of every request
+    /// starting with `request_line` — the one the provider under test
+    /// sends, e.g. `GET /html/` — is captured for query assertions.
+    /// Stray connections are answered `404` and never overwrite the
+    /// capture (see [`read_request`]).
     async fn serve_status(
         status: &str,
         content_type: &str,
         body: &'static str,
+        request_line: &'static str,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<parking_lot::Mutex<String>>,
+    ) {
+        serve_status_waiting(
+            status,
+            content_type,
+            body,
+            request_line,
+            REQUEST_READ_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`serve_status`] with an explicit read timeout: a connection that
+    /// never finishes its request is dropped once the timeout expires.
+    async fn serve_status_waiting(
+        status: &str,
+        content_type: &str,
+        body: &'static str,
+        request_line: &'static str,
+        read_timeout: std::time::Duration,
     ) -> (
         std::net::SocketAddr,
         std::sync::Arc<parking_lot::Mutex<String>>,
@@ -1189,16 +1218,19 @@ mod tests {
         let content_type = content_type.to_string();
         tokio::spawn(async move {
             loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
+                let Ok((sock, _)) = listener.accept().await else {
                     return;
                 };
                 let seen = seen_for_task.clone();
                 let status = status.clone();
                 let content_type = content_type.clone();
                 tokio::spawn(async move {
-                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                    let mut buf = [0u8; 4096];
-                    let _ = sock.read(&mut buf).await;
+                    use tokio::io::AsyncWriteExt;
+                    let Some((mut sock, buf)) =
+                        read_request(sock, request_line, read_timeout).await
+                    else {
+                        return;
+                    };
                     // capture the request line for query-shape assertions
                     let head = String::from_utf8_lossy(&buf).into_owned();
                     if let Some(line) = head.lines().next() {
@@ -1215,6 +1247,162 @@ mod tests {
         (addr, seen)
     }
 
+    /// How long a connection gets to finish its request before a
+    /// fixture stops waiting for it.
+    const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Read one complete HTTP request (head + body) off `sock`; `None`
+    /// when its request line does not start with `request_line` — the
+    /// fate too of a connection that closes, resets, or fails to finish
+    /// within `read_timeout`. Stray connections — port probers on the
+    /// host reach a fresh loopback listener with bare `GET /` requests —
+    /// are answered `404` and closed here, so a fixture never serves
+    /// them its canned response nor records their request line.
+    async fn read_request(
+        mut sock: tokio::net::TcpStream,
+        request_line: &str,
+        read_timeout: std::time::Duration,
+    ) -> Option<(tokio::net::TcpStream, Vec<u8>)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 4096];
+        while !request_complete(&buf) {
+            // a stray that keeps dribbling bytes is dropped rather than
+            // drained forever
+            if buf.len() >= 64 * 1024 {
+                break;
+            }
+            let read = tokio::time::timeout(read_timeout, sock.read(&mut tmp)).await;
+            let Ok(Ok(n)) = read else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            // bail as soon as the buffered prefix can no longer be the
+            // request the fixture expects
+            let line = request_line.as_bytes();
+            if !(buf.starts_with(line) || line.starts_with(&buf)) {
+                break;
+            }
+        }
+        if !buf.starts_with(request_line.as_bytes()) {
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = sock.shutdown().await;
+            return None;
+        }
+        Some((sock, buf))
+    }
+
+    /// Whether `buf` holds a whole request: the head ended and the
+    /// `Content-Length` body arrived.
+    fn request_complete(buf: &[u8]) -> bool {
+        let Ok(text) = std::str::from_utf8(buf) else {
+            return false;
+        };
+        let Some(head_end) = text.find("\r\n\r\n") else {
+            return false;
+        };
+        text.lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .is_none_or(|cl| buf.len().saturating_sub(head_end + 4) >= cl)
+    }
+
+    /// An oversized `Content-Length` must not overflow the completeness
+    /// check: the request simply is not complete yet.
+    #[test]
+    fn request_complete_rejects_an_oversized_content_length() {
+        let req = format!(
+            "GET /search HTTP/1.1\r\nContent-Length: {}\r\n\r\nbody",
+            usize::MAX
+        );
+        assert!(!request_complete(req.as_bytes()));
+    }
+
+    /// Stray connections never take a fixture's canned response or
+    /// overwrite its captured request line: a port prober's `GET /` is
+    /// answered `404` whether it arrives before or after the provider's
+    /// request, a connection closed without a word and one held open past
+    /// the read timeout are dropped, and the provider's own request is
+    /// still served and captured.
+    #[tokio::test]
+    async fn serve_status_serves_only_the_provider_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (addr, seen) = serve_status_waiting(
+            "200 OK",
+            "application/json",
+            r#"{"results":[{"title":"S1","url":"https://s1","content":"c1"}]}"#,
+            "GET /search",
+            std::time::Duration::from_millis(50),
+        )
+        .await;
+        // a port prober's probe
+        let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+        probe
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut probe_response = Vec::new();
+        let _ = probe.read_to_end(&mut probe_response).await;
+        let probe_response = String::from_utf8_lossy(&probe_response).into_owned();
+        assert!(
+            probe_response.starts_with("HTTP/1.1 404"),
+            "{probe_response}"
+        );
+        let captured = seen.lock().clone();
+        assert!(
+            captured.is_empty(),
+            "a stray request line is never captured: {captured}"
+        );
+        // a connection closed without a word
+        drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+        // one held open past the read timeout
+        let held = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // the provider's own request still gets the canned response
+        let provider = SearchProvider {
+            provider: "searxng".into(),
+            api_key_env: None,
+            base_url: Some(format!("http://{addr}")),
+            sites: Vec::new(),
+        };
+        let hits = provider_search(&provider, "rust").await.unwrap();
+        drop(held);
+        assert_eq!(hits.len(), 1, "the canned results: {hits:?}");
+        assert_eq!(hits[0].title, "S1");
+        let captured = seen.lock().clone();
+        assert!(
+            captured.starts_with("GET /search?q=rust&format=json"),
+            "{captured}"
+        );
+        // a probe arriving after the provider's request is answered the
+        // same way and leaves the capture alone
+        let mut late = tokio::net::TcpStream::connect(addr).await.unwrap();
+        late.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut late_response = Vec::new();
+        let _ = late.read_to_end(&mut late_response).await;
+        assert!(
+            late_response.starts_with(b"HTTP/1.1 404"),
+            "{}",
+            String::from_utf8_lossy(&late_response)
+        );
+        assert_eq!(
+            *seen.lock(),
+            captured,
+            "a later stray never overwrites the capture"
+        );
+    }
+
     fn keyed(provider: &str, env: &str, base: Option<String>) -> SearchProvider {
         SearchProvider {
             provider: provider.into(),
@@ -1229,7 +1417,7 @@ mod tests {
         let body = r#"{"results":[
             {"title":"R1","url":"https://a","content":"snippet a"},
             {"title":"R2","url":"https://b","content":"snippet b"}]}"#;
-        let addr = serve(body).await;
+        let addr = serve(body, "POST /search").await;
         let provider = keyed(
             "tavily",
             "KA_TEST_TAVILY_KEY",
@@ -1248,7 +1436,7 @@ mod tests {
     async fn brave_provider_maps_hits() {
         let body = r#"{"web":{"results":[
             {"title":"B1","url":"https://b1","description":"d1"}]}}"#;
-        let addr = serve(body).await;
+        let addr = serve(body, "GET /v1/web/search").await;
         let provider = keyed("brave", "KA_TEST_BRAVE_KEY", Some(format!("http://{addr}")));
         let hits = provider_search_with(&provider, "q", "test-key")
             .await
@@ -1262,7 +1450,7 @@ mod tests {
     async fn bing_provider_maps_hits() {
         let body = r#"{"webPages":{"value":[
             {"name":"N1","url":"https://n1","snippet":"s1"}]}}"#;
-        let addr = serve(body).await;
+        let addr = serve(body, "GET /v7.0/search").await;
         let provider = keyed("bing", "KA_TEST_BING_KEY", Some(format!("http://{addr}")));
         let hits = provider_search_with(&provider, "q", "test-key")
             .await
@@ -1307,7 +1495,7 @@ mod tests {
 
     #[tokio::test]
     async fn duckduckgo_html_fixture_parses_hits_and_decodes_redirects() {
-        let (addr, _seen) = serve_status("200 OK", "text/html", DDG_HTML).await;
+        let (addr, _seen) = serve_status("200 OK", "text/html", DDG_HTML, "GET /html/").await;
         let provider = SearchProvider {
             provider: "duckduckgo".into(),
             api_key_env: None,
@@ -1360,7 +1548,7 @@ mod tests {
         let body = r#"{"results":[
             {"title":"S1","url":"https://s1","content":"content s1"},
             {"title":"S2","url":"https://s2","content":"content s2"}]}"#;
-        let (addr, _seen) = serve_status("200 OK", "application/json", body).await;
+        let (addr, _seen) = serve_status("200 OK", "application/json", body, "GET /search").await;
         let provider = SearchProvider {
             provider: "searxng".into(),
             api_key_env: None,
@@ -1403,7 +1591,7 @@ mod tests {
     #[tokio::test]
     async fn site_scoping_appends_site_operator_to_the_query() {
         const EMPTY: &str = r#"{"results":[]}"#;
-        let (addr, seen) = serve_status("200 OK", "application/json", EMPTY).await;
+        let (addr, seen) = serve_status("200 OK", "application/json", EMPTY, "GET /search").await;
         let provider = SearchProvider {
             provider: "searxng".into(),
             api_key_env: None,
@@ -1447,15 +1635,20 @@ mod tests {
     #[tokio::test]
     async fn fallback_chain_falls_through_to_the_next_provider() {
         // first backend: server error
-        let (bad, _seen) =
-            serve_status("500 Internal Server Error", "application/json", "{}").await;
+        let (bad, _seen) = serve_status(
+            "500 Internal Server Error",
+            "application/json",
+            "{}",
+            "POST /search",
+        )
+        .await;
         let failing = keyed(
             "tavily",
             "KA_TEST_TAVILY_KEY",
             Some(format!("http://{bad}")),
         );
         // second backend: a working DDG fixture
-        let (good, _seen) = serve_status("200 OK", "text/html", DDG_HTML).await;
+        let (good, _seen) = serve_status("200 OK", "text/html", DDG_HTML, "GET /html/").await;
         let working = SearchProvider {
             provider: "duckduckgo".into(),
             api_key_env: None,
@@ -1471,7 +1664,13 @@ mod tests {
     async fn chain_reports_every_failure_when_all_backends_fail() {
         // keyless backend with a broken instance: reaches the fixture,
         // gets a 500
-        let (bad, _s) = serve_status("500 Internal Server Error", "application/json", "{}").await;
+        let (bad, _s) = serve_status(
+            "500 Internal Server Error",
+            "application/json",
+            "{}",
+            "GET /search",
+        )
+        .await;
         let failing = SearchProvider {
             provider: "searxng".into(),
             api_key_env: None,
@@ -1496,7 +1695,7 @@ mod tests {
 
     #[tokio::test]
     async fn web_search_hand_executes_through_the_chain() {
-        let (good, _s) = serve_status("200 OK", "text/html", DDG_HTML).await;
+        let (good, _s) = serve_status("200 OK", "text/html", DDG_HTML, "GET /html/").await;
         let hand = WebSearchHand::new(vec![SearchProvider {
             provider: "duckduckgo".into(),
             api_key_env: None,
@@ -1542,19 +1741,16 @@ mod tests {
         assert!(out.is_error);
         assert!(out.content.contains("private"), "{}", out.content);
 
-        // allowed: fetches through the loopback fixture
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let html = "<html><body><h1>Hi</h1><p>Body text</p></body></html>";
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-                html.len()
-            );
-            sock.write_all(resp.as_bytes()).await.ok();
-        });
+        // allowed: fetches through the loopback fixture — web_fetch GETs
+        // the URL exactly as given (`fetch_guarded`), so `/page` is its own
+        let addr = serve_status(
+            "200 OK",
+            "text/html",
+            "<html><body><h1>Hi</h1><p>Body text</p></body></html>",
+            "GET /page",
+        )
+        .await
+        .0;
         let hand = WebFetchHand::new(true);
         let out = hand
             .execute(&json!({"url": format!("http://{addr}/page")}), &test_ctx())

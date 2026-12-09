@@ -961,7 +961,22 @@ pub(crate) mod tests {
         DomainFilter::new(&allow, &deny)
     }
 
-    /// A tiny HTTP fixture: responds 200 with a fixed body, then closes.
+    /// Answer for a connection that is not the test's own: fixtures
+    /// serve only the request the test drives (see [`spawn_fixture`] and
+    /// [`accept_request`]) and skip everything else.
+    const STRAY_RESPONSE: &str =
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    /// How long a fixture waits for a request head before dropping the
+    /// connection as a stray that never spoke.
+    const STRAY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// A tiny HTTP origin for proxied requests: every `GET` (all the
+    /// tests forward) is answered 200 with a fixed body, then closed,
+    /// each connection on its own thread. Anything else that reaches
+    /// the port is a stray — port probers on the host connect to fresh
+    /// loopback listeners with bare `GET /` requests — and is answered
+    /// `404`; a peer that never speaks, closes early or resets is
+    /// dropped once the read timeout expires.
     fn spawn_fixture() -> u16 {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -973,25 +988,27 @@ pub(crate) mod tests {
                     Ok((mut stream, _)) => {
                         stream.set_nonblocking(false).ok();
                         std::thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(STRAY_READ_TIMEOUT));
                             // drain the full request head (until blank line)
+                            let mut head: Vec<u8> = Vec::new();
                             let mut byte = [0u8; 1];
-                            let mut window: [u8; 4] = [0; 4];
-                            let mut seen = 0usize;
                             loop {
-                                if seen >= 64 * 1024 {
+                                if head.len() >= 64 * 1024 {
                                     return;
                                 }
                                 match stream.read(&mut byte) {
                                     Ok(0) | Err(_) => return,
                                     Ok(_) => {
-                                        window.copy_within(1.., 0);
-                                        window[3] = byte[0];
-                                        seen += 1;
-                                        if seen >= 4 && window == *b"\r\n\r\n" {
+                                        head.push(byte[0]);
+                                        if head.ends_with(b"\r\n\r\n") {
                                             break;
                                         }
                                     }
                                 }
+                            }
+                            if !head.starts_with(b"GET ") {
+                                let _ = write!(stream, "{STRAY_RESPONSE}");
+                                return;
                             }
                             let body = "ka-fixture-ok";
                             let _ = write!(
@@ -1019,6 +1036,74 @@ pub(crate) mod tests {
         let mut buf = Vec::new();
         let _ = client.read_to_end(&mut buf);
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// Accept the connection carrying the test writer's own `request`
+    /// and hand it over with its bytes still queued for the real reader:
+    /// the request line is only peeked at. A peer whose request line
+    /// does not start with the first line of `request` is a stray — port
+    /// probers on the host connect to fresh loopback listeners with bare
+    /// `GET /` requests — and is answered `404` unread; a peer that never
+    /// speaks, closes early or resets is dropped, and the listener keeps
+    /// waiting (polled non-blocking, so the wait is bounded: a request
+    /// that never arrives fails the test instead of hanging it).
+    fn accept_request(listener: &TcpListener, request: &str) -> TcpStream {
+        let own_line = request.split('\n').next().unwrap_or_default().as_bytes();
+        // a whole request line fits, so every peek returns the same
+        // prefix of the queued bytes and only its length can grow
+        let mut buf = [0u8; MAX_LINE];
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let (mut stream, _) = match listener.accept() {
+                Ok(accepted) => accepted,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(e) => panic!("fixture listener accept failed: {e}"),
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(STRAY_READ_TIMEOUT));
+            let mut own = false;
+            // a peer that sent a partial request line and holds would
+            // otherwise spin here forever: peek keeps returning the same
+            // bytes, so bound the wait per peer
+            let peer_deadline = Instant::now() + STRAY_READ_TIMEOUT;
+            let mut last_len = 0usize;
+            loop {
+                match stream.peek(&mut buf) {
+                    // EOF, reset or read timeout: a stray that never spoke
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let queued = &buf[..n];
+                        if queued.contains(&b'\n') || n == buf.len() {
+                            own = queued.starts_with(own_line);
+                            break;
+                        }
+                        // a partial line that can no longer become our
+                        // request line is a stray already
+                        if !(own_line.starts_with(queued) || queued.starts_with(own_line)) {
+                            break;
+                        }
+                        if n == last_len {
+                            if Instant::now() >= peer_deadline {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        last_len = n;
+                    }
+                }
+            }
+            if own {
+                let _ = stream.set_read_timeout(None);
+                return stream;
+            }
+            let _ = stream.write_all(STRAY_RESPONSE.as_bytes());
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        panic!("the test's own request never reached the listener: {request:?}");
     }
 
     #[test]
@@ -1189,6 +1274,26 @@ pub(crate) mod tests {
         assert!(resp.contains("ka-fixture-ok"), "{resp}");
     }
 
+    /// The fixture answers only proxied `GET`s: a `POST` (nothing the
+    /// tests proxy) is answered `404` and the next proxied request still
+    /// gets the canned body. The prober's bare `GET /` is byte-identical
+    /// to the CONNECT test's tunnelled request, so it is served too —
+    /// the fixture is stateless, one thread per connection.
+    #[test]
+    fn spawn_fixture_serves_only_forwarded_gets() {
+        let port = spawn_fixture();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        // a stray the fixture can tell apart from a forwarded request
+        let resp = roundtrip(
+            addr,
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(resp.starts_with("HTTP/1.1 404"), "stray answered: {resp}");
+        // the proxied request still gets the canned body
+        let resp = roundtrip(addr, "GET /path?q=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(resp.contains("ka-fixture-ok"), "{resp}");
+    }
+
     #[test]
     fn unix_socket_targets_are_blocked() {
         let proxy = NetProxy::spawn(filter(&["unix", "/run/docker.sock"], &[])).unwrap();
@@ -1308,12 +1413,12 @@ pub(crate) mod tests {
     fn read_line_and_read_head_shapes() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
+        let request = "CONNECT host:443 HTTP/1.1\r\nX-A: b\r\n\r\n";
         let writer = std::thread::spawn(move || {
             let mut s = TcpStream::connect(addr).unwrap();
-            s.write_all(b"CONNECT host:443 HTTP/1.1\r\nX-A: b\r\n\r\n")
-                .unwrap();
+            s.write_all(request.as_bytes()).unwrap();
         });
-        let (mut client, _) = listener.accept().unwrap();
+        let mut client = accept_request(&listener, request);
         let deadline = Instant::now() + HEAD_TIMEOUT;
         let line = read_line(&mut client, MAX_LINE, deadline).unwrap();
         assert_eq!(line, "CONNECT host:443 HTTP/1.1\r\n");
@@ -1323,16 +1428,88 @@ pub(crate) mod tests {
         // a header-less head terminates on the immediate blank line
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
+        let request = "GET http://unix/run/x HTTP/1.1\r\n\r\n";
         let writer = std::thread::spawn(move || {
             let mut s = TcpStream::connect(addr).unwrap();
-            s.write_all(b"GET http://unix/run/x HTTP/1.1\r\n\r\n")
-                .unwrap();
+            s.write_all(request.as_bytes()).unwrap();
         });
-        let (mut client, _) = listener.accept().unwrap();
+        let mut client = accept_request(&listener, request);
         let deadline = Instant::now() + HEAD_TIMEOUT;
         let _ = read_line(&mut client, MAX_LINE, deadline).unwrap();
         let head = read_head(&mut client, deadline).unwrap();
         assert_eq!(head, Some(b"\r\n".to_vec()));
         writer.join().unwrap();
+    }
+
+    /// Stray connections never displace the writer's own connection: a
+    /// port prober's bare `GET /` is answered `404`, a connection closed
+    /// without a word is dropped, and the bytes peeked at to tell the
+    /// own request apart are still there for the real reader.
+    #[test]
+    fn accept_request_serves_only_the_tests_own_connection() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        // a port prober's probe
+        let mut probe = TcpStream::connect(addr).unwrap();
+        probe
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        // a connection closed without a word
+        drop(TcpStream::connect(addr).unwrap());
+        // the writer's own connection, bytes intact
+        let request = "CONNECT host:443 HTTP/1.1\r\nX-A: b\r\n\r\n";
+        let writer = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(request.as_bytes()).unwrap();
+        });
+        let mut client = accept_request(&listener, request);
+        // the probe was answered while `accept_request` drained the
+        // strays ahead of the own connection
+        let mut probe_response = Vec::new();
+        let _ = probe.read_to_end(&mut probe_response);
+        assert!(
+            probe_response.starts_with(b"HTTP/1.1 404"),
+            "{probe_response:?}"
+        );
+        let deadline = Instant::now() + HEAD_TIMEOUT;
+        let line = read_line(&mut client, MAX_LINE, deadline).unwrap();
+        assert_eq!(line, "CONNECT host:443 HTTP/1.1\r\n");
+        let head = read_head(&mut client, deadline).unwrap();
+        assert_eq!(head, Some(b"X-A: b\r\n\r\n".to_vec()));
+        writer.join().unwrap();
+    }
+
+    /// A peer that sends a partial request line and then holds must not
+    /// spin the peek loop forever: the stray is answered `404` and closed
+    /// promptly instead of blocking the listener past the test window.
+    #[test]
+    fn accept_request_bounds_a_partial_request_line() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let request = "GET /own HTTP/1.1\r\n\r\n";
+        let helper = std::thread::spawn(move || accept_request(&listener, request));
+        // a partial line that can never become the own request, held open
+        let started = Instant::now();
+        let mut stray = TcpStream::connect(addr).unwrap();
+        stray.write_all(b"GET / HTT").unwrap();
+        let mut resp = Vec::new();
+        let _ = stray.read_to_end(&mut resp);
+        assert!(
+            resp.starts_with(b"HTTP/1.1 404"),
+            "the partial stray was not answered: {resp:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the peek loop stalled on a partial request line: {:?}",
+            started.elapsed()
+        );
+        // the own request still reaches the helper and is handed back
+        // with its bytes unread
+        let mut own = TcpStream::connect(addr).unwrap();
+        own.write_all(request.as_bytes()).unwrap();
+        let mut returned = helper.join().unwrap();
+        let deadline = Instant::now() + HEAD_TIMEOUT;
+        let line = read_line(&mut returned, MAX_LINE, deadline).unwrap();
+        assert_eq!(line, "GET /own HTTP/1.1\r\n");
     }
 }

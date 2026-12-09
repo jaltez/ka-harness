@@ -194,6 +194,7 @@ fn spawn_speaked(
             speaker,
             false,
             team_speakers,
+            None,
         )
         .await
         {
@@ -221,6 +222,7 @@ pub(crate) fn spawn_leaf(
         ka_dialect::Wire,
         std::sync::Arc<dyn ka_dialect::speaker::Speaker>,
     )>,
+    session_env: crate::mcp::SessionSlot,
 ) -> (EngineHandle, tokio::task::JoinHandle<()>) {
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     let (evt_tx, evt_rx) = mpsc::channel(256);
@@ -234,6 +236,7 @@ pub(crate) fn spawn_leaf(
             speaker,
             true,
             None,
+            Some(session_env),
         )
         .await
         {
@@ -387,16 +390,7 @@ fn history_from_records(
                 if let Some(pos) = ka_strand::resolve_context_edit(&ids, target) {
                     match new_content {
                         Some(text) => {
-                            if out[pos].role == ka_dialect::speaker::TurnRole::Tool
-                                && !out[pos].results.is_empty()
-                            {
-                                out[pos].results[0].content = text.clone();
-                                for extra in out[pos].results.iter_mut().skip(1) {
-                                    extra.content = "[trimmed]".to_string();
-                                }
-                            } else {
-                                out[pos].content = text.clone();
-                            }
+                            crate::voice::rewrite_content(&mut out[pos], text);
                         }
                         None => {
                             out.remove(pos);
@@ -569,6 +563,12 @@ struct EngineState {
     poke_max: u32,
     /// `[history]` persistence policy: strand writes honor it at attach.
     history: crate::config::History,
+    /// The allowlist `posture = "minimal"` derived at bootstrap
+    /// (`Some` only when the posture is minimal and no explicit
+    /// `[features] allow` exists). Feature snapshots suppress exactly
+    /// this list — an explicit list matching its values is session
+    /// state and must still be recorded.
+    posture_allow: Option<Vec<String>>,
     /// Auto-poke rounds spent on the current user prompt.
     pokes_used: u32,
     /// Pending-todo set observed at the last poke check: an unchanged
@@ -586,6 +586,9 @@ struct EngineState {
     /// explicit `autocompact_pct` is configured; cleared by live
     /// `/autocompact N`.
     autocompact_overflow_only: bool,
+    /// What `/autocompact off` restores: the posture's default —
+    /// overflow-only under `minimal` without an explicit percent.
+    autocompact_overflow_default: bool,
     /// CTX-07: `[context] idle_minutes` — idle-task gate in minutes.
     /// `None` = idle task off.
     idle_minutes: Option<u64>,
@@ -688,6 +691,7 @@ impl From<Config> for EngineState {
             commit_trailers: c.git.trailers,
             poke_max,
             history: c.history,
+            posture_allow: None,
             verify_test: c.verify.test.clone(),
             pokes_used: 0,
             poke_pending: None,
@@ -695,6 +699,7 @@ impl From<Config> for EngineState {
             shell_context: Vec::new(),
             autocompact_pct: c.context.autocompact_pct,
             autocompact_overflow_only,
+            autocompact_overflow_default: autocompact_overflow_only,
             idle_minutes: c.context.idle_minutes,
             recap_minutes: c.context.recap_minutes,
             idle_compact_pct: c.context.idle_compact_pct,
@@ -790,6 +795,8 @@ async fn run(
     )>,
     leaf: bool,
     team_speakers: Option<crate::hands::teams::MemberSpeakers>,
+    // team members inherit the parent session's MCP child-env policy
+    session_env: Option<crate::mcp::SessionSlot>,
 ) -> Result<(), DynError> {
     let cwd = config
         .cwd
@@ -915,7 +922,7 @@ async fn run(
     // resolve [generate_image] BEFORE the config is consumed by
     // EngineState: provider + key gating happens once, at bootstrap
     let gen_image_cfg = config.effective_generate_image(&cwd);
-    let mut voice = Voice::new(catalog, cwd.clone(), mode, max_steps);
+    let mut voice = Voice::new_with_session_env(catalog, cwd.clone(), mode, max_steps, session_env);
     if let Some((wire, speaker)) = speaker {
         voice = voice.with_speaker(wire, speaker);
     }
@@ -965,11 +972,15 @@ async fn run(
     voice.set_context_promote(config.effective_context_promote());
     voice.set_model_meter(config.effective_model_meter());
     voice.set_model_edit(config.effective_model_edit());
-    if config.effective_snapshot_mode() == crate::config::SnapshotMode::Git {
-        let slot = std::sync::Arc::new(parking_lot::Mutex::new(
-            crate::hands::git_snapshots::GitSnapshots::open(&cwd),
-        ));
-        voice.set_git_snapshots(Some(slot));
+    if !leaf && config.effective_snapshot_mode() == crate::config::SnapshotMode::Git {
+        let snapshots = crate::hands::git_snapshots::GitSnapshots::open(&cwd);
+        // a disabled store (`$HOME`, `/`) is simply absent: /undo keeps
+        // the per-file journal. Leaf members keep only that journal:
+        // they share the parent's private repo, and concurrent
+        // `git add -A` runs would race the index lock.
+        if snapshots.is_enabled() {
+            voice.set_git_snapshots(Some(std::sync::Arc::new(snapshots)));
+        }
     }
     // MODEL-03: the pass-through service_tier hint rides every
     // main-line request from here on
@@ -1017,7 +1028,16 @@ async fn run(
     // now, before the config is consumed by EngineState (cfg-gated)
     #[cfg(feature = "code")]
     let code_cfg = config.effective_code();
+    // The posture-derived default allowlist is config, captured once
+    // here before the config is consumed: only `minimal` without an
+    // explicit `[features] allow` derives one. Feature snapshots
+    // suppress exactly this value, so an explicit list that happens to
+    // equal it is still recorded as session state.
+    let posture_allow = (config.effective_posture() == crate::config::Posture::Minimal
+        && config.features.allow.is_empty())
+    .then(|| config.effective_features_allow());
     let mut state = EngineState::from(config);
+    state.posture_allow = posture_allow;
     state.roles = roles;
     state.roles.commit = commit_role;
     // checkpoints live in ONE session log shared by the surface
@@ -1154,10 +1174,10 @@ async fn run(
             &ctx.strand,
             team_speakers,
         );
-        ctx.voice
-            .push_hand(std::sync::Arc::new(crate::hands::teams::TeamsHand::new(
-                table.clone(),
-            )));
+        ctx.voice.push_hand(std::sync::Arc::new(
+            crate::hands::teams::TeamsHand::new(table.clone())
+                .with_session_env(ctx.voice.session_env_slot()),
+        ));
         ctx.teams = Some(table);
     }
     // memory inbox: the model stages durable notes for user review
@@ -1203,6 +1223,15 @@ async fn run(
     // Servers disabled by toggle at startup (config or strand) are not
     // spawned — enabling one later spawns it on the spot.
     let mut mcp_summary = Vec::with_capacity(mcp_servers.len());
+    // the admitted set for `ka mcp` children: CLI mode has no hand to
+    // hide, and the CLI path is the hands' fail-closed twin either way.
+    // Team members (leaf) share the parent's published set.
+    if !leaf {
+        ctx.voice.set_session_mcp_servers(
+            mcp_servers.iter().map(|s| s.name.clone()).collect(),
+            ctx.mcp_cli,
+        );
+    }
     if ctx.mcp_cli {
         ctx.voice
             .set_cli_mcp_servers(mcp_servers.iter().map(|s| s.name.clone()).collect());
@@ -1979,20 +2008,27 @@ async fn emit_inventory(ctx: &Ctx) {
     let mcp: Vec<McpSummary> = ctx
         .mcp_servers_cfg
         .iter()
-        .map(
-            |cfg| match ctx.mcp_shared.iter().find(|s| s.name() == cfg.name) {
+        .map(|cfg| {
+            // CLI mode never spawns a server: it is as good as its toggle
+            let cli_ok = ctx.mcp_cli && ctx.voice.feature_slot().read().server_enabled(&cfg.name);
+            match ctx.mcp_shared.iter().find(|s| s.name() == cfg.name) {
                 Some(shared) => McpSummary {
                     name: cfg.name.clone(),
                     ok: true,
                     tools: shared.tools().len(),
+                },
+                None if cli_ok => McpSummary {
+                    name: cfg.name.clone(),
+                    ok: true,
+                    tools: 0,
                 },
                 None => McpSummary {
                     name: cfg.name.clone(),
                     ok: false,
                     tools: 0,
                 },
-            },
-        )
+            }
+        })
         .collect();
     let prompts: Vec<String> = {
         let features = ctx.voice.feature_slot();
@@ -2026,7 +2062,10 @@ async fn emit_inventory(ctx: &Ctx) {
 /// ([crate::features::encode_snapshot]).
 async fn persist_features(ctx: &mut Ctx) {
     let (disabled, allow, sandbox) = ctx.voice.features_snapshot();
-    let snapshot = crate::features::encode_snapshot(&disabled, &allow);
+    let snapshot = crate::features::encode_snapshot(
+        &disabled,
+        &recorded_allow(&allow, ctx.state.posture_allow.as_deref()),
+    );
     let _ = ctx.strand.append(ka_strand::Record::Change {
         id: ka_strand::new_record_id(),
         model: None,
@@ -2040,6 +2079,28 @@ async fn persist_features(ctx: &mut Ctx) {
         .await
         .ok();
     emit_inventory(ctx).await;
+}
+
+/// The allowlist rows a feature snapshot records. An explicit
+/// `[features] allow` / `--tools` list is session state; the posture's
+/// default hand list is config — recording it would pin a resumed
+/// session to it, or leak it into one resumed under another posture.
+/// Only the exact list the session started with is suppressed
+/// ([`EngineState::posture_allow`]): equal *values* under another
+/// posture are an explicit list and stay session state.
+fn recorded_allow(allow: &[String], posture_default: Option<&[String]>) -> Vec<String> {
+    if posture_default == Some(allow) {
+        Vec::new()
+    } else {
+        allow.to_vec()
+    }
+}
+
+/// The allowlist a strand restore leaves in place: the recorded rows when
+/// the strand has any, otherwise the live list — the explicit config, or
+/// the posture default the session started under.
+fn restored_allow(recorded: Vec<String>, live: Vec<String>) -> Vec<String> {
+    if recorded.is_empty() { live } else { recorded }
 }
 
 /// Start the LSP tier on runtime enable. Disable is pure hiding — the
@@ -2711,6 +2772,7 @@ async fn handle_command(
                 Some(p) if !(1..=100).contains(&p) => {
                     let current = match ctx.state.autocompact_pct {
                         Some(p) => format!("{p}%"),
+                        None if ctx.state.autocompact_overflow_only => "overflow only".to_string(),
                         None => "default".to_string(),
                     };
                     ctx.events
@@ -2734,11 +2796,17 @@ async fn handle_command(
                         .ok();
                 }
                 None => {
+                    // back to the posture's default, not past it
                     ctx.state.autocompact_pct = None;
-                    ctx.state.autocompact_overflow_only = false;
+                    ctx.state.autocompact_overflow_only = ctx.state.autocompact_overflow_default;
+                    let message = if ctx.state.autocompact_overflow_only {
+                        "auto-compact trigger: overflow only (posture = \"minimal\")"
+                    } else {
+                        "auto-compact trigger: default"
+                    };
                     ctx.events
                         .send(Event::Note {
-                            message: "auto-compact trigger: default".to_string(),
+                            message: message.to_string(),
                         })
                         .await
                         .ok();
@@ -3451,7 +3519,7 @@ async fn handle_command(
                 Some(idx) => {
                     let message = match &new_content {
                         Some(text) => {
-                            ctx.voice.history[idx].content = text.clone();
+                            crate::voice::rewrite_content(&mut ctx.voice.history[idx], text);
                             format!(
                                 "context edit: {} replaced ({} chars)",
                                 target.0,
@@ -3646,25 +3714,74 @@ async fn handle_command(
         Command::UndoFile => {
             // When `[snapshots] mode = "git"` has a turn snapshot for
             // this strand, undo restores the whole working tree (covering
-            // bash mutations too); otherwise fall back to per-file undo.
-            let git_outcome = ctx.voice.git_snapshot_sink().map(|slot| slot.lock().undo());
+            // bash mutations too), then replays the per-file entries of
+            // that turn which the snapshot never held; without a
+            // snapshot it is the per-file undo alone. Git runs on the
+            // blocking pool: the store's lock must not stall the runtime.
+            let git_slot = ctx.voice.git_snapshot_sink();
+            let git_outcome = match git_slot.clone() {
+                Some(slot) => tokio::task::spawn_blocking(move || slot.undo_detailed())
+                    .await
+                    .unwrap_or_else(|e| Err(format!("git undo task failed: {e}"))),
+                None => Ok(crate::hands::git_snapshots::UndoOutcome::NoSnapshot),
+            };
             match git_outcome {
-                Some(Ok(Some(res))) => {
+                Ok(crate::hands::git_snapshots::UndoOutcome::Restored(res)) => {
+                    let (replayed, replay_err) = {
+                        let sink = ctx.voice.snapshot_sink();
+                        let mut journal = sink.lock();
+                        match journal.undo_since(res.journal_mark, &|path: &std::path::Path| {
+                            git_slot.as_ref().is_some_and(|g| g.covers(path))
+                        }) {
+                            Ok(replayed) => (replayed, None),
+                            Err(e) => (0, Some(e.to_string())),
+                        }
+                    };
+                    if let Some(e) = replay_err {
+                        ctx.events
+                            .send(Event::Error {
+                                class: ErrorClass::Protocol,
+                                retryable: false,
+                                message: format!("per-file undo failed: {e}"),
+                            })
+                            .await
+                            .ok();
+                        ctx.events.send(Event::Idle).await.ok();
+                        return Ok(());
+                    }
+                    let mut message = format!(
+                        "↩ restored snapshot {} ({} file(s) restored, {} created file(s) removed)",
+                        crate::checkpoint::short(&res.commit),
+                        res.restored,
+                        res.removed
+                    );
+                    if replayed > 0 {
+                        message.push_str(&format!(", {replayed} per-file snapshot(s) outside it"));
+                    }
+                    if let Some(parked) = &res.parked {
+                        let store = git_slot
+                            .as_ref()
+                            .map(|g| g.store_dir().display().to_string())
+                            .unwrap_or_default();
+                        message.push_str(&format!(
+                            "; the tree it replaced is parked as {parked} in {store}"
+                        ));
+                    }
+                    ctx.events.send(Event::Note { message }).await.ok();
+                    ctx.events.send(Event::Idle).await.ok();
+                    return Ok(());
+                }
+                Ok(crate::hands::git_snapshots::UndoOutcome::Unavailable(reason)) => {
                     ctx.events
                         .send(Event::Note {
                             message: format!(
-                                "↩ restored snapshot {} ({} file(s) restored, {} created file(s) removed)",
-                                crate::checkpoint::short(&res.commit),
-                                res.restored,
-                                res.removed
+                                "git snapshot unavailable — per-file undo ran: {reason}"
                             ),
                         })
                         .await
                         .ok();
-                    ctx.events.send(Event::Idle).await.ok();
-                    return Ok(());
                 }
-                Some(Err(e)) => {
+                Err(e) => {
                     ctx.events
                         .send(Event::Error {
                             class: ErrorClass::Protocol,
@@ -3676,7 +3793,7 @@ async fn handle_command(
                     ctx.events.send(Event::Idle).await.ok();
                     return Ok(());
                 }
-                None | Some(Ok(None)) => {}
+                Ok(crate::hands::git_snapshots::UndoOutcome::NoSnapshot) => {}
             }
             let sink = ctx.voice.snapshot_sink();
             let outcome = sink.lock().undo();
@@ -3944,7 +4061,12 @@ async fn attach_strand(
     // the snapshot journal follows the active strand (undo is session-scoped)
     voice.snapshot_sink().lock().set_strand(id.clone());
     if let Some(git_sink) = voice.git_snapshot_sink() {
-        git_sink.lock().set_strand(id.clone());
+        git_sink.set_strand(id.clone());
+        // an in-process resume switches strands under the same store:
+        // rebuild the snapshot stack from this strand's refs so /undo
+        // still reaches whole-tree snapshots (a fresh process opens it
+        // the same way)
+        git_sink.reopen();
     }
     // and so does the per-request session id gateways route by
     // (opencode-go's `x-opencode-session`); nested voices inherit it
@@ -3988,7 +4110,13 @@ async fn attach_strand(
             .filter(|s| s.parse::<ka_protocol::FeatureSpec>().is_err())
             .cloned()
             .collect();
-        voice.restore_feature_snapshot(parsed, allow, settings.sandbox.clone());
+        // no recorded allowlist rows: the live list stands — the explicit
+        // config, or the posture default the session started under
+        voice.restore_feature_snapshot(
+            parsed,
+            restored_allow(allow, voice.features_snapshot().1),
+            settings.sandbox.clone(),
+        );
         if !skipped.is_empty() {
             events
                 .send(Event::Note {
@@ -5766,6 +5894,15 @@ fn persist_delta(
             kept,
         )
     });
+    // The digest truncated voice.history at `kept`, so record_ids must
+    // shrink to match BEFORE the delta walk starts: the walk indexes
+    // history from `record_ids.len()`, and a start left at the
+    // pre-digest count either skips the turn entirely (count ≥ the
+    // post-digest history) or shifts it K records late (later model
+    // context edits would then target the wrong records).
+    if let Some((_, kept)) = &digest {
+        state.record_ids = state.record_ids.get(*kept..).unwrap_or(&[]).to_vec();
+    }
     // the history up to the first message without a record id
     let mut delta = Vec::new();
     while state.record_ids.len() + delta.len() < voice.history.len() {
@@ -5782,9 +5919,6 @@ fn persist_delta(
         .chain(delta.iter().cloned())
         .collect();
     let _ = strand.append_all(records);
-    if let Some((_, kept)) = digest {
-        state.record_ids = state.record_ids.get(kept..).unwrap_or(&[]).to_vec();
-    }
     state
         .record_ids
         .extend(delta.iter().filter_map(|record| record.id().cloned()));
@@ -6227,7 +6361,8 @@ mod tests {
 
     use crate::config::Config;
     use crate::engine::{
-        EngineHandle, StrandChoice, commit_role_selector, spawn, spawn_with_speaker,
+        EngineHandle, EngineState, StrandChoice, commit_role_selector, history_from_records,
+        persist_delta, recorded_allow, restored_allow, spawn, spawn_with_speaker,
         spawn_with_team_speakers,
     };
 
@@ -7743,39 +7878,71 @@ mod tests {
     );
 
     /// Serve a queue of canned SSE bodies over a blocking-socket listener;
-    /// each HTTP request pops the next body and is captured.
+    /// each model request (the wire always POSTs) pops the next body and
+    /// is captured. Anything else that reaches the port is answered `404`
+    /// and consumes nothing: port forwarders and scanners on the host
+    /// probe new loopback listeners with bare `GET /` requests.
     fn serve_sse(
         bodies: Vec<&'static str>,
         captured: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+    ) -> std::net::SocketAddr {
+        serve_sse_waiting(bodies, captured, Duration::from_secs(10))
+    }
+
+    /// [`serve_sse`] with an explicit read timeout: a connection that
+    /// never speaks is dropped once it expires instead of holding the
+    /// queue for the real request behind it.
+    fn serve_sse_waiting(
+        bodies: Vec<&'static str>,
+        captured: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+        read_timeout: Duration,
     ) -> std::net::SocketAddr {
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            for body in bodies {
+            let mut unserved: std::collections::VecDeque<&'static str> = bodies.into();
+            while let Some(&body) = unserved.front() {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
+                let _ = stream.set_read_timeout(Some(read_timeout));
                 let mut buf: Vec<u8> = Vec::new();
                 let mut tmp = [0u8; 8192];
+                let mut stray = false;
                 loop {
                     match stream.read(&mut tmp) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             buf.extend_from_slice(&tmp[..n]);
+                            // strays never consume a body: give up once
+                            // the prefix diverges from the wire's POST or
+                            // the drain grows past any sane request head
+                            if !b"POST ".starts_with(&buf[..buf.len().min(5)])
+                                || buf.len() > 64 * 1024
+                            {
+                                stray = true;
+                                break;
+                            }
                             if request_complete(&buf) {
                                 break;
                             }
                         }
                     }
                 }
-                captured
-                    .lock()
-                    .push(String::from_utf8_lossy(&buf).into_owned());
-                let http = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: \
-                     close\r\n\r\n{body}"
-                );
+                let http = if !stray && buf.starts_with(b"POST ") {
+                    captured
+                        .lock()
+                        .push(String::from_utf8_lossy(&buf).into_owned());
+                    unserved.pop_front();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: \
+                         close\r\n\r\n{body}"
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
                 let _ = stream.write_all(http.as_bytes());
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             }
@@ -7794,7 +7961,52 @@ mod tests {
             .lines()
             .find_map(|l| l.strip_prefix("content-length:"))
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .is_none_or(|cl| buf.len() >= pos + 4 + cl)
+            .is_none_or(|cl| buf.len().saturating_sub(pos + 4) >= cl)
+    }
+
+    /// Stray connections never consume a canned body: the host's port
+    /// probers reach a fresh loopback listener with bare `GET /`
+    /// requests, some close without a word, some hold the line open.
+    #[test]
+    fn serve_sse_serves_only_model_requests() {
+        use std::io::{Read as _, Write as _};
+        let captured = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let addr = serve_sse_waiting(vec![TITLE_SSE], captured.clone(), Duration::from_millis(50));
+        // a port prober's probe
+        let mut probe = std::net::TcpStream::connect(addr).unwrap();
+        probe
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut probe_response = Vec::new();
+        let _ = probe.read_to_end(&mut probe_response);
+        let probe_response = String::from_utf8_lossy(&probe_response).into_owned();
+        assert!(
+            probe_response.starts_with("HTTP/1.1 404"),
+            "{probe_response}"
+        );
+        // a connection closed without a word
+        drop(std::net::TcpStream::connect(addr).unwrap());
+        // one held open past the read timeout
+        let held = std::net::TcpStream::connect(addr).unwrap();
+        // the wire's own request still gets the body
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+            )
+            .unwrap();
+        let mut response = Vec::new();
+        let _ = stream.read_to_end(&mut response);
+        drop(held);
+        let response = String::from_utf8_lossy(&response).into_owned();
+        assert!(response.ends_with(TITLE_SSE), "{response}");
+        let captured = captured.lock().clone();
+        assert_eq!(captured.len(), 1, "only the model request: {captured:?}");
+        assert!(
+            captured[0].starts_with("POST /v1/chat/completions"),
+            "{}",
+            captured[0]
+        );
     }
 
     fn live_catalog(
@@ -8363,6 +8575,34 @@ mod tests {
             } else {
                 assert_eq!(notes, vec![expected], "single note: {notes:?}");
             }
+        }
+    }
+
+    /// Under `posture = "minimal"` the default is overflow-only, so
+    /// `/autocompact off` must return to that — not quietly switch
+    /// preemptive compaction back on while reporting "default".
+    #[tokio::test]
+    async fn autocompact_off_returns_to_the_posture_default() {
+        let cfg = Config {
+            posture: Some(crate::config::Posture::Minimal),
+            ..Config::default()
+        };
+        let mut handle = spawn(cfg);
+        for (pct, expected) in [
+            (Some(70u64), "auto-compact trigger: 70%"),
+            (
+                None,
+                "auto-compact trigger: overflow only (posture = \"minimal\")",
+            ),
+        ] {
+            handle
+                .commands
+                .send(Command::SetAutoCompact { pct })
+                .await
+                .unwrap();
+            let seen = drain_to_idle(&mut handle).await;
+            let notes = notes_of(&seen);
+            assert_eq!(notes, vec![expected], "single note: {notes:?}");
         }
     }
 
@@ -9247,6 +9487,382 @@ mod tests {
         ka_strand::set_data_dir_override(None);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The posture's default hand list is config, not session state: it
+    /// is never recorded, and a strand without recorded allow rows never
+    /// overrides the list a session starts with.
+    #[test]
+    fn posture_allowlist_is_config_not_session_state() {
+        let posture = crate::config::MINIMAL_CORE_HANDS
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>();
+        assert!(
+            recorded_allow(&posture, Some(&posture)).is_empty(),
+            "the posture default is not recorded"
+        );
+        // equal *values* under standard posture are an explicit
+        // `[features] allow` list — session state, recorded as-is
+        assert_eq!(
+            recorded_allow(&posture, None),
+            posture,
+            "an explicit standard-posture list equal to the core list is recorded"
+        );
+        let explicit = vec!["read".to_string(), "bash".to_string()];
+        assert_eq!(
+            recorded_allow(&explicit, Some(&posture)),
+            explicit,
+            "an explicit list is"
+        );
+        let live = vec!["read".to_string(), "edit".to_string()];
+        assert_eq!(
+            restored_allow(Vec::new(), live.clone()),
+            live,
+            "no rows: the live list stands"
+        );
+        assert_eq!(
+            restored_allow(explicit.clone(), live),
+            explicit,
+            "rows: they win"
+        );
+    }
+
+    /// A model context edit reaches the strand only as an append-only
+    /// `ContextEdit` over the original records, and replays into exactly
+    /// the history the voice held.
+    #[test]
+    fn model_context_edits_round_trip_through_the_strand() {
+        use ka_dialect::speaker::{ToolCall, ToolResult, TurnMessage, TurnRole};
+        let data = std::env::temp_dir().join(format!("ka-ctx-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        ka_strand::set_data_dir_for_tests(data.clone());
+        let mut voice =
+            crate::voice::Voice::new(test_catalog(), data.clone(), ka_protocol::Mode::Allow, 5);
+        voice.set_model_edit(true);
+        let call = |id: &str| ToolCall {
+            id: id.into(),
+            tool: "read".into(),
+            arguments: serde_json::json!({"path": "a.rs"}),
+        };
+        let result = |id: &str, body: &str| ToolResult {
+            call_id: id.into(),
+            content: body.into(),
+            is_error: false,
+            images: Vec::new(),
+        };
+        voice.history.push(TurnMessage::user("first"));
+        voice
+            .history
+            .push(TurnMessage::assistant_with_calls("", vec![call("c1")]));
+        voice
+            .history
+            .push(TurnMessage::tool(vec![result("c1", &"x".repeat(4000))]));
+        voice.history.push(TurnMessage::user("second"));
+        voice
+            .history
+            .push(TurnMessage::assistant_with_calls("", vec![call("c2")]));
+        voice
+            .history
+            .push(TurnMessage::tool(vec![result("c2", &"y".repeat(4000))]));
+        let mut strand = ka_strand::StrandFile::create(&data, None).unwrap();
+        let mut state = EngineState::from(Config::default());
+        persist_delta(&mut voice, &mut state, &mut strand, None);
+        assert_eq!(state.record_ids.len(), 6);
+
+        // next turn: the model drops the stale first pair and trims the
+        // second result, and the provider accepts the edited history
+        voice.set_persisted_len(state.record_ids.len());
+        let len = voice.history.len();
+        voice.apply_model_context_ops(
+            vec![
+                crate::hands::context::ContextOp::Drop(vec![1, 2]),
+                crate::hands::context::ContextOp::Replace {
+                    index: 5,
+                    replacement: "trimmed".into(),
+                },
+            ],
+            len,
+        );
+        voice.accept_context_edit();
+        persist_delta(&mut voice, &mut state, &mut strand, None);
+        assert_eq!(state.record_ids.len(), 4, "one pair left the window");
+        let path = strand.path().unwrap().to_path_buf();
+        drop(strand);
+
+        let replayed = ka_strand::StrandFile::open(&path).unwrap();
+        let (replayed, ids, _) = history_from_records(replayed.records(), true);
+        assert_eq!(ids, state.record_ids, "replay ids match the live ones");
+        let shape = |msgs: &[TurnMessage]| {
+            msgs.iter()
+                .map(|m| match m.role {
+                    TurnRole::User => format!("user:{}", m.content),
+                    TurnRole::Assistant => "assistant".to_string(),
+                    TurnRole::Tool => format!("tool:{}", m.results[0].content),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shape(&replayed), shape(&voice.history));
+        assert_eq!(
+            shape(&replayed),
+            ["user:first", "user:second", "assistant", "tool:trimmed"]
+        );
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// `posture = "minimal"` compacts on provider overflow only: a turn
+    /// that leaves the window under pressure is not digested afterwards.
+    #[tokio::test]
+    async fn minimal_posture_skips_the_preemptive_digest() {
+        struct UsageSpeaker;
+        impl Speaker for UsageSpeaker {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                Box::pin(async move {
+                    out.send(StreamEvent::Text("ok".into())).await.ok();
+                    out.send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage {
+                            input: 2_000,
+                            output: 10,
+                            ..Default::default()
+                        },
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+        async fn digested_after_a_pressured_turn(posture: Option<crate::config::Posture>) -> bool {
+            // a 3k window: 2k of usage leaves it under pressure
+            let catalog = ka_dialect::Catalog::parse(
+                "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 3000\n",
+            )
+            .unwrap();
+            let cfg = Config {
+                model: Some("test/m".into()),
+                posture,
+                ..Config::default()
+            };
+            let mut handle = spawn_with_speaker(
+                cfg,
+                catalog,
+                StrandChoice::New,
+                ka_dialect::Wire::OpenaiChat,
+                std::sync::Arc::new(UsageSpeaker),
+            );
+            handle
+                .commands
+                .send(Command::Prompt {
+                    allowed_tools: None,
+                    model: None,
+                    text: "hi".into(),
+                    schema: None,
+                    images: Vec::new(),
+                    skills: Vec::new(),
+                })
+                .await
+                .unwrap();
+            let seen = drain_to_idle(&mut handle).await;
+            seen.iter().any(|e| matches!(e, Event::DigestStarted))
+        }
+        assert!(
+            digested_after_a_pressured_turn(None).await,
+            "standard posture digests under pressure"
+        );
+        assert!(
+            !digested_after_a_pressured_turn(Some(crate::config::Posture::Minimal)).await,
+            "minimal posture waits for an actual overflow"
+        );
+    }
+
+    /// H1: a mid-turn overflow digest must not swallow the turn — the
+    /// pre-digest `record_ids` shrink to the digest's kept point before
+    /// the delta walk, so the turn's user/assistant rows land after the
+    /// `Digest` and replay on resume.
+    #[tokio::test]
+    async fn overflow_digest_mid_turn_keeps_the_turn_on_the_strand() {
+        struct OverflowOnce(std::sync::atomic::AtomicUsize);
+        impl Speaker for OverflowOnce {
+            fn speak<'a>(
+                &'a self,
+                req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                Box::pin(async move {
+                    // digest/title side calls carry no tools: answer text
+                    if req.tools.is_empty() {
+                        out.send(StreamEvent::Text("earlier work summarized".into()))
+                            .await
+                            .ok();
+                        out.send(StreamEvent::Finished {
+                            stop: Stop::Done,
+                            usage: Usage::default(),
+                        })
+                        .await
+                        .ok();
+                        return;
+                    }
+                    let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n == 1 {
+                        out.send(StreamEvent::Failed {
+                            class: ErrorClass::Overflow,
+                            retryable: false,
+                            message: "prompt is too long".into(),
+                        })
+                        .await
+                        .ok();
+                    } else {
+                        let text = if n == 0 {
+                            "first answer"
+                        } else {
+                            "final answer"
+                        };
+                        out.send(StreamEvent::Text(text.into())).await.ok();
+                        out.send(StreamEvent::Finished {
+                            stop: Stop::Done,
+                            usage: Usage::default(),
+                        })
+                        .await
+                        .ok();
+                    }
+                })
+            }
+        }
+        let base = std::env::temp_dir().join(format!("ka-overflow-digest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        ka_strand::set_data_dir_for_tests(base.join("data"));
+        // a 3k window makes the digest tail budget 1k tokens; the long
+        // second prompt cannot fit, so the first turn is cut
+        let catalog = ka_dialect::Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 3000\n",
+        )
+        .unwrap();
+        let cfg = Config {
+            cwd: Some(dir.display().to_string()),
+            model: Some("test/m".into()),
+            // minimal posture: no preemptive digest, so the overflow is
+            // the only compaction the turn sees
+            posture: Some(crate::config::Posture::Minimal),
+            ..Config::default()
+        };
+        let mut handle = spawn_with_speaker(
+            cfg,
+            catalog,
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            std::sync::Arc::new(OverflowOnce(std::sync::atomic::AtomicUsize::new(0))),
+        );
+        prompt_and_settle(&mut handle, "first question").await;
+        let long = format!("second question {}", "x".repeat(6000));
+        prompt_and_settle(&mut handle, &long).await;
+        drop(handle);
+        let summary = ka_strand::latest(&dir).unwrap().unwrap();
+        let records = ka_strand::read(&summary.path).unwrap();
+        assert!(
+            records
+                .iter()
+                .any(|r| matches!(r, ka_strand::Record::Digest { .. })),
+            "the overflow digest is on the strand: {records:?}"
+        );
+        let (replayed, ids, digest) = history_from_records(&records, true);
+        assert!(digest.is_some(), "the digest replays the carried summary");
+        assert_eq!(ids.len(), 2, "the turn stays aligned with record ids");
+        let shape = replayed
+            .iter()
+            .map(|m| format!("{:?}:{}", m.role, m.content))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            shape,
+            vec![format!("User:{long}"), "Assistant:final answer".to_string()],
+            "the turn's rows replay after the digest"
+        );
+        ka_strand::set_data_dir_override(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `[snapshots] mode = "git"`: `/undo` restores the whole tree from
+    /// the turn's private snapshot, so a `bash` mutation goes the way an
+    /// `edit` would.
+    #[tokio::test]
+    async fn git_snapshots_undo_reverts_a_bash_mutation() {
+        struct BashOnce(std::sync::atomic::AtomicBool);
+        impl Speaker for BashOnce {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                let first = !self.0.swap(true, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    if first {
+                        out.send(StreamEvent::Call(ToolCall {
+                            id: "b1".into(),
+                            tool: "bash".into(),
+                            arguments: serde_json::json!({"command": "echo after > f.txt"}),
+                        }))
+                        .await
+                        .ok();
+                    } else {
+                        out.send(StreamEvent::Text("done".into())).await.ok();
+                    }
+                    out.send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage::default(),
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+        let base = std::env::temp_dir().join(format!("ka-git-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        ka_strand::set_data_dir_for_tests(base.join("data"));
+        std::fs::write(dir.join("f.txt"), "before\n").unwrap();
+        let cfg = Config {
+            cwd: Some(dir.display().to_string()),
+            model: Some("test/m".into()),
+            mode: Some(ka_protocol::Mode::Allow),
+            snapshots: crate::config::SnapshotsConfig {
+                mode: Some(crate::config::SnapshotMode::Git),
+            },
+            ..Config::default()
+        };
+        let mut handle = spawn_with_speaker(
+            cfg,
+            test_catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            std::sync::Arc::new(BashOnce(std::sync::atomic::AtomicBool::new(false))),
+        );
+        prompt_and_settle(&mut handle, "change the file").await;
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.txt")).unwrap(),
+            "after\n",
+            "the bash call ran"
+        );
+        handle.commands.send(Command::UndoFile).await.unwrap();
+        let seen = drain_to_idle(&mut handle).await;
+        let notes = notes_of(&seen);
+        assert!(
+            notes.iter().any(|n| n.starts_with("↩ restored snapshot")),
+            "{notes:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("f.txt")).unwrap(),
+            "before\n",
+            "the whole-tree snapshot came back"
+        );
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

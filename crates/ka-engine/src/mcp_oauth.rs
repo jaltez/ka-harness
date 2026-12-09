@@ -1277,10 +1277,20 @@ mod tests {
         .into_bytes()
     }
 
+    /// How long a connection gets to finish its request before the
+    /// fixture stops waiting for it.
+    const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// The response every stray connection is answered with.
+    const STRAY_RESPONSE: &[u8] =
+        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
     /// One raw HTTP request per connection (like mcp.rs's serve_http);
     /// routes MCP + OAuth endpoints and records everything in `state`.
     /// The metadata points every endpoint back at THIS listener, so no
-    /// request ever leaves the fixture port.
+    /// request ever leaves the fixture port. Only the flow's own four
+    /// requests reach a route or `state` — stray connections are
+    /// answered `404` first.
     async fn serve_oauth_fixture(
         listener: tokio::net::TcpListener,
         state: std::sync::Arc<parking_lot::Mutex<FixtureState>>,
@@ -1302,9 +1312,10 @@ mod tests {
                 let mut buf: Vec<u8> = Vec::new();
                 let mut tmp = [0u8; 8192];
                 loop {
-                    match sock.read(&mut tmp).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
+                    // a read that times out, ends, or fails stops the request
+                    match tokio::time::timeout(REQUEST_READ_TIMEOUT, sock.read(&mut tmp)).await {
+                        Err(_) | Ok(Ok(0)) | Ok(Err(_)) => break,
+                        Ok(Ok(n)) => {
                             buf.extend_from_slice(&tmp[..n]);
                             let text = String::from_utf8_lossy(&buf);
                             if let Some(head_end) = text.find("\r\n\r\n") {
@@ -1333,6 +1344,24 @@ mod tests {
                 let method = parts.next().unwrap_or_default().to_string();
                 let target = parts.next().unwrap_or_default().to_string();
                 let path = target.split('?').next().unwrap_or_default().to_string();
+
+                // Stray connections — port probers on the host reach a
+                // fresh loopback listener with bare `GET /` requests —
+                // are answered `404` before any route or recorded state
+                // sees them: only the flow's own requests (metadata
+                // discovery, registration, the token endpoint, and the
+                // MCP endpoint the client POSTs to) get past here.
+                if !matches!(
+                    (method.as_str(), path.as_str()),
+                    ("GET", "/.well-known/oauth-authorization-server")
+                        | ("POST", "/register")
+                        | ("POST", "/token")
+                        | ("POST", "/mcp")
+                ) {
+                    let _ = sock.write_all(STRAY_RESPONSE).await;
+                    let _ = sock.shutdown().await;
+                    return;
+                }
                 let bearer = head_lines.find_map(|l| {
                     // case-insensitive NAME, verbatim VALUE (the value
                     // must keep its case: "Bearer <token>")
@@ -1417,7 +1446,7 @@ mod tests {
                                 )
                             }
                         }
-                        (_, "/mcp") => {
+                        ("POST", "/mcp") => {
                             // any bearer passes except the poisoned
                             // probe the 401-refresh test injects
                             let authorized = bearer
@@ -1585,6 +1614,45 @@ mod tests {
                 return url;
             }
         }
+    }
+
+    /// Stray connections never reach the fixture's routes or its
+    /// recorded state: a port prober's `GET /` is answered `404` and a
+    /// connection closed without a word is dropped, while the flow's
+    /// own discovery request is still served and recorded.
+    #[tokio::test]
+    async fn oauth_fixture_serves_only_the_flow_requests() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = std::sync::Arc::new(parking_lot::Mutex::new(FixtureState::default()));
+        tokio::spawn(serve_oauth_fixture(listener, state.clone()));
+        // a port prober's probe
+        let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+        probe
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut probe_response = Vec::new();
+        let _ = probe.read_to_end(&mut probe_response).await;
+        let probe_response = String::from_utf8_lossy(&probe_response).into_owned();
+        assert!(
+            probe_response.starts_with("HTTP/1.1 404"),
+            "{probe_response}"
+        );
+        // a connection closed without a word
+        drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+        // the flow's own discovery request is still served and recorded
+        let meta = discover_metadata(&reqwest::Client::new(), &format!("http://{addr}/mcp"))
+            .await
+            .unwrap();
+        assert_eq!(meta.token_endpoint, format!("http://{addr}/token"));
+        let paths = state.lock().paths.clone();
+        assert_eq!(
+            paths,
+            ["/.well-known/oauth-authorization-server"],
+            "only the flow's own request is recorded"
+        );
     }
 
     /// End-to-end: 401 + WWW-Authenticate → discovery → DCR →

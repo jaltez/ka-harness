@@ -143,7 +143,7 @@ pub async fn post_sse(
                 tokio::time::sleep(retry_delay(attempt, retry_after)).await;
             }
             Attempt::Err(e) => {
-                let raw = e.to_string();
+                let raw = error_chain(&e);
                 if let Some(host) = local_refused_host(url, &raw) {
                     return Err(WireError {
                         class: ErrorClass::Network,
@@ -260,11 +260,13 @@ fn pseudo_jitter_ms(bound: u64) -> u64 {
 /// When `url` targets a loopback/local host AND `err_msg` indicates
 /// connection refused, return the target authority (`host[:port]`) so
 /// `post_sse` fails fast instead of waiting out full retry backoff.
-pub fn local_refused_host(url: &str, err_msg: &str) -> Option<String> {
+fn local_refused_host(url: &str, err_msg: &str) -> Option<String> {
     let lower = err_msg.to_ascii_lowercase();
     let refused = lower.contains("connection refused")
+        || lower.contains("actively refused")
         || lower.contains("os error 111")
         || lower.contains("os error 61")
+        || lower.contains("os error 10061")
         || lower.contains("econnrefused");
     if !refused {
         return None;
@@ -280,9 +282,29 @@ pub fn local_refused_host(url: &str, err_msg: &str) -> Option<String> {
         host_port.split(':').next().unwrap_or("")
     }
     .to_ascii_lowercase();
-    let is_local =
-        host == "localhost" || host == "::1" || host == "0.0.0.0" || host.starts_with("127.");
+    // a loopback or unspecified IP literal, or the name `localhost` — a
+    // hostname that merely starts like one (`127.ws.example`) is remote
+    let is_local = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback() || ip.is_unspecified());
     is_local.then(|| host_port.to_string())
+}
+
+/// `reqwest::Error`'s `Display` names only the kind and the URL: the
+/// cause chain (DNS, TLS, "Connection refused (os error 111)") lives in
+/// `source()` and never reaches `to_string()`. Join the chain so the
+/// loopback fail-fast sees the real failure and every other network
+/// error tells the user what actually went wrong.
+fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -316,9 +338,194 @@ mod tests {
         );
     }
 
-    async fn read_request(sock: &mut tokio::net::TcpStream) {
-        let mut buf = [0u8; 4096];
-        let _ = tokio::time::timeout(Duration::from_millis(500), sock.read(&mut buf)).await;
+    #[test]
+    fn overflow_bodies_classify_as_overflow() {
+        // the phrasings that joined the overflow set
+        for body in [
+            "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"request rejected\"}}",
+            "Your request: the input token count (190000) is larger than the limit",
+            "This request exceeded the model's context, please shorten it",
+        ] {
+            let err = classify_status(reqwest::StatusCode::BAD_REQUEST, body);
+            assert_eq!(err.class, ErrorClass::Overflow, "{body}");
+            assert!(!err.retryable, "{body}");
+        }
+    }
+
+    /// Accept connections until one opens with `request_line` — the method
+    /// and path the code under test sends — and return its socket with the
+    /// request drained. Anything else that reaches the port is answered
+    /// `404` and skipped: port probers on the host reach a fresh loopback
+    /// listener with bare `GET /` requests, and a stray must never consume
+    /// a canned response (or count as a request under a deadline).
+    async fn accept_request(
+        listener: &tokio::net::TcpListener,
+        request_line: &str,
+    ) -> (tokio::net::TcpStream, Vec<u8>) {
+        accept_request_waiting(listener, request_line, Duration::from_secs(10)).await
+    }
+
+    /// [`accept_request`] with an explicit read timeout: a connection that
+    /// never speaks is dropped once the timeout expires instead of holding
+    /// the canned response for the real request behind it.
+    async fn accept_request_waiting(
+        listener: &tokio::net::TcpListener,
+        request_line: &str,
+        read_timeout: Duration,
+    ) -> (tokio::net::TcpStream, Vec<u8>) {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                // a stray that keeps dribbling bytes is dropped rather
+                // than drained forever
+                if buf.len() >= 64 * 1024 {
+                    break;
+                }
+                let read = tokio::time::timeout(read_timeout, sock.read(&mut tmp)).await;
+                let Ok(Ok(n)) = read else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if request_complete(&buf) {
+                    break;
+                }
+                // bail as soon as the buffered prefix can no longer be
+                // the request the code under test sends
+                let line = request_line.as_bytes();
+                if !(buf.starts_with(line) || line.starts_with(&buf)) {
+                    break;
+                }
+            }
+            if buf.starts_with(request_line.as_bytes()) {
+                return (sock, buf);
+            }
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = sock.shutdown().await;
+        }
+    }
+
+    /// Whether `buf` holds a whole request: its head plus the body a
+    /// `Content-Length` header announces.
+    fn request_complete(buf: &[u8]) -> bool {
+        let Ok(s) = std::str::from_utf8(buf) else {
+            return false;
+        };
+        let Some(pos) = s.find("\r\n\r\n") else {
+            return false;
+        };
+        s.to_ascii_lowercase()
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .is_none_or(|cl| buf.len().saturating_sub(pos + 4) >= cl)
+    }
+
+    /// An oversized `Content-Length` must not overflow the completeness
+    /// check: the request simply is not complete yet.
+    #[test]
+    fn request_complete_rejects_an_oversized_content_length() {
+        let req = format!(
+            "POST /x HTTP/1.1\r\nContent-Length: {}\r\n\r\nbody",
+            usize::MAX
+        );
+        assert!(!request_complete(req.as_bytes()));
+    }
+
+    /// Stray connections never consume a canned response: a port prober's
+    /// `GET /`, a connection closed without a word, and one held open past
+    /// the read timeout are each skipped — the wire's own POST still gets
+    /// the body. Under a deadline (the must-not-connect shape) a stray
+    /// does not count as a request; the wire's own POST does.
+    #[tokio::test]
+    async fn accept_request_skips_stray_connections() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) =
+                accept_request_waiting(&listener, "POST /x", Duration::from_millis(50)).await;
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        });
+        // a port prober's probe
+        let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+        probe
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut probe_response = Vec::new();
+        let _ = probe.read_to_end(&mut probe_response).await;
+        let probe_response = String::from_utf8_lossy(&probe_response).into_owned();
+        assert!(
+            probe_response.starts_with("HTTP/1.1 404"),
+            "{probe_response}"
+        );
+        // a connection closed without a word
+        drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+        // one held open past the read timeout
+        let held = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // the wire's own request still gets the body
+        let client = reqwest::Client::new();
+        let resp = post_sse(
+            &client,
+            &format!("http://{addr}/x"),
+            &[],
+            "{}".to_string(),
+            5_000,
+            3,
+        )
+        .await
+        .unwrap();
+        drop(held);
+        assert_eq!(resp.text().await.unwrap(), "ok");
+
+        // under a deadline only the wire's own request counts: the stray
+        // is answered `404` and the wait still runs out
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+        probe
+            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut probe_response = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let (own, read) = tokio::join!(
+            tokio::time::timeout_at(deadline, accept_request(&listener, "POST /x")),
+            probe.read_to_end(&mut probe_response),
+        );
+        assert!(
+            own.is_err(),
+            "a stray connection must not count as a request"
+        );
+        read.unwrap();
+        assert!(
+            probe_response.starts_with(b"HTTP/1.1 404"),
+            "the stray was answered: {probe_response:?}"
+        );
+        // the wire's own request does
+        let mut own = tokio::net::TcpStream::connect(addr).await.unwrap();
+        own.write_all(b"POST /x HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let (_, request) =
+            tokio::time::timeout(Duration::from_secs(5), accept_request(&listener, "POST /x"))
+                .await
+                .unwrap();
+        assert!(
+            request.starts_with(b"POST /x HTTP/1.1"),
+            "{}",
+            String::from_utf8_lossy(&request)
+        );
     }
 
     #[tokio::test]
@@ -330,8 +537,7 @@ mod tests {
                 "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
             ] {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                read_request(&mut sock).await;
+                let (mut sock, _) = accept_request(&listener, "POST /x").await;
                 sock.write_all(body.as_bytes()).await.unwrap();
             }
         });
@@ -355,8 +561,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            read_request(&mut sock).await;
+            let (mut sock, _) = accept_request(&listener, "POST /x").await;
             sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
                 .await
                 .unwrap();
@@ -402,9 +607,11 @@ mod tests {
         );
         assert!(!err.retryable);
         assert!(err.message.contains("x-api-key"), "got: {}", err.message);
-        // no request was sent: nothing arrives on the listener
+        // no request was sent: nothing of the wire's own reaches the
+        // listener (stray connections are answered `404` and skipped)
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            tokio::time::timeout_at(deadline, accept_request(&listener, "POST /x"))
                 .await
                 .is_err(),
             "no request must reach the server"
@@ -428,6 +635,19 @@ mod tests {
             local_refused_host("http://[::1]:1234/v1", "os error 61"),
             Some("[::1]:1234".to_string())
         );
+        assert_eq!(
+            local_refused_host("http://[::ffff:127.0.0.1]:8080/v1", "connection refused"),
+            Some("[::ffff:127.0.0.1]:8080".to_string())
+        );
+        assert_eq!(
+            local_refused_host("http://0.0.0.0:8000/v1", "connection refused"),
+            Some("0.0.0.0:8000".to_string())
+        );
+        // loopback is an address, not a prefix
+        assert_eq!(
+            local_refused_host("http://127.ws.example:8080/v1", "connection refused"),
+            None
+        );
         // remote hosts keep normal retry behavior
         assert_eq!(
             local_refused_host("https://api.openai.com/v1", "connection refused"),
@@ -438,5 +658,68 @@ mod tests {
             local_refused_host("http://127.0.0.1:11434/v1", "timed out"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn loopback_connection_refused_fails_fast_without_retrying() {
+        // a loopback port that was listening a moment ago and is not
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let client = reqwest::Client::new();
+        let started = std::time::Instant::now();
+        let err = post_sse(
+            &client,
+            &format!("http://{addr}/v1/chat/completions"),
+            &[],
+            "{}".to_string(),
+            5_000,
+            3,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.class, ErrorClass::Network);
+        assert!(!err.retryable, "nothing to retry against: {}", err.message);
+        assert!(
+            err.message.starts_with("nothing is listening at "),
+            "got: {}",
+            err.message
+        );
+        // the first retry backoff lasts seconds; fail-fast returns at once
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn error_chain_joins_the_causes_display_drops() {
+        #[derive(Debug)]
+        struct Cause;
+        impl std::fmt::Display for Cause {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("tcp connect error: Connection refused (os error 111)")
+            }
+        }
+        impl std::error::Error for Cause {}
+        // reqwest's shape: the Display names the kind, `source()` holds the cause
+        #[derive(Debug)]
+        struct Request(Cause);
+        impl std::fmt::Display for Request {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("error sending request for url (http://127.0.0.1:1)")
+            }
+        }
+        impl std::error::Error for Request {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let text = error_chain(&Request(Cause));
+        assert_eq!(
+            text,
+            "error sending request for url (http://127.0.0.1:1): \
+             tcp connect error: Connection refused (os error 111)"
+        );
+        assert!(local_refused_host("http://127.0.0.1:1/v1", &text).is_some());
+        let plain = std::io::Error::other("plain");
+        assert_eq!(error_chain(&plain), "plain");
     }
 }

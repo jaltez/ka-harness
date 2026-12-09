@@ -125,9 +125,17 @@ impl FeatureToggles {
     }
 
     /// Whether one MCP server is usable (`mcp` and `mcp:<name>` both off).
+    /// The disable spelling is matched through [`crate::mcp::wire_prefix`],
+    /// so `mcp:my_srv` (the sanitized form the model sees) also disables
+    /// a server configured as `my.srv`.
     pub fn server_enabled(&self, name: &str) -> bool {
-        !self.is_disabled(&FeatureSpec::Mcp)
-            && !self.is_disabled(&FeatureSpec::McpServer(name.into()))
+        if self.disabled.contains(&FeatureSpec::Mcp) {
+            return false;
+        }
+        let want = crate::mcp::wire_prefix(name);
+        !self.disabled.iter().any(
+            |spec| matches!(spec, FeatureSpec::McpServer(d) if crate::mcp::wire_prefix(d) == want),
+        )
     }
 
     /// Whether the skills block of the system prompt is live, and one
@@ -229,6 +237,25 @@ impl FeatureToggles {
                 }
                 None => entry == tool,
             })
+    }
+
+    /// Whether the positive allowlist admits MCP for `name`'s hands at
+    /// all: bare `mcp`, `mcp:<name>`, or one of its eager `server__tool`
+    /// entries. An empty allowlist admits every server.
+    pub fn server_allowed(&self, name: &str) -> bool {
+        if self.allow.is_empty() {
+            return true;
+        }
+        let prefix = crate::mcp::wire_prefix(name);
+        self.allow.iter().any(|entry| {
+            if entry == "mcp" {
+                return true;
+            }
+            if let Some(raw) = entry.strip_prefix("mcp:") {
+                return crate::mcp::wire_prefix(raw) == prefix;
+            }
+            entry.starts_with(&prefix)
+        })
     }
 
     /// Whether the model may see this hand at all: not feature-toggled
@@ -483,5 +510,29 @@ mod tests {
         );
         assert!(t.set(&FeatureSpec::Agents, true));
         assert_eq!(t.disabled_specs(), vec!["mcp:z".to_string()]);
+    }
+
+    #[test]
+    fn server_allowed_follows_the_allowlist() {
+        let all = FeatureToggles::slot_with(Vec::new(), Vec::new());
+        assert!(all.read().server_allowed("github"));
+        let narrow = FeatureToggles::slot_with(
+            Vec::new(),
+            vec!["read".to_string(), "mcp:github".to_string()],
+        );
+        let narrow = narrow.read();
+        assert!(
+            narrow.server_allowed("github"),
+            "`mcp:github` admits github"
+        );
+        assert!(
+            !narrow.server_allowed("gitlab"),
+            "other servers stay hidden"
+        );
+        let bare = FeatureToggles::slot_with(Vec::new(), vec!["bash".into(), "mcp".into()]);
+        assert!(
+            bare.read().server_allowed("anything"),
+            "bare `mcp` admits all"
+        );
     }
 }
