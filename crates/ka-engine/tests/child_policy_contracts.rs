@@ -230,9 +230,10 @@ impl Speaker for Parent {
 
 /// A loopback OpenAI-chat SSE mock for the nested voices (pathfinder,
 /// delegate, `/tan` speak over the catalog, not an injected speaker):
-/// the first request gets a `read` call on the secret, every later one
-/// a text reply. Request bodies are recorded — the proof of what the
-/// child model was shown.
+/// the first chat request gets a `read` call on the secret, every
+/// later one a text reply. The voices' request bodies are recorded —
+/// the proof of what the child model was shown; stray connections are
+/// neither recorded nor served (see [`serve`]).
 struct MockModel {
     addr: std::net::SocketAddr,
     requests: Arc<parking_lot::Mutex<Vec<String>>>,
@@ -287,6 +288,20 @@ impl MockModel {
     }
 }
 
+/// The request line every voice sends the mock: `wire_openai` POSTs
+/// `{base_url}/chat/completions` and [`MockModel::catalog`] pins
+/// `base_url` at `http://<addr>/v1`.
+const CHAT_REQUEST_LINE: &[u8] = b"POST /v1/chat/completions";
+
+/// How long the mock waits for a request head before dropping the
+/// connection as a stray.
+const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Answer one connection of the mock. Only the voices' own chat
+/// requests are recorded and consume a response: stray connections —
+/// port probers on the host reach a fresh loopback listener with bare
+/// `GET /` requests — are answered `404`, and a line that never speaks
+/// is dropped once the read timeout expires.
 async fn serve(
     mut stream: tokio::net::TcpStream,
     requests: Arc<parking_lot::Mutex<Vec<String>>>,
@@ -297,7 +312,11 @@ async fn serve(
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let head_end = loop {
-        let n = stream.read(&mut chunk).await?;
+        let n = match tokio::time::timeout(HEAD_READ_TIMEOUT, stream.read(&mut chunk)).await {
+            // a line that never speaks is dropped once the read timeout expires
+            Err(_) => return Ok(()),
+            Ok(n) => n?,
+        };
         if n == 0 {
             return Ok(());
         }
@@ -305,10 +324,16 @@ async fn serve(
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n".as_slice()) {
             break pos + 4;
         }
-        if buf.len() > 1 << 20 {
+        if buf.len() > 64 * 1024 {
             return Ok(());
         }
     };
+    if !buf.starts_with(CHAT_REQUEST_LINE) {
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return stream.shutdown().await;
+    }
     let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
     let len: usize = head
         .lines()
@@ -356,6 +381,50 @@ async fn serve(
     );
     stream.write_all(resp.as_bytes()).await?;
     stream.shutdown().await
+}
+
+/// Stray connections never consume the mock's responses: a port
+/// prober's `GET /` is answered `404`, a connection closed without a
+/// word is dropped, and the voices' own POST still takes the first
+/// response (the `read` call) as the only request on record — the
+/// next one gets the text reply.
+#[tokio::test]
+async fn mock_model_stray_connections_never_consume_the_responses() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// What `request` gets back from the mock, bounded so a fixture
+    /// that never answers fails the test instead of hanging it.
+    async fn exchange(addr: std::net::SocketAddr, request: &[u8]) -> Vec<u8> {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        response
+    }
+
+    let mock = MockModel::start(PathBuf::from("/nowhere/outside/token.txt")).await;
+    // a port prober's probe
+    let probe = exchange(
+        mock.addr,
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(probe.starts_with(b"HTTP/1.1 404"), "{probe:?}");
+    // a connection closed without a word
+    drop(tokio::net::TcpStream::connect(mock.addr).await.unwrap());
+    // the voices' own request still takes the first response
+    let own: &[u8] = b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    let first = String::from_utf8_lossy(&exchange(mock.addr, own).await).into_owned();
+    assert!(first.contains(r#""name":"read""#), "{first}");
+    assert!(!first.contains("nothing to report"), "{first}");
+    // and is the only request on record
+    assert_eq!(mock.requests.lock().clone(), vec!["{}".to_string()]);
+    // the next own request gets the text reply
+    let second = String::from_utf8_lossy(&exchange(mock.addr, own).await).into_owned();
+    assert!(second.contains("nothing to report"), "{second}");
 }
 
 // ------------------------------------------------------------ engine driver

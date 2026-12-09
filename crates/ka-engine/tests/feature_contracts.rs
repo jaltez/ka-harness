@@ -666,6 +666,11 @@ fn config_schema_carries_every_documented_key() {
         // Lote 11: service tier (MODEL-03) + cache warming (MODEL-05)
         "service_tier",
         "cache_warming",
+        // posture + git snapshots + model-facing context controls
+        "posture",
+        "snapshots",
+        "model_meter",
+        "model_edit",
     ] {
         assert!(
             schema.contains(&format!("\"{key}\"")),
@@ -2653,38 +2658,138 @@ async fn ext01_permission_hooks_bracket_ask_and_deny() {
 
 // ------------------------------------------------------------ EXT-02
 
+/// The request line the URL-hook fixtures serve. Every URL-hook test
+/// below points the hook's `url` at `http://{addr}/hook`, and
+/// `run_one_hook` POSTs the envelope to that URL as given.
+const HOOK_REQUEST_LINE: &[u8] = b"POST /hook";
+
+/// Serve one canned HTTP response to the URL hook's own request and
+/// record the requests it answered; returns the address to point the
+/// hook at. Anything else that reaches the port is answered `404` and
+/// consumes nothing: port probers on the host reach a fresh loopback
+/// listener with bare `GET /` requests.
+async fn serve_url_hook(
+    response: String,
+) -> (std::net::SocketAddr, Arc<parking_lot::Mutex<Vec<String>>>) {
+    serve_url_hook_waiting(response, std::time::Duration::from_secs(10)).await
+}
+
+/// [`serve_url_hook`] with an explicit read timeout: a connection that
+/// never speaks is dropped once it expires. Every connection is read
+/// on its own task, so a line held open never delays the hook's POST
+/// behind it — the hook gives up after `DEFAULT_HOOK_TIMEOUT_SECS`
+/// on its own.
+async fn serve_url_hook_waiting(
+    response: String,
+    read_timeout: std::time::Duration,
+) -> (std::net::SocketAddr, Arc<parking_lot::Mutex<Vec<String>>>) {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let unserved = Arc::new(parking_lot::Mutex::new(Some(response)));
+    let captured = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    tokio::spawn({
+        let unserved = unserved.clone();
+        let captured = captured.clone();
+        async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let (unserved, captured) = (unserved.clone(), captured.clone());
+                tokio::spawn(async move {
+                    // never spoke, closed early, or reset: closed unanswered
+                    let Some(request) = read_request(&mut sock, read_timeout).await else {
+                        return;
+                    };
+                    if !request.starts_with(HOOK_REQUEST_LINE) {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = sock.shutdown().await;
+                        return;
+                    }
+                    captured
+                        .lock()
+                        .push(String::from_utf8_lossy(&request).into_owned());
+                    // bind outside the if-let: edition-2024 temporaries
+                    // would otherwise hold the parking_lot guard across
+                    // the awaits
+                    let response = unserved.lock().take();
+                    if let Some(response) = response {
+                        let _ = sock.write_all(response.as_bytes()).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        }
+    });
+    (addr, captured)
+}
+
+/// Read one HTTP request (head + `Content-Length` body) off `sock`,
+/// each read bounded by `read_timeout`: `None` when the connection
+/// never speaks, closes early, or resets first.
+async fn read_request(
+    sock: &mut tokio::net::TcpStream,
+    read_timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = tokio::time::timeout(read_timeout, sock.read(&mut tmp))
+            .await
+            .ok()?
+            .ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        // a stray request line (a host port prober) never carries this
+        // hook's body: hand it back as soon as the prefix diverges so
+        // the caller answers `404` without waiting for a body
+        if !HOOK_REQUEST_LINE.starts_with(&buf[..buf.len().min(HOOK_REQUEST_LINE.len())]) {
+            return Some(buf);
+        }
+        // an oversized head/body drain is a stray too: drop it
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+        if request_complete(&buf) {
+            return Some(buf);
+        }
+    }
+}
+
+fn request_complete(buf: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(buf) else {
+        return false;
+    };
+    let Some(pos) = s.find("\r\n\r\n") else {
+        return false;
+    };
+    s.to_ascii_lowercase()
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .is_none_or(|cl| buf.len().saturating_sub(pos + 4) >= cl)
+}
+
 /// A URL hook receives the same JSON envelope POSTed and its response
 /// body follows the same steering contract: `decision: "block"` with a
 /// reason vetoes the call like exit 2.
 #[tokio::test]
 async fn ext02_url_hook_block_vetoes_the_call() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = tmp_dir("ext02-url");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        let mut buf = vec![0u8; 16 * 1024];
-        let mut seen = Vec::new();
-        loop {
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            seen.extend_from_slice(&buf[..n]);
-            if seen.windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-        }
-        let body = String::from_utf8_lossy(&seen).to_string();
-        assert!(body.contains("\"tool\":\"bash\""), "envelope: {body}");
-        let reply = r#"{"decision":"block","reason":"no-net-friday"}"#;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-            reply.len()
-        );
-        sock.write_all(response.as_bytes()).await.ok();
-    });
+    let reply = r#"{"decision":"block","reason":"no-net-friday"}"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+    let (addr, captured) = serve_url_hook(response).await;
     let mut voice = Voice::new(test_catalog(), dir.clone(), ka_protocol::Mode::Allow, 5)
         .with_speaker(
             ka_dialect::Wire::OpenaiChat,
@@ -2699,7 +2804,13 @@ async fn ext02_url_hook_block_vetoes_the_call() {
         url: Some(format!("http://{addr}/hook")),
     }]);
     let events = run_turn(&mut voice, "run it", None).await;
-    server.await.unwrap();
+    let requests = captured.lock();
+    assert_eq!(requests.len(), 1, "the hook's POST: {requests:?}");
+    assert!(
+        requests[0].contains("\"tool\":\"bash\""),
+        "envelope: {}",
+        requests[0]
+    );
     assert!(
         errored_outputs(&events, "bash")
             .iter()
@@ -2711,26 +2822,13 @@ async fn ext02_url_hook_block_vetoes_the_call() {
 /// A URL hook's clean JSON response steers like stdout (`mode` + `note`).
 #[tokio::test]
 async fn ext02_url_hook_response_steers() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = tmp_dir("ext02-url-steer");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        let mut buf = vec![0u8; 16 * 1024];
-        loop {
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            if n == 0 || buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-        }
-        let reply = r#"{"mode":"readonly","note":"http-steered"}"#;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-            reply.len()
-        );
-        sock.write_all(response.as_bytes()).await.ok();
-    });
+    let reply = r#"{"mode":"readonly","note":"http-steered"}"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+        reply.len()
+    );
+    let (addr, _requests) = serve_url_hook(response).await;
     let mut voice = Voice::new(test_catalog(), dir.clone(), ka_protocol::Mode::Allow, 5)
         .with_speaker(
             ka_dialect::Wire::OpenaiChat,
@@ -2761,6 +2859,66 @@ async fn ext02_url_hook_response_steers() {
         "{events:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Stray connections never consume the URL hook fixture's response: a
+/// port prober's `GET /` is answered `404`, a connection closed without
+/// a word is dropped, and a line held open is skipped without holding
+/// up the hook's POST — which gets its canned bytes and is the only
+/// request on record.
+#[tokio::test]
+async fn url_hook_fixture_serves_only_the_hook_post() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// What `request` gets back from `addr`, bounded so a fixture that
+    /// never answers fails the test instead of hanging it.
+    async fn exchange(addr: std::net::SocketAddr, request: &[u8]) -> Vec<u8> {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_end(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        response
+    }
+
+    let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    let (addr, captured) =
+        serve_url_hook_waiting(response.to_string(), std::time::Duration::from_millis(50)).await;
+    // a port prober's probe
+    let probe_response = exchange(
+        addr,
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(
+        probe_response.starts_with(b"HTTP/1.1 404"),
+        "{probe_response:?}"
+    );
+    // a connection closed without a word
+    drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+    // one held open without a word
+    let mut held = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // the hook's own request gets its response while that line is held
+    let own: &[u8] = b"POST /hook HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+    assert_eq!(exchange(addr, own).await, response.as_bytes());
+    // the held line is dropped once the read timeout expires
+    let mut held_response = Vec::new();
+    let held_read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        held.read_to_end(&mut held_response),
+    )
+    .await;
+    assert!(
+        matches!(held_read, Ok(Ok(0))),
+        "the held line is closed unanswered: {held_read:?}"
+    );
+    let captured = captured.lock().clone();
+    assert_eq!(captured, vec![String::from_utf8_lossy(own).into_owned()]);
 }
 
 /// `async = true` hooks fire and forget: they never block the turn and

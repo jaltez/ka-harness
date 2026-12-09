@@ -610,7 +610,9 @@ async fn teams_drop_cleans_up_member_no_arc_leak() -> Result<(), String> {
     let table = ka_engine::hands::teams::TeamTable::new(
         2, &dir, catalog, cfg, mode_slot, evt_tx, &strand, None,
     );
-    let spawned = table.spawn("worker", "say hello").await?;
+    let spawned = table
+        .spawn("worker", "say hello", &Default::default())
+        .await?;
     assert!(spawned.contains("worker"), "{spawned}");
 
     // Dropping TeamTable must drop TeamInner (no Arc cycle with watch_member),

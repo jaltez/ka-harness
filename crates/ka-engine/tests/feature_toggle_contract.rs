@@ -1051,3 +1051,253 @@ async fn allow_mcp_server_entry_gates_the_session() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `posture = "minimal"` (README): core hands only — every offered tool
+/// is one of `MINIMAL_CORE_HANDS`, and each of them is offered.
+#[tokio::test]
+async fn minimal_posture_offers_the_core_hands_only() {
+    let dir = tmp_dir("posture-minimal");
+    let parsed = ka_engine::Config::parse_layer("posture = \"minimal\"\n", "project").unwrap();
+    let cfg = ka_engine::Config {
+        cwd: Some(dir.to_string_lossy().into_owned()),
+        ..parsed
+    };
+    let rec = Rec::new();
+    let mut handle = ka_engine::spawn_with_speaker(
+        cfg,
+        test_catalog(),
+        ka_engine::StrandChoice::New,
+        ka_dialect::Wire::OpenaiChat,
+        rec.clone(),
+    );
+    settle(&mut handle, prompt("hi"), on_idle).await;
+    let names = rec.tool_names.lock().last().cloned().expect("one request");
+    let core = ka_engine::config::MINIMAL_CORE_HANDS;
+    assert!(
+        names.iter().all(|n| core.contains(&n.as_str())),
+        "only core hands: {names:?}"
+    );
+    for hand in core {
+        assert!(names.iter().any(|n| n == hand), "{hand} offered: {names:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `[tools.mcp] discovery = "cli"`: no MCP hand and no spawn — the
+/// system prompt names the configured servers and the `ka mcp` commands.
+#[tokio::test]
+async fn cli_mcp_discovery_names_servers_without_loading_schemas() {
+    let dir = tmp_dir("mcp-cli");
+    let parsed = ka_engine::Config::parse_layer(
+        "[[mcp]]\nname = \"ghost\"\ncommand = \"definitely-not-a-real-binary-ka-test\"\n\n[tools.mcp]\ndiscovery = \"cli\"\n",
+        "project",
+    )
+    .unwrap();
+    let cfg = ka_engine::Config {
+        cwd: Some(dir.to_string_lossy().into_owned()),
+        ..parsed
+    };
+    let rec = Rec::new();
+    let mut handle = ka_engine::spawn_with_speaker(
+        cfg,
+        test_catalog(),
+        ka_engine::StrandChoice::New,
+        ka_dialect::Wire::OpenaiChat,
+        rec.clone(),
+    );
+    let events = settle(&mut handle, prompt("hi"), on_idle).await;
+    let names = rec.tool_names.lock().last().cloned().expect("one request");
+    assert!(
+        names
+            .iter()
+            .all(|n| n != "mcp" && n != "mcp_call" && !n.starts_with("ghost__")),
+        "no MCP schemas reach the model: {names:?}"
+    );
+    let system = rec.systems.lock().last().cloned().expect("one request");
+    assert!(
+        system.contains("Configured MCP servers")
+            && system.contains("- ghost")
+            && system.contains("ka mcp call"),
+        "the prompt names the server and the CLI path: {system}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::Note { message } if message.contains("ghost"))),
+        "nothing was spawned, so nothing failed: {events:?}"
+    );
+    // the inventory lists the server as available: CLI mode spawns
+    // nothing, so "not connected" is not a failure
+    let inventory = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Inventory { mcp, .. } => Some(mcp.clone()),
+            _ => None,
+        })
+        .expect("bootstrap inventory");
+    assert!(
+        inventory
+            .iter()
+            .any(|s| s.name == "ghost" && s.ok && s.tools == 0),
+        "a CLI-mode server is not a failed one: {inventory:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The posture's default hand list is config, not session state: a
+/// strand records only an explicit allowlist, and a resume without one
+/// keeps whatever list the session started with — in either direction.
+#[tokio::test]
+async fn posture_allowlist_follows_the_config_a_session_starts_with() {
+    let dir = tmp_dir("posture-resume");
+    let cwd = dir.to_string_lossy().into_owned();
+    let core = ka_engine::config::MINIMAL_CORE_HANDS;
+    let newest = || {
+        ka_strand::list(&dir)
+            .expect("strand list")
+            .into_iter()
+            .map(|s| s.path)
+            .max()
+            .expect("one strand for this cwd")
+    };
+
+    // a standard session records a toggle (no allow rows)
+    let rec = Rec::new();
+    let mut handle = engine(&dir, rec.clone(), ka_engine::StrandChoice::New);
+    settle(&mut handle, prompt("hi"), on_idle).await;
+    settle(&mut handle, set_feature("agents", false), on_idle).await;
+    drop(handle);
+
+    // resumed under minimal posture: the posture's core list stands
+    let rec = Rec::new();
+    let mut handle = ka_engine::spawn_with_speaker(
+        ka_engine::Config {
+            cwd: Some(cwd.clone()),
+            posture: Some(ka_engine::config::Posture::Minimal),
+            ..Default::default()
+        },
+        test_catalog(),
+        ka_engine::StrandChoice::Path(newest()),
+        ka_dialect::Wire::OpenaiChat,
+        rec.clone(),
+    );
+    settle(&mut handle, prompt("resumed"), on_idle).await;
+    let names = rec.tool_names.lock().last().cloned().expect("one request");
+    assert!(
+        names.iter().all(|n| core.contains(&n.as_str())),
+        "minimal posture narrows a resumed standard session: {names:?}"
+    );
+    // the minimal session records a toggle of its own
+    settle(&mut handle, set_feature("lsp", false), on_idle).await;
+    drop(handle);
+
+    // resumed under standard posture: every hand is back
+    let rec = Rec::new();
+    let mut handle = ka_engine::spawn_with_speaker(
+        ka_engine::Config {
+            cwd: Some(cwd.clone()),
+            ..Default::default()
+        },
+        test_catalog(),
+        ka_engine::StrandChoice::Path(newest()),
+        ka_dialect::Wire::OpenaiChat,
+        rec.clone(),
+    );
+    settle(&mut handle, prompt("again"), on_idle).await;
+    let names = rec.tool_names.lock().last().cloned().expect("one request");
+    assert!(
+        names.contains(&"todo".to_string()) || names.contains(&"delegate".to_string()),
+        "the posture default leaked into the strand: {names:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// README: `[context] model_meter = true` appends a one-line resource
+/// meter (`step | ctx | cache | cost | elapsed`) to model-facing step
+/// boundaries — on the wire only, never into the strand.
+#[tokio::test]
+async fn model_meter_rides_step_boundaries_on_the_wire_only() {
+    use ka_dialect::speaker::{TurnMessage, TurnRole};
+    struct Meter(parking_lot::Mutex<Vec<Vec<TurnMessage>>>);
+    impl Speaker for Meter {
+        fn speak<'a>(
+            &'a self,
+            req: SpeakRequest,
+            out: tokio::sync::mpsc::Sender<StreamEvent>,
+        ) -> SpeakFuture<'a> {
+            let step = self.0.lock().len();
+            self.0.lock().push(req.messages);
+            Box::pin(async move {
+                if step == 0 {
+                    out.send(StreamEvent::Call(ToolCall {
+                        id: "c1".into(),
+                        tool: "read".into(),
+                        arguments: serde_json::json!({"path": "no-such-file"}),
+                    }))
+                    .await
+                    .ok();
+                } else {
+                    out.send(StreamEvent::Text("done".into())).await.ok();
+                }
+                out.send(StreamEvent::Finished {
+                    stop: ka_protocol::Stop::Done,
+                    usage: ka_protocol::Usage {
+                        input: 1_000,
+                        output: 50,
+                        cache_read: 3_000,
+                        ..Default::default()
+                    },
+                })
+                .await
+                .ok();
+            })
+        }
+    }
+    let dir = tmp_dir("meter");
+    let parsed =
+        ka_engine::Config::parse_layer("[context]\nmodel_meter = true\n", "project").unwrap();
+    let cfg = ka_engine::Config {
+        cwd: Some(dir.to_string_lossy().into_owned()),
+        ..parsed
+    };
+    let seen = std::sync::Arc::new(Meter(parking_lot::Mutex::new(Vec::new())));
+    let mut handle = ka_engine::spawn_with_speaker(
+        cfg,
+        test_catalog(),
+        ka_engine::StrandChoice::New,
+        ka_dialect::Wire::OpenaiChat,
+        seen.clone(),
+    );
+    settle(&mut handle, prompt("hi"), on_idle).await;
+    let requests = seen.0.lock().clone();
+    assert_eq!(requests.len(), 2, "a tool step, then the closing round");
+    let tool = requests[1]
+        .iter()
+        .rev()
+        .find(|m| m.role == TurnRole::Tool)
+        .expect("the tool result rides the next request");
+    let meter = tool
+        .results
+        .last()
+        .and_then(|r| r.content.lines().last())
+        .unwrap_or_default();
+    assert!(meter.starts_with("[ka] step 1 | ctx "), "{meter}");
+    assert!(
+        meter.contains("| cache 75%") && meter.ends_with('s'),
+        "cache rate and elapsed time: {meter}"
+    );
+    // none of it reaches the strand
+    let newest = ka_strand::list(&dir)
+        .expect("strand list")
+        .into_iter()
+        .map(|s| s.path)
+        .max()
+        .expect("one strand for this cwd");
+    let records = ka_strand::read(&newest).expect("strand reads back");
+    let serialized = serde_json::to_string(&records).expect("records serialize");
+    assert!(
+        !serialized.contains("[ka] step"),
+        "the meter is an overlay, never persisted"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

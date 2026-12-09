@@ -127,32 +127,59 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text
 // ---------------------------------------------------------------- helpers
 
 /// Serve one canned SSE response; returns the bound address plus the
-/// captured raw request (headers + body).
+/// captured raw request (headers + body). Only the wire's own `POST`
+/// consumes it: stray connections — port probers on the host reach a
+/// fresh loopback listener with bare `GET /` requests — are answered
+/// `404` and skipped.
 async fn serve_sse(response: &'static str) -> (std::net::SocketAddr, Arc<Mutex<Option<String>>>) {
+    serve_sse_waiting(response, std::time::Duration::from_secs(10)).await
+}
+
+/// [`serve_sse`] with an explicit read timeout: a connection that never
+/// speaks is dropped once it expires instead of blocking the listener.
+async fn serve_sse_waiting(
+    response: &'static str,
+    read_timeout: std::time::Duration,
+) -> (std::net::SocketAddr, Arc<Mutex<Option<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let cap = captured.clone();
     tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut tmp = [0u8; 8192];
         loop {
-            let n = sock.read(&mut tmp).await.unwrap();
-            if n == 0 {
-                break;
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                let read = tokio::time::timeout(read_timeout, sock.read(&mut tmp)).await;
+                let Ok(Ok(n)) = read else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if request_complete(&buf) {
+                    break;
+                }
             }
-            buf.extend_from_slice(&tmp[..n]);
-            if request_complete(&buf) {
-                break;
+            if !buf.starts_with(b"POST ") {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+                continue;
             }
+            *cap.lock() = Some(String::from_utf8_lossy(&buf).into_owned());
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{response}"
+            );
+            let _ = sock.write_all(http.as_bytes()).await;
+            let _ = sock.shutdown().await;
+            return;
         }
-        *cap.lock() = Some(String::from_utf8_lossy(&buf).into_owned());
-        let http = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{response}"
-        );
-        sock.write_all(http.as_bytes()).await.unwrap();
-        sock.shutdown().await.ok();
     });
     (addr, captured)
 }
@@ -221,6 +248,47 @@ async fn collect(speaker: &dyn Speaker, req: SpeakRequest) -> Vec<StreamEvent> {
         out.push(evt);
     }
     out
+}
+
+/// Stray connections never consume the canned response: a port prober's
+/// `GET /`, a connection closed without a word, and one held open past
+/// the read timeout are each skipped — the wire's own POST gets the
+/// same stream the plain fixture serves.
+#[tokio::test]
+async fn fixture_stray_connections_never_consume_the_response() {
+    let (addr, captured) =
+        serve_sse_waiting(OPENAI_BASIC, std::time::Duration::from_millis(50)).await;
+    // a port prober's probe
+    let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+    probe
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut probe_response = Vec::new();
+    let _ = probe.read_to_end(&mut probe_response).await;
+    let probe_response = String::from_utf8_lossy(&probe_response).into_owned();
+    assert!(
+        probe_response.starts_with("HTTP/1.1 404"),
+        "{probe_response}"
+    );
+    // a connection closed without a word
+    drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+    // one held open past the read timeout
+    let held = tokio::net::TcpStream::connect(addr).await.unwrap();
+    // the wire's own request still gets the body
+    let dialect = dialect_for("openai_chat", addr, "");
+    let events = collect(&OpenaiChat::new(), request(dialect, "be brief")).await;
+    drop(held);
+    let (plain, _) = serve_sse(OPENAI_BASIC).await;
+    let dialect = dialect_for("openai_chat", plain, "");
+    let baseline = collect(&OpenaiChat::new(), request(dialect, "be brief")).await;
+    assert_eq!(
+        events, baseline,
+        "the hardened fixture serves the same stream"
+    );
+    let raw = captured.lock().clone().unwrap();
+    assert!(raw.starts_with("POST "), "only the model request: {raw}");
+    assert!(raw.contains("be brief"), "{raw}");
 }
 
 // ---------------------------------------------------------------- openai
@@ -1160,33 +1228,89 @@ async fn chat_wire_refuses_server_search_instructively() {
 
 /// Serve one canned SSE response that writes headers then stalls before
 /// the first stream chunk — the first-byte-timeout shape (headers arrive,
-/// prefill never produces output).
+/// prefill never produces output). Only the wire's own `POST` consumes it:
+/// stray connections — port probers on the host reach a fresh loopback
+/// listener with bare `GET /` requests — are answered `404` and skipped.
 async fn serve_headers_then_stall() -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        let mut buf: Vec<u8> = Vec::new();
-        let mut tmp = [0u8; 8192];
         loop {
-            let n = sock.read(&mut tmp).await.unwrap();
-            if n == 0 {
-                break;
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                let read =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), sock.read(&mut tmp))
+                        .await;
+                let Ok(Ok(n)) = read else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if request_complete(&buf) {
+                    break;
+                }
             }
-            buf.extend_from_slice(&tmp[..n]);
-            if request_complete(&buf) {
-                break;
+            if !buf.starts_with(b"POST ") {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+                continue;
             }
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+            sock.write_all(headers.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            // stall long past both deadlines under test
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            sock.write_all(b"data: {}\n\n").await.ok();
+            sock.shutdown().await.ok();
+            return;
         }
-        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
-        sock.write_all(headers.as_bytes()).await.unwrap();
-        sock.flush().await.unwrap();
-        // stall long past both deadlines under test
-        tokio::time::sleep(std::time::Duration::from_secs(120)).await;
-        sock.write_all(b"data: {}\n\n").await.ok();
-        sock.shutdown().await.ok();
     });
     addr
+}
+
+/// Stray connections never consume the stall fixture: a port prober's
+/// `GET /` is answered `404` and a connection closed without a word is
+/// dropped — the wire's own POST still gets headers, then silence.
+#[tokio::test]
+async fn headers_then_stall_skips_stray_connections() {
+    let addr = serve_headers_then_stall().await;
+    // a port prober's probe
+    let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+    probe
+        .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut probe_response = Vec::new();
+    let _ = probe.read_to_end(&mut probe_response).await;
+    let probe_response = String::from_utf8_lossy(&probe_response).into_owned();
+    assert!(
+        probe_response.starts_with("HTTP/1.1 404"),
+        "{probe_response}"
+    );
+    // a connection closed without a word
+    drop(tokio::net::TcpStream::connect(addr).await.unwrap());
+    // the wire's own request still gets the headers, then the stall
+    let dialect = dialect_for("openai_chat", addr, "first_byte_timeout_ms = 200\n");
+    let events = collect(&OpenaiChat::new(), request(dialect, "")).await;
+    match events.last() {
+        Some(StreamEvent::Failed {
+            class: ka_protocol::ErrorClass::Network,
+            retryable: true,
+            message,
+        }) => assert!(
+            message.contains("headers arrived, stream stalled"),
+            "the wire's own request must reach the stalled stream: {message}"
+        ),
+        other => panic!("expected first-byte timeout, got {other:?}"),
+    }
 }
 
 const ANTHROPIC_OVERLOADED_ERROR: &str = r#"
@@ -1574,4 +1698,129 @@ async fn service_tier_rides_responses_body_when_set() {
         raw.contains("\"service_tier\":\"flex\""),
         "tier in body: {raw}"
     );
+}
+
+// ------------------------------------------------------------ refusals
+
+/// Anthropic: a turn the safety classifier stops carries
+/// `stop_reason: "refusal"` on `message_delta`, after its text deltas.
+const ANTHROPIC_REFUSAL: &str = r#"
+data: {"type":"message_start","message":{"usage":{"input_tokens":341,"output_tokens":1}}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"I'm"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null},"usage":{"output_tokens":15}}
+
+data: {"type":"message_stop"}
+
+"#;
+
+/// A gateway that forwards neither `response.refusal.*` event: the
+/// refusal lives only in the completed response's output.
+const RESPONSES_REFUSAL_FINAL_ONLY: &str = r#"
+data: {"type":"response.created","response":{"id":"resp_2","status":"in_progress"}}
+
+data: {"type":"response.completed","response":{"id":"resp_2","status":"completed","output":[{"type":"message","id":"msg_2","role":"assistant","content":[{"type":"refusal","refusal":"I can't help with that."}]}],"usage":{"input_tokens":20,"output_tokens":7}}}
+
+"#;
+
+const OPENAI_CHAT_CONTENT_FILTER: &str = r#"
+data: {"choices":[{"delta":{"role":"assistant","content":"I'"}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"content_filter"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}
+
+data: [DONE]
+
+"#;
+
+const OPENAI_CHAT_REFUSAL_DELTA: &str = r#"
+data: {"choices":[{"delta":{"refusal":"I can"}}]}
+
+data: {"choices":[{"delta":{"refusal":"'t help with that."}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+"#;
+
+const RESPONSES_REFUSAL: &str = r#"
+data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}
+
+data: {"type":"response.refusal.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"I can"}
+
+data: {"type":"response.refusal.done","item_id":"msg_1","output_index":0,"content_index":0,"refusal":"I can't help with that."}
+
+"#;
+
+/// A safety refusal is a non-retryable protocol failure on every wire:
+/// the text that streamed before it still arrives, and the stream never
+/// reports a clean `Finished`.
+#[tokio::test]
+async fn refusal_streams_fail_non_retryable_on_every_wire() {
+    fn assert_refused(events: &[StreamEvent]) {
+        match events.last() {
+            Some(StreamEvent::Failed {
+                class: ka_protocol::ErrorClass::Protocol,
+                retryable: false,
+                message,
+            }) => assert!(message.contains("safety classifier refused"), "{message}"),
+            other => panic!("expected a non-retryable refusal, got {other:?}"),
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Finished { .. })),
+            "a refusal never finishes cleanly: {events:?}"
+        );
+    }
+    let (addr, _cap) = serve_sse(ANTHROPIC_REFUSAL).await;
+    let events = collect(
+        &AnthropicMessages::new(),
+        request(dialect_for("anthropic_messages", addr, ""), ""),
+    )
+    .await;
+    assert!(
+        matches!(events.first(), Some(StreamEvent::Text(_))),
+        "text before the refusal still streams: {events:?}"
+    );
+    assert_refused(&events);
+
+    let (addr, _cap) = serve_sse(OPENAI_CHAT_CONTENT_FILTER).await;
+    let events = collect(
+        &OpenaiChat::new(),
+        request(dialect_for("openai_chat", addr, ""), ""),
+    )
+    .await;
+    assert_refused(&events);
+
+    let (addr, _cap) = serve_sse(OPENAI_CHAT_REFUSAL_DELTA).await;
+    let events = collect(
+        &OpenaiChat::new(),
+        request(dialect_for("openai_chat", addr, ""), ""),
+    )
+    .await;
+    assert_refused(&events);
+
+    let (addr, _cap) = serve_sse(RESPONSES_REFUSAL).await;
+    let events = collect(
+        &OpenaiResponses::new(),
+        request(dialect_for("openai_responses", addr, ""), ""),
+    )
+    .await;
+    assert_refused(&events);
+
+    let (addr, _cap) = serve_sse(RESPONSES_REFUSAL_FINAL_ONLY).await;
+    let events = collect(
+        &OpenaiResponses::new(),
+        request(dialect_for("openai_responses", addr, ""), ""),
+    )
+    .await;
+    assert_refused(&events);
 }

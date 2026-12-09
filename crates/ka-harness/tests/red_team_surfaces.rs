@@ -314,9 +314,25 @@ fn sha256_hex(data: &[u8]) -> String {
     format!("{:x}", h.finalize())
 }
 
+/// A fake release server for `ka update`: the release listing, then
+/// the assets the listing advertises. Up to four of the updater's own
+/// requests are served; anything else that reaches the port — port
+/// probers on the host send bare `GET /` requests to fresh loopback
+/// listeners — is answered `404` and never takes a slot.
 fn serve_update_fixture(
     tag: String,
     tarball: Vec<u8>,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    serve_update_fixture_waiting(tag, tarball, Duration::from_secs(10))
+}
+
+/// [`serve_update_fixture`] with an explicit read timeout: a connection
+/// that never speaks is dropped once it expires instead of holding the
+/// listener for the updater's request behind it.
+fn serve_update_fixture_waiting(
+    tag: String,
+    tarball: Vec<u8>,
+    read_timeout: Duration,
 ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
@@ -330,16 +346,23 @@ fn serve_update_fixture(
     let sha = sha256_hex(&tarball);
     let handle = std::thread::spawn(move || {
         let _ = listener.set_nonblocking(false);
-        // Serve up to 4 requests (releases + tarball + sha256/sig).
-        for _ in 0..4 {
+        // Serve up to 4 of the updater's own requests (releases + tarball + sha256/sig).
+        let mut served = 0;
+        while served < 4 {
             let Ok((mut sock, _)) = listener.accept() else {
                 break;
             };
-            let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).unwrap_or(0);
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let body: Vec<u8> = if req.contains("/releases") {
+            // a line that never spoke, closed early, or reset: closed unanswered
+            let Some(req) = read_request_head(&mut sock, read_timeout) else {
+                continue;
+            };
+            // the listing is `GET {api_base}/repos/{repo}/releases`,
+            // whatever repo the config names; the assets sit at the
+            // URLs the listing below advertises
+            let line = req.lines().next().unwrap_or("");
+            let body: Vec<u8> = if line.starts_with("GET /repos/")
+                && line.ends_with("/releases HTTP/1.1")
+            {
                 serde_json::json!([{
                     "tag_name": tag,
                     "assets": [
@@ -350,13 +373,20 @@ fn serve_update_fixture(
                 }])
                 .to_string()
                 .into_bytes()
-            } else if req.starts_with("GET /tar ") {
+            } else if line.starts_with("GET /tar ") {
                 tarball.clone()
-            } else if req.starts_with("GET /sha ") {
+            } else if line.starts_with("GET /sha ") {
                 format!("{sha}  ka-{triple}.tar.gz\n").into_bytes()
-            } else {
+            } else if line.starts_with("GET /sig ") {
                 b"AAAA".to_vec()
+            } else {
+                // a stray: answered, closed, and not counted
+                let _ = sock.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
             };
+            served += 1;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
@@ -366,6 +396,93 @@ fn serve_update_fixture(
         }
     });
     (addr, handle)
+}
+
+/// Read the request head off a just-accepted connection of a fixture,
+/// each read bounded by `read_timeout`: `None` when the line never
+/// speaks, closes early, or resets — a stray, to close unanswered.
+fn read_request_head(sock: &mut TcpStream, read_timeout: Duration) -> Option<String> {
+    let _ = sock.set_read_timeout(Some(read_timeout));
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        if buf.len() > 64 * 1024 {
+            // a stray that never completes a head is dropped, never drained
+            return None;
+        }
+        match sock.read(&mut tmp) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        }
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Stray connections never take one of the update fixture's slots: a
+/// port prober's `GET /` is answered `404`, a connection closed without
+/// a word is dropped, and one held open past the read timeout is
+/// closed — the updater's own requests still get their canned bodies.
+#[test]
+fn update_fixture_serves_only_the_updaters_requests() {
+    let tarball = b"tarball-bytes".to_vec();
+    let (addr, server) = serve_update_fixture_waiting(
+        "v99.0.0".to_string(),
+        tarball.clone(),
+        Duration::from_millis(50),
+    );
+    let head = " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    let get = |path: &str| match raw_http(addr, &format!("GET {path}{head}")) {
+        Ok(pair) => pair,
+        Err(e) => panic!("GET {path}: {e}"),
+    };
+    // a port prober's probe
+    assert_eq!(get("/"), (404, String::new()));
+    // a connection closed without a word
+    match TcpStream::connect(addr) {
+        Ok(sock) => drop(sock),
+        Err(e) => panic!("connect: {e}"),
+    }
+    // one held open past the read timeout
+    let mut held = match TcpStream::connect(addr) {
+        Ok(sock) => sock,
+        Err(e) => panic!("connect: {e}"),
+    };
+    // the updater's own requests still get their canned bodies
+    let (status, body) = get("/repos/jaltez/ka-harness/releases");
+    assert_eq!(status, 200, "{body}");
+    let releases: serde_json::Value =
+        serde_json::from_str(&body).unwrap_or_else(|e| panic!("release JSON {body:?}: {e}"));
+    assert_eq!(releases[0]["tag_name"].as_str(), Some("v99.0.0"));
+    assert_eq!(
+        releases[0]["assets"][0]["browser_download_url"].as_str(),
+        Some(format!("http://{addr}/tar").as_str())
+    );
+    assert_eq!(get("/tar"), (200, "tarball-bytes".to_string()));
+    assert_eq!(
+        get("/sha"),
+        (
+            200,
+            format!(
+                "{}  ka-{}.tar.gz\n",
+                sha256_hex(&tarball),
+                artifact_triple()
+            )
+        )
+    );
+    assert_eq!(get("/sig"), (200, "AAAA".to_string()));
+    // the held line was closed once the read timeout expired
+    let _ = held.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut held_response = Vec::new();
+    match held.read_to_end(&mut held_response) {
+        Ok(0) => {}
+        other => panic!("the held line is not closed unanswered: {other:?} {held_response:?}"),
+    }
+    drop(held);
+    // all four slots went to the updater's requests: the fixture exits
+    match server.join() {
+        Ok(()) => {}
+        Err(_) => panic!("update fixture thread panicked"),
+    }
 }
 
 #[test]

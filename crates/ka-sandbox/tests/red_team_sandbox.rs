@@ -40,9 +40,15 @@ fn roundtrip(proxy_addr: SocketAddr, request: &str) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-/// Spawn a local TCP capture server that records the raw HTTP head it
-/// received and answers `200 OK` with body `captured-ok`.
-fn spawn_capture_server() -> (u16, mpsc::Receiver<String>) {
+/// Spawn a local TCP capture server that records the raw HTTP head of
+/// the first request whose line starts with `own_request` (the one the
+/// test drives through the proxy) and answers `200 OK` with body
+/// `captured-ok`. Anything else that reaches the port is a stray — port
+/// probers on the host connect to fresh loopback listeners with bare
+/// `GET /` requests — and is answered `404` without being captured; a
+/// peer that never speaks, closes early or resets is dropped, and the
+/// listener keeps waiting for the real request.
+fn spawn_capture_server(own_request: &str) -> (u16, mpsc::Receiver<String>) {
     let Ok(listener) = TcpListener::bind(("127.0.0.1", 0)) else {
         panic!("failed to bind capture listener");
     };
@@ -50,43 +56,64 @@ fn spawn_capture_server() -> (u16, mpsc::Receiver<String>) {
         panic!("failed to read capture local_addr");
     };
     let port = local_addr.port();
+    let own_request = own_request.to_owned();
     let (tx, rx) = mpsc::channel::<String>();
     std::thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return;
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let mut received = Vec::new();
-        let mut byte = [0u8; 1];
         loop {
-            if received.len() >= 64 * 1024 {
-                break;
-            }
-            match stream.read(&mut byte) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    received.push(byte[0]);
-                    if received.ends_with(b"\r\n\r\n") {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            // each connection on its own thread: a silent held stray must
+            // not block the real request inside the client's 5 s window
+            let tx = tx.clone();
+            let own_request = own_request.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                // never longer than the test client's own 5 s read
+                // timeout, so a silent stray is dropped without delay
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut received = Vec::new();
+                let mut byte = [0u8; 1];
+                loop {
+                    if received.len() >= 64 * 1024 {
                         break;
                     }
+                    match stream.read(&mut byte) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            received.push(byte[0]);
+                            if received.ends_with(b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
                 }
-            }
+                if !received.starts_with(own_request.as_bytes()) {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+                let _ = tx.send(String::from_utf8_lossy(&received).into_owned());
+                let body = "captured-ok";
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.flush();
+            });
         }
-        let _ = tx.send(String::from_utf8_lossy(&received).into_owned());
-        let body = "captured-ok";
-        let _ = write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let _ = stream.flush();
     });
     (port, rx)
 }
 
 #[test]
 fn serve_http_preserves_first_header_and_forces_connection_close() {
-    let (port, rx) = spawn_capture_server();
+    let (port, rx) = spawn_capture_server("GET /items?x=1");
     let Ok(proxy) = NetProxy::spawn(filter(&["127.0.0.1"], &[])) else {
         panic!("failed to spawn proxy");
     };
@@ -133,7 +160,7 @@ fn serve_http_preserves_first_header_and_forces_connection_close() {
 
 #[test]
 fn serve_http_handles_headerless_request_cleanly() {
-    let (port, rx) = spawn_capture_server();
+    let (port, rx) = spawn_capture_server("GET /bare");
     let Ok(proxy) = NetProxy::spawn(filter(&["127.0.0.1"], &[])) else {
         panic!("failed to spawn proxy");
     };
@@ -145,6 +172,56 @@ fn serve_http_handles_headerless_request_cleanly() {
         panic!("capture server did not receive bare request");
     };
     assert_eq!(captured, "GET /bare HTTP/1.1\r\nConnection: close\r\n\r\n");
+}
+
+/// Stray connections never displace the captured request: a port
+/// prober's bare `GET /` is answered `404` and a connection closed
+/// without a word is dropped, neither captured; the request the test
+/// drives still gets `captured-ok` and is recorded.
+#[test]
+fn capture_server_serves_only_its_own_request() {
+    let (port, rx) = spawn_capture_server("GET /own");
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    // a port prober's probe
+    let probe = roundtrip(addr, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(probe.starts_with("HTTP/1.1 404"), "stray answered: {probe}");
+    // a connection closed without a word
+    drop(TcpStream::connect(addr));
+    // the request the test drives still gets the canned body
+    let resp = roundtrip(addr, "GET /own HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(resp.contains("captured-ok"), "own request answered: {resp}");
+    let Ok(captured) = rx.recv_timeout(Duration::from_secs(5)) else {
+        panic!("capture server did not record the test's own request");
+    };
+    assert_eq!(captured, "GET /own HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+}
+
+/// A silent connection held open ahead of the real request must not
+/// stall the capture server: each connection is served on its own
+/// thread, so the own request still arrives, is recorded and answered.
+#[test]
+fn capture_server_serves_while_a_silent_connection_is_held() {
+    let (port, rx) = spawn_capture_server("GET /own-silent");
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let Ok(silent) = TcpStream::connect(addr) else {
+        panic!("failed to connect the silent held connection");
+    };
+    let started = std::time::Instant::now();
+    let resp = roundtrip(addr, "GET /own-silent HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "a silent held connection stalled the server: {:?}",
+        started.elapsed()
+    );
+    assert!(resp.contains("captured-ok"), "own request answered: {resp}");
+    let Ok(captured) = rx.recv_timeout(Duration::from_secs(5)) else {
+        panic!("capture server did not record the test's own request");
+    };
+    assert_eq!(
+        captured,
+        "GET /own-silent HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+    );
+    drop(silent);
 }
 
 #[test]
@@ -276,7 +353,7 @@ fn ip_is_local_expanded_matrix() {
 
 #[test]
 fn http_smuggling_and_authority_hardening() {
-    let (port, _rx) = spawn_capture_server();
+    let (port, _rx) = spawn_capture_server("GET /upper");
     let Ok(proxy) = NetProxy::spawn(filter(&["127.0.0.1"], &["evil.example"])) else {
         panic!("failed to spawn proxy");
     };
