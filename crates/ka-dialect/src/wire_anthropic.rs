@@ -556,6 +556,13 @@ async fn handle_anthropic_event(
         }
         "message_delta" => {
             if let Some(reason) = v.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                if reason == "refusal" {
+                    return Err(WireError {
+                        class: ka_protocol::ErrorClass::Protocol,
+                        retryable: false,
+                        message: "safety classifier refused this turn (refusal)".to_string(),
+                    });
+                }
                 *saw_terminal = true;
                 *stop = match reason {
                     "max_tokens" => Stop::Length,
@@ -639,4 +646,38 @@ fn search_error(v: &Value) -> Option<String> {
         .pointer("/content_block/content/error_code")
         .and_then(Value::as_str)?;
     Some(format!("\n[web_search failed: {code}]"))
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[tokio::test]
+    async fn anthropic_refusal_stop_reason_fails_non_retryable() {
+        let (tx, _rx) = mpsc::channel(8);
+        let mut blocks = Vec::new();
+        let mut usage = ka_protocol::Usage::default();
+        let mut stop = Stop::Done;
+        let mut saw_terminal = false;
+        let evt = json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "refusal" },
+            "usage": { "output_tokens": 5 }
+        });
+        let err = handle_anthropic_event(
+            &evt,
+            &mut blocks,
+            &mut usage,
+            &mut stop,
+            &mut saw_terminal,
+            &tx,
+        )
+        .await
+        .expect_err("refusal must fail non-retryably");
+        assert_eq!(err.class, ka_protocol::ErrorClass::Protocol);
+        assert!(!err.retryable);
+        assert!(err.message.contains("refusal"));
+    }
 }

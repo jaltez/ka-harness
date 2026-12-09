@@ -373,6 +373,13 @@ async fn handle_openai_event(
         return Ok(());
     };
     if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+        if reason == "content_filter" {
+            return Err(WireError {
+                class: ka_protocol::ErrorClass::Protocol,
+                retryable: false,
+                message: "safety classifier refused this turn (content_filter)".to_string(),
+            });
+        }
         *saw_finish_reason = true;
         *stop = match reason {
             "length" => Stop::Length,
@@ -382,6 +389,17 @@ async fn handle_openai_event(
     let Some(delta) = choice.get("delta") else {
         return Ok(());
     };
+    if delta
+        .get("refusal")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(WireError {
+            class: ka_protocol::ErrorClass::Protocol,
+            retryable: false,
+            message: "safety classifier refused this turn (refusal)".to_string(),
+        });
+    }
     if let Some(text) = delta.get("content").and_then(Value::as_str) {
         if !text.is_empty() {
             out.send(StreamEvent::Text(text.to_string())).await.ok();
@@ -548,5 +566,55 @@ wire = "openai_chat"
         );
         // no published control: nothing is ever sent
         assert_eq!(resolved_effort(&plain, "high", false), None);
+    }
+
+    #[tokio::test]
+    async fn openai_chat_content_filter_and_refusal_fail_non_retryable() {
+        use crate::sse::SseEvent;
+        let (tx, _rx) = mpsc::channel(8);
+        let mut calls = Vec::new();
+        let mut usage = ka_protocol::Usage::default();
+        let mut stop = Stop::Done;
+        let mut finished = false;
+        let mut saw = false;
+        let evt = SseEvent {
+            data: json!({
+                "choices": [{ "delta": {}, "finish_reason": "content_filter" }]
+            })
+            .to_string(),
+        };
+        let err = handle_openai_event(
+            &evt,
+            &mut calls,
+            &mut usage,
+            &mut stop,
+            &mut finished,
+            &mut saw,
+            &tx,
+        )
+        .await
+        .expect_err("content_filter must fail");
+        assert_eq!(err.class, ka_protocol::ErrorClass::Protocol);
+        assert!(!err.retryable);
+
+        let evt_refusal = SseEvent {
+            data: json!({
+                "choices": [{ "delta": { "refusal": "I cannot comply." }, "finish_reason": null }]
+            })
+            .to_string(),
+        };
+        let err2 = handle_openai_event(
+            &evt_refusal,
+            &mut calls,
+            &mut usage,
+            &mut stop,
+            &mut finished,
+            &mut saw,
+            &tx,
+        )
+        .await
+        .expect_err("delta.refusal must fail");
+        assert_eq!(err2.class, ka_protocol::ErrorClass::Protocol);
+        assert!(!err2.retryable);
     }
 }

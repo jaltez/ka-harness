@@ -44,6 +44,7 @@ impl Hand for BashHand {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command line" },
+                    "description": { "type": "string", "description": "Short plain-language summary of what the command does (optional)" },
                     "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds" },
                     "cwd": { "type": "string", "description": "Working directory (default: session cwd)" }
                 },

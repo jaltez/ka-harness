@@ -110,6 +110,9 @@ struct Cli {
     /// (~/.config/ka/profiles/<name>.toml; missing file is a hard error)
     #[arg(long)]
     profile: Option<String>,
+    /// Harness scaffolding posture: standard (default) | minimal
+    #[arg(long)]
+    posture: Option<String>,
     /// Grant sandbox write access to an additional directory (repeatable;
     /// file access only — .ka config and trust are not extended)
     #[arg(long = "add-dir", value_name = "DIR")]
@@ -215,6 +218,9 @@ enum CliCommand {
         /// Load a profile layer on top of the user config
         #[arg(long)]
         profile: Option<String>,
+        /// Harness scaffolding posture: standard (default) | minimal
+        #[arg(long)]
+        posture: Option<String>,
         /// Grant sandbox write access to an additional directory
         #[arg(long = "add-dir", value_name = "DIR")]
         add_dirs: Vec<PathBuf>,
@@ -450,8 +456,11 @@ enum CliCommand {
     },
     /// Restore the latest snapshot of the newest session here
     Undo,
-    /// Probe configured MCP servers and list their tools
-    Mcp,
+    /// Probe configured MCP servers, inspect tool schemas, or call a tool
+    Mcp {
+        #[command(subcommand)]
+        cmd: Option<McpCmd>,
+    },
     /// Serve ka's read hands as a read-only MCP stdio server
     /// (JSON-RPC 2.0, one message per line)
     McpServe {
@@ -591,6 +600,30 @@ enum RulesCommand {
 }
 
 /// `ka session …`: one-session management backed by the strand store.
+#[derive(Subcommand, Clone)]
+enum McpCmd {
+    /// List tools on one configured MCP server, or inspect one tool's JSON schema
+    Tools {
+        /// Configured `[[mcp]]` server name
+        server: String,
+        /// Specific tool name to inspect with its input schema
+        tool: Option<String>,
+        /// Output JSON instead of plain text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Call one tool on a configured MCP server and print its output
+    Call {
+        /// Configured `[[mcp]]` server name
+        server: String,
+        /// Tool name on that server
+        tool: String,
+        /// JSON object of tool arguments (defaults to `{}`)
+        #[arg(default_value = "{}")]
+        args: String,
+    },
+}
+
 #[derive(Subcommand, Clone)]
 enum SessionCmd {
     /// Set the session's display title (the `/name` alias is untouched)
@@ -1159,6 +1192,9 @@ are file-edited only"
     };
     match key {
         "model" => cfg.model = Some(value.to_string()),
+        "posture" => {
+            cfg.posture = Some(parse_posture_str(value)?);
+        }
         "effort" => {
             cfg.effort = parse_effort(Some(value))?;
         }
@@ -1191,9 +1227,10 @@ are file-edited only"
             cfg.tools.mcp.discovery = Some(match value {
                 "eager" => ka_engine::config::McpDiscovery::Eager,
                 "lazy" => ka_engine::config::McpDiscovery::Lazy,
+                "cli" => ka_engine::config::McpDiscovery::Cli,
                 other => {
                     return Err(format!(
-                        "-- tools.mcp.discovery: expected eager|lazy, got {other:?}"
+                        "-- tools.mcp.discovery: expected eager|lazy|cli, got {other:?}"
                     ));
                 }
             });
@@ -1203,6 +1240,8 @@ are file-edited only"
         "guards.context_pct" => cfg.guards.context_pct = Some(parse_value(key, value)?),
         "guards.auto_review" => cfg.guards.auto_review = Some(parse_bool(key, value)?),
         "context.promote" => cfg.context.promote = Some(parse_bool(key, value)?),
+        "context.model_meter" => cfg.context.model_meter = Some(parse_bool(key, value)?),
+        "context.model_edit" => cfg.context.model_edit = Some(parse_bool(key, value)?),
         "context.autocompact_pct"
         | "context.idle_minutes"
         | "context.idle_compact_pct"
@@ -1237,6 +1276,17 @@ are file-edited only"
                 return Err(format!("-- sandbox.mode: expected off|fs, got {value:?}"));
             }
             cfg.sandbox.mode = Some(value.to_string());
+        }
+        "snapshots.mode" => {
+            cfg.snapshots.mode = Some(match value {
+                "files" => ka_engine::config::SnapshotMode::Files,
+                "git" => ka_engine::config::SnapshotMode::Git,
+                other => {
+                    return Err(format!(
+                        "-- snapshots.mode: expected files|git, got {other:?}"
+                    ));
+                }
+            });
         }
         "shell.env" => {
             let mode = match value {
@@ -1277,6 +1327,7 @@ are file-edited only"
 /// `apply_config_key` — the drift test proves it.
 const KNOWN_CONFIG_KEYS: &[&str] = &[
     "model",
+    "posture",
     "effort",
     "mode",
     "roles.default",
@@ -1296,6 +1347,8 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "guards.context_pct",
     "guards.auto_review",
     "context.promote",
+    "context.model_meter",
+    "context.model_edit",
     "context.autocompact_pct",
     "context.idle_minutes",
     "context.idle_compact_pct",
@@ -1304,6 +1357,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "update.repo",
     "update.check",
     "sandbox.mode",
+    "snapshots.mode",
     "lsp.enable",
     "lsp.write_through",
     "debug.enable",
@@ -1347,6 +1401,11 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
     let s = |v: &Option<String>| v.clone().unwrap_or_else(|| "(unset)".into());
     match key {
         "model" => Ok(s(&cfg.model)),
+        "posture" => Ok(match cfg.effective_posture() {
+            ka_engine::config::Posture::Standard => "standard",
+            ka_engine::config::Posture::Minimal => "minimal",
+        }
+        .to_string()),
         "effort" => Ok(cfg
             .effort
             .map(|e| format!("{e:?}").to_lowercase())
@@ -1369,10 +1428,10 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         }
         "tools.read.max_image_mb" => Ok(cfg.effective_max_image_mb().to_string()),
         "tools.web.allow_private_hosts" => Ok(cfg.effective_web_allow_private().to_string()),
-        "tools.mcp.discovery" => Ok(if cfg.effective_mcp_lazy() {
-            "lazy"
-        } else {
-            "eager"
+        "tools.mcp.discovery" => Ok(match cfg.effective_mcp_discovery() {
+            ka_engine::config::McpDiscovery::Eager => "eager",
+            ka_engine::config::McpDiscovery::Lazy => "lazy",
+            ka_engine::config::McpDiscovery::Cli => "cli",
         }
         .to_string()),
         "git.auto_commit" => Ok(cfg.git.auto_commit.unwrap_or(false).to_string()),
@@ -1388,6 +1447,8 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
             .unwrap_or_else(|| "(unset)".into())),
         "guards.auto_review" => Ok(cfg.guards.auto_review.unwrap_or(false).to_string()),
         "context.promote" => Ok(cfg.effective_context_promote().to_string()),
+        "context.model_meter" => Ok(cfg.effective_model_meter().to_string()),
+        "context.model_edit" => Ok(cfg.effective_model_edit().to_string()),
         "context.autocompact_pct" => Ok(cfg
             .context
             .autocompact_pct
@@ -1415,6 +1476,11 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
             ka_engine::config::UpdateCheck::Off => "off".into(),
         }),
         "sandbox.mode" => Ok(s(&cfg.sandbox.mode)),
+        "snapshots.mode" => Ok(match cfg.effective_snapshot_mode() {
+            ka_engine::config::SnapshotMode::Files => "files",
+            ka_engine::config::SnapshotMode::Git => "git",
+        }
+        .to_string()),
         "shell.env" => Ok(match cfg.shell.env {
             Some(ShellEnvMode::All) | None => "all".into(),
             Some(ShellEnvMode::Core) => "core".into(),
@@ -1557,6 +1623,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         ignore_rules: cli.ignore_rules,
         ephemeral: cli.ephemeral,
         profile: cli.profile,
+        posture: cli.posture,
         add_dirs: cli.add_dirs,
         prewalk: cli.prewalk,
     };
@@ -1589,6 +1656,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             ignore_rules,
             ephemeral: _,
             profile,
+            posture,
             add_dirs,
             prewalk,
             out,
@@ -1645,6 +1713,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 ignore_user_config,
                 ignore_rules,
                 profile,
+                posture: posture.as_deref().map(parse_posture_str).transpose()?,
                 add_dirs,
                 rpc,
                 restore,
@@ -1776,7 +1845,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Some(CliCommand::Undo) => run_undo(),
-        Some(CliCommand::Mcp) => run_mcp().await,
+        Some(CliCommand::Mcp { cmd }) => run_mcp(cmd).await,
         Some(CliCommand::McpServe { tools, read_only }) => {
             mcp_serve::run(mcp_serve::ServeOpts { tools, read_only }).await
         }
@@ -2039,6 +2108,7 @@ struct RunOpts {
     ignore_user_config: bool,
     ignore_rules: bool,
     profile: Option<String>,
+    posture: Option<ka_engine::config::Posture>,
     add_dirs: Vec<PathBuf>,
     rpc: bool,
     restore: bool,
@@ -2277,7 +2347,20 @@ async fn run_headless(
 /// effort/system-prompt/tool-allowlist shape the session, the cost
 /// budget rides the existing spend guard, max_turns caps steps, and
 /// offline drops the web hands entirely.
+fn parse_posture_str(raw: &str) -> Result<ka_engine::config::Posture, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "standard" => Ok(ka_engine::config::Posture::Standard),
+        "minimal" => Ok(ka_engine::config::Posture::Minimal),
+        other => Err(format!(
+            "--posture: expected standard|minimal, got {other:?}"
+        )),
+    }
+}
+
 fn apply_run_opts(cfg: &mut Config, opts: &RunOpts) {
+    if let Some(posture) = opts.posture {
+        cfg.posture = Some(posture);
+    }
     if let Some(effort) = opts.effort {
         cfg.effort = Some(effort);
     }
@@ -2872,6 +2955,7 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
         offline: cli.offline,
         ignore_user_config: cli.ignore_user_config,
         ignore_rules: cli.ignore_rules,
+        posture: cli.posture.as_deref().map(parse_posture_str).transpose()?,
         prewalk: cli.prewalk,
         ..RunOpts::default()
     };
@@ -3492,7 +3576,7 @@ fn run_agents() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn run_mcp() -> Result<ExitCode, String> {
+async fn run_mcp(cmd: Option<McpCmd>) -> Result<ExitCode, String> {
     let trust = trust_for_cwd(false);
     let cfg = load_config(
         &[],
@@ -3503,40 +3587,152 @@ async fn run_mcp() -> Result<ExitCode, String> {
         false,
         None,
     )?;
-    if cfg.mcp.is_empty() {
-        println!("no [[mcp]] servers configured (~/.config/ka/ka.toml or .ka/ka.toml)");
-        return Ok(ExitCode::SUCCESS);
-    }
-    for server in &cfg.mcp {
-        println!(
-            "{:<16} {} {}",
-            server.name,
-            server
-                .command
-                .clone()
-                .unwrap_or_else(|| server.url.clone().unwrap_or_default()),
-            server.args.join(" ")
-        );
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            ka_engine::mcp::McpClient::spawn_connect(server),
-        )
-        .await
-        {
-            Ok(Ok((_client, tools))) => {
-                for t in &tools {
-                    let desc: String = t.description.chars().take(60).collect();
-                    println!("  {:<34} {}", t.name, desc);
-                }
-                if tools.is_empty() {
-                    println!("  (no tools)");
+    match cmd {
+        None => {
+            if cfg.mcp.is_empty() {
+                println!("no [[mcp]] servers configured (~/.config/ka/ka.toml or .ka/ka.toml)");
+                return Ok(ExitCode::SUCCESS);
+            }
+            for server in &cfg.mcp {
+                println!(
+                    "{:<16} {} {}",
+                    server.name,
+                    server
+                        .command
+                        .clone()
+                        .unwrap_or_else(|| server.url.clone().unwrap_or_default()),
+                    server.args.join(" ")
+                );
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    ka_engine::mcp::McpClient::spawn_connect(server),
+                )
+                .await
+                {
+                    Ok(Ok((_client, tools))) => {
+                        for t in &tools {
+                            let desc: String = t.description.chars().take(60).collect();
+                            println!("  {:<34} {}", t.name, desc);
+                        }
+                        if tools.is_empty() {
+                            println!("  (no tools)");
+                        }
+                    }
+                    Ok(Err(e)) => println!("  ✗ {e}"),
+                    Err(_) => println!("  ✗ connect timed out"),
                 }
             }
-            Ok(Err(e)) => println!("  ✗ {e}"),
-            Err(_) => println!("  ✗ connect timed out"),
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(McpCmd::Tools { server, tool, json }) => {
+            let Some(srv) = cfg.mcp.iter().find(|s| s.name == server) else {
+                return Err(format!("no configured [[mcp]] server named {server:?}"));
+            };
+            let (_client, tools) = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                ka_engine::mcp::McpClient::spawn_connect(srv),
+            )
+            .await
+            .map_err(|_| format!("mcp {server}: connect timed out"))?
+            .map_err(|e| format!("mcp {server}: {e}"))?;
+            let visible: Vec<&ka_engine::mcp::McpTool> = tools
+                .iter()
+                .filter(|t| srv.tool_enabled(&t.raw_name, &t.name))
+                .collect();
+            if let Some(wanted) = tool {
+                let Some(t) = visible
+                    .iter()
+                    .find(|t| t.raw_name == wanted || t.name == wanted)
+                else {
+                    return Err(format!(
+                        "mcp {server}: tool {wanted:?} not found (or disabled by policy)"
+                    ));
+                };
+                if json {
+                    let obj = serde_json::json!({
+                        "name": t.raw_name,
+                        "description": t.description,
+                        "inputSchema": t.schema,
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&obj).unwrap_or_else(|_| obj.to_string())
+                    );
+                } else {
+                    println!("{}", t.raw_name);
+                    if !t.description.is_empty() {
+                        println!("{}", t.description);
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&t.schema)
+                            .unwrap_or_else(|_| t.schema.to_string())
+                    );
+                }
+            } else if json {
+                let list: Vec<serde_json::Value> = visible
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "name": t.raw_name,
+                            "description": t.description,
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".to_string())
+                );
+            } else if visible.is_empty() {
+                println!("(no enabled tools on {server})");
+            } else {
+                for t in visible {
+                    let desc: String = t.description.chars().take(80).collect();
+                    println!("{:<32} {}", t.raw_name, desc);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(McpCmd::Call { server, tool, args }) => {
+            let Some(srv) = cfg.mcp.iter().find(|s| s.name == server) else {
+                return Err(format!("no configured [[mcp]] server named {server:?}"));
+            };
+            let parsed: serde_json::Value = serde_json::from_str(&args)
+                .map_err(|e| format!("mcp call: invalid JSON arguments: {e}"))?;
+            if !parsed.is_object() {
+                return Err("mcp call: arguments must be a JSON object".to_string());
+            }
+            let (mut client, tools) = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                ka_engine::mcp::McpClient::spawn_connect(srv),
+            )
+            .await
+            .map_err(|_| format!("mcp {server}: connect timed out"))?
+            .map_err(|e| format!("mcp {server}: {e}"))?;
+            let matched = tools
+                .iter()
+                .find(|t| t.raw_name == tool || t.name == tool)
+                .ok_or_else(|| format!("mcp {server}: tool {tool:?} not found"))?;
+            if !srv.tool_enabled(&matched.raw_name, &matched.name) {
+                return Err(format!(
+                    "mcp {server}: tool {:?} is disabled by config policy",
+                    matched.raw_name
+                ));
+            }
+            let mut out = client
+                .call_tool_timeout(&matched.raw_name, parsed, srv.effective_tool_timeout())
+                .await
+                .map_err(|e| format!("mcp {server} {}: {e}", matched.raw_name))?;
+            if let Some(cap) = srv.output_limit {
+                if out.chars().count() > cap {
+                    let cut: String = out.chars().take(cap).collect();
+                    out = format!("{cut}\n[truncated at {cap} chars by output_limit]");
+                }
+            }
+            println!("{out}");
+            Ok(ExitCode::SUCCESS)
         }
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 fn run_providers() -> Result<ExitCode, String> {
@@ -4760,5 +4956,43 @@ mod init_import_tests {
         assert_eq!(parsed[2], ("empty".to_string(), String::new()));
         assert!(parse_var_overrides(&["nonsense".to_string()]).is_err());
         assert!(parse_var_overrides(&["=v".to_string()]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_posture_and_mcp_subcommands() {
+        let cli = Cli::try_parse_from(["ka", "--posture", "minimal"]).unwrap();
+        assert_eq!(cli.posture.as_deref(), Some("minimal"));
+        assert_eq!(
+            parse_posture_str("minimal").unwrap(),
+            ka_engine::config::Posture::Minimal
+        );
+        assert!(parse_posture_str("unknown").is_err());
+
+        let tools_cli =
+            Cli::try_parse_from(["ka", "mcp", "tools", "github", "search", "--json"]).unwrap();
+        match tools_cli.command {
+            Some(CliCommand::Mcp {
+                cmd: Some(McpCmd::Tools { server, tool, json }),
+            }) => {
+                assert_eq!(server, "github");
+                assert_eq!(tool.as_deref(), Some("search"));
+                assert!(json);
+            }
+            _ => panic!("expected `ka mcp tools`"),
+        }
+
+        let call_cli =
+            Cli::try_parse_from(["ka", "mcp", "call", "github", "search", r#"{"q":"ka"}"#])
+                .unwrap();
+        match call_cli.command {
+            Some(CliCommand::Mcp {
+                cmd: Some(McpCmd::Call { server, tool, args }),
+            }) => {
+                assert_eq!(server, "github");
+                assert_eq!(tool, "search");
+                assert_eq!(args, r#"{"q":"ka"}"#);
+            }
+            _ => panic!("expected `ka mcp call`"),
+        }
     }
 }

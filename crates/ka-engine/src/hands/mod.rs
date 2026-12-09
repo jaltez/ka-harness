@@ -14,6 +14,7 @@ pub mod bash;
 pub mod checkpoint;
 #[cfg(feature = "code")]
 pub mod code;
+pub mod context;
 pub mod cron;
 pub mod delegate;
 pub use bash::BashHand;
@@ -22,6 +23,7 @@ pub mod debug;
 pub mod edit;
 pub mod generate_image;
 pub mod git;
+pub mod git_snapshots;
 pub mod glob;
 pub mod grep;
 pub mod jobs;
@@ -588,6 +590,7 @@ pub fn registry_with_pathfinder(
             tables.hand_catalog,
             tables.mcp_catalog,
         )),
+        std::sync::Arc::new(context::ContextHand::new(tables.context)),
     ]
 }
 
@@ -611,6 +614,8 @@ pub struct Tables {
     pub hand_catalog: std::sync::Arc<parking_lot::RwLock<Vec<tool_search::HandCatalogEntry>>>,
     /// Connected MCP server handles for `tool_search`.
     pub mcp_catalog: std::sync::Arc<parking_lot::RwLock<Vec<crate::mcp::McpShared>>>,
+    /// Model-facing context snapshot & queued edits (`context` hand).
+    pub context: context::ContextSlot,
 }
 
 impl Default for Tables {
@@ -629,6 +634,7 @@ impl Tables {
             checkpoints: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             hand_catalog: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
             mcp_catalog: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
+            context: std::sync::Arc::new(parking_lot::Mutex::new(context::ContextState::default())),
         }
     }
 }
@@ -783,10 +789,11 @@ mod tests {
         let names: Vec<String> = with.iter().map(|h| h.def().name).collect();
         assert_eq!(
             names.len(),
-            base.len() + 6,
-            "todo + jobs + checkpoint + cron + monitor + tool_search grow the registry"
+            base.len() + 7,
+            "todo + jobs + checkpoint + cron + monitor + tool_search + context grow the registry"
         );
         assert!(names.iter().any(|n| n == "todo"), "names: {names:?}");
+        assert!(names.iter().any(|n| n == "context"), "names: {names:?}");
         assert_eq!(registry().len(), with.len(), "both registries match");
         let todo = with.iter().find(|h| h.def().name == "todo").unwrap();
         let def = todo.def();

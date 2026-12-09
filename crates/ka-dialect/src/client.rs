@@ -62,10 +62,13 @@ pub fn classify_status(status: reqwest::StatusCode, body: &str) -> WireError {
         400 => {
             let lower = message.to_lowercase();
             let overflowish = lower.contains("context length")
+                || lower.contains("context_length_exceeded")
                 || lower.contains("context window")
                 || lower.contains("too long")
                 || lower.contains("prompt is too")
-                || lower.contains("maximum context");
+                || lower.contains("maximum context")
+                || lower.contains("input token count")
+                || lower.contains("exceeded the model's context");
             WireError {
                 class: if overflowish {
                     ErrorClass::Overflow
@@ -140,7 +143,17 @@ pub async fn post_sse(
                 tokio::time::sleep(retry_delay(attempt, retry_after)).await;
             }
             Attempt::Err(e) => {
-                let err = WireError::network(e.to_string());
+                let raw = e.to_string();
+                if let Some(host) = local_refused_host(url, &raw) {
+                    return Err(WireError {
+                        class: ErrorClass::Network,
+                        retryable: false,
+                        message: format!(
+                            "nothing is listening at {host} (connection refused — start your local server or check base_url)"
+                        ),
+                    });
+                }
+                let err = WireError::network(raw);
                 if attempt >= attempts {
                     return Err(err);
                 }
@@ -242,6 +255,34 @@ fn pseudo_jitter_ms(bound: u64) -> u64 {
         .map(|d| d.subsec_nanos() as u64)
         .unwrap_or(0);
     if bound == 0 { 0 } else { nanos % bound }
+}
+
+/// When `url` targets a loopback/local host AND `err_msg` indicates
+/// connection refused, return the target authority (`host[:port]`) so
+/// `post_sse` fails fast instead of waiting out full retry backoff.
+pub fn local_refused_host(url: &str, err_msg: &str) -> Option<String> {
+    let lower = err_msg.to_ascii_lowercase();
+    let refused = lower.contains("connection refused")
+        || lower.contains("os error 111")
+        || lower.contains("os error 61")
+        || lower.contains("econnrefused");
+    if !refused {
+        return None;
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.split('@').next_back().unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
+    let is_local =
+        host == "localhost" || host == "::1" || host == "0.0.0.0" || host.starts_with("127.");
+    is_local.then(|| host_port.to_string())
 }
 
 #[cfg(test)]
@@ -367,6 +408,35 @@ mod tests {
                 .await
                 .is_err(),
             "no request must reach the server"
+        );
+    }
+
+    #[test]
+    fn local_refused_host_matches_loopback_only() {
+        assert_eq!(
+            local_refused_host(
+                "http://127.0.0.1:11434/v1/chat/completions",
+                "tcp connect error: Connection refused (os error 111)"
+            ),
+            Some("127.0.0.1:11434".to_string())
+        );
+        assert_eq!(
+            local_refused_host("http://localhost:8000/v1", "connection refused"),
+            Some("localhost:8000".to_string())
+        );
+        assert_eq!(
+            local_refused_host("http://[::1]:1234/v1", "os error 61"),
+            Some("[::1]:1234".to_string())
+        );
+        // remote hosts keep normal retry behavior
+        assert_eq!(
+            local_refused_host("https://api.openai.com/v1", "connection refused"),
+            None
+        );
+        // non-refused local errors keep normal retry behavior
+        assert_eq!(
+            local_refused_host("http://127.0.0.1:11434/v1", "timed out"),
+            None
         );
     }
 }

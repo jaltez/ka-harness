@@ -567,20 +567,27 @@ pub struct Tools {
 )]
 #[serde(rename_all = "lowercase")]
 pub enum McpDiscovery {
-    /// Every server tool becomes its own hand in context (the default).
+    /// Every server tool becomes its own hand in context (the default in
+    /// `standard` posture).
     #[default]
     Eager,
     /// One `mcp_call` hand stands in for all of them — the model lists
     /// a server's tools on demand. Prefer lazy when servers expose many
     /// tools.
     Lazy,
+    /// Zero-schema CLI mode (default in `minimal` posture): no MCP hands
+    /// are registered and servers are not spawned at startup; the prompt
+    /// names the configured servers so the model queries and calls them
+    /// through `ka mcp tools` / `ka mcp call` via `bash`.
+    Cli,
 }
 
 /// MCP tool tuning (`[tools.mcp]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct McpTools {
-    /// `"eager"` (default) or `"lazy"`; see [`McpDiscovery`].
+    /// `"eager"` (default in `standard`), `"lazy"`, or `"cli"` (default
+    /// in `minimal`); see [`McpDiscovery`].
     pub discovery: Option<McpDiscovery>,
 }
 
@@ -987,6 +994,17 @@ pub struct Context {
     /// events. Only fires when the active dialect's `cache` is not
     /// `off`.
     pub cache_warming: Option<String>,
+    /// Append a one-line resource meter (`[ka] step N | ctx ...`) to
+    /// tool results and follow-up turns so the model sees its own
+    /// context consumption, cache hit rate, cost, and elapsed time.
+    /// Default false (`true` in the `minimal` posture).
+    pub model_meter: Option<bool>,
+    /// Expose the append-only `context` hand so the model can inspect,
+    /// shorten, or drop stale messages from its own working memory
+    /// (recorded as `Record::ContextEdit` in the strand, with automatic
+    /// rollback if the provider rejects the edited history).
+    /// Default false (`true` in the `minimal` posture).
+    pub model_edit: Option<bool>,
 }
 
 /// The cache-warming modes [`Context::cache_warming`] accepts.
@@ -1001,6 +1019,32 @@ pub struct Fallback {
     /// Fallback selectors (`vendor/model[@effort]`) in try-order; at
     /// most 2 hops are taken per turn.
     pub models: Vec<String>,
+}
+
+/// `[snapshots] mode`: undo snapshot backend.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum SnapshotMode {
+    /// Per-file pre-mutation snapshots on `edit`/`write` (default).
+    #[default]
+    Files,
+    /// Whole-working-directory per-turn snapshots in a private git store
+    /// borrowing `.git/objects` via `objects/info/alternates` (never writes
+    /// to the project's `.git/`), taken asynchronously before tools run so
+    /// `/undo` also reverts changes made by `bash`.
+    Git,
+}
+
+/// Undo snapshot settings (`[snapshots]`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields, default)]
+pub struct SnapshotsConfig {
+    /// `"files"` (default) or `"git"`; see [`SnapshotMode`].
+    pub mode: Option<SnapshotMode>,
 }
 
 /// Runtime feature toggles ([features]). The same spec grammar as the
@@ -1023,6 +1067,29 @@ pub struct Features {
     pub allow: Vec<String>,
 }
 
+/// Harness scaffolding posture (`posture` in `ka.toml` or `--posture`).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Posture {
+    /// Full scaffolding (the default): all built-in hands, todo prompt
+    /// discipline, preemptive auto-digest, and auto-pokes.
+    #[default]
+    Standard,
+    /// Lean posture for frontier models: core hands only
+    /// (`MINIMAL_CORE_HANDS`), model-facing meter, append-only model
+    /// context editing, overflow-only compaction, zero auto-pokes, and
+    /// CLI-mode MCP discovery. Any explicitly set config field still
+    /// overrides the posture default.
+    Minimal,
+}
+
+/// Default positive hand allowlist under `posture = "minimal"` when
+/// `[features] allow` is left empty.
+pub const MINIMAL_CORE_HANDS: [&str; 7] =
+    ["read", "edit", "write", "bash", "glob", "grep", "context"];
+
 /// Engine configuration. All fields optional at the data level; resolution
 /// order is applied by [`Config::overlay`] consumers.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1030,6 +1097,8 @@ pub struct Features {
 pub struct Config {
     /// Default model selector (`vendor/model[@effort]`).
     pub model: Option<String>,
+    /// Harness scaffolding posture (`standard` | `minimal`).
+    pub posture: Option<Posture>,
     /// Default reasoning effort.
     pub effort: Option<Effort>,
     /// MODEL-03: `service_tier` hint passed through verbatim to
@@ -1123,6 +1192,9 @@ pub struct Config {
     /// Runtime feature toggles ([features]).
     #[serde(default)]
     pub features: Features,
+    /// Undo snapshot settings ([snapshots]).
+    #[serde(default)]
+    pub snapshots: SnapshotsConfig,
     /// Prompt assembly ([prompt]).
     #[serde(default)]
     pub prompt: PromptSettings,
@@ -1314,6 +1386,9 @@ impl Config {
         if other.model.is_some() {
             self.model = other.model;
         }
+        if other.posture.is_some() {
+            self.posture = other.posture;
+        }
         if other.effort.is_some() {
             self.effort = other.effort;
         }
@@ -1425,6 +1500,12 @@ impl Config {
         }
         if other.context.prewalk.is_some() {
             self.context.prewalk = other.context.prewalk;
+        }
+        if other.context.model_meter.is_some() {
+            self.context.model_meter = other.context.model_meter;
+        }
+        if other.context.model_edit.is_some() {
+            self.context.model_edit = other.context.model_edit;
         }
         if !other.hooks.is_empty() {
             self.hooks.extend(other.hooks);
@@ -1602,6 +1683,9 @@ impl Config {
         if !other.features.allow.is_empty() {
             Self::merge_dedupe(&mut self.features.allow, &other.features.allow);
         }
+        if other.snapshots.mode.is_some() {
+            self.snapshots.mode = other.snapshots.mode;
+        }
     }
 
     /// Merge-dedupe helper for the accumulate-style array keys
@@ -1699,9 +1783,58 @@ impl Config {
         )
     }
 
+    /// Effective undo snapshot backend (`files` unless set to `git`).
+    pub fn effective_snapshot_mode(&self) -> SnapshotMode {
+        self.snapshots.mode.unwrap_or_default()
+    }
+
+    /// Effective harness posture (`standard` unless set to `minimal`).
+    pub fn effective_posture(&self) -> Posture {
+        self.posture.unwrap_or_default()
+    }
+
     /// Whether overflow promotion is enabled (default true).
     pub fn effective_context_promote(&self) -> bool {
         self.context.promote.unwrap_or(true)
+    }
+
+    /// Whether the model-facing resource meter is enabled (`true` in
+    /// `minimal` posture, `false` in `standard`, unless overridden).
+    pub fn effective_model_meter(&self) -> bool {
+        self.context
+            .model_meter
+            .unwrap_or(self.effective_posture() == Posture::Minimal)
+    }
+
+    /// Whether the model-facing `context` hand is enabled (`true` in
+    /// `minimal` posture, `false` in `standard`, unless overridden).
+    pub fn effective_model_edit(&self) -> bool {
+        self.context
+            .model_edit
+            .unwrap_or(self.effective_posture() == Posture::Minimal)
+    }
+
+    /// Whether preemptive threshold auto-compaction is skipped so
+    /// compaction runs only on actual provider overflow (`true` in
+    /// `minimal` posture when `autocompact_pct` is unset).
+    pub fn effective_autocompact_overflow_only(&self) -> bool {
+        self.effective_posture() == Posture::Minimal && self.context.autocompact_pct.is_none()
+    }
+
+    /// Effective positive hand allowlist: explicit `[features] allow`
+    /// wins; otherwise `minimal` posture narrows to `MINIMAL_CORE_HANDS`,
+    /// and `standard` keeps all registered hands.
+    pub fn effective_features_allow(&self) -> Vec<String> {
+        if !self.features.allow.is_empty() {
+            return self.features.allow.clone();
+        }
+        if self.effective_posture() == Posture::Minimal {
+            return MINIMAL_CORE_HANDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+        }
+        Vec::new()
     }
 
     /// MODEL-05: the cache-warming mode, "off" unless set to "idle"
@@ -1715,9 +1848,27 @@ impl Config {
         self.tools.read.max_image_mb.unwrap_or(DEFAULT_MAX_IMAGE_MB)
     }
 
-    /// Whether MCP tool discovery is lazy (`[tools.mcp] discovery`).
+    /// Effective MCP tool discovery mode (`[tools.mcp] discovery`):
+    /// defaults to `eager` in `standard` posture and `cli` in `minimal`.
+    pub fn effective_mcp_discovery(&self) -> McpDiscovery {
+        self.tools
+            .mcp
+            .discovery
+            .unwrap_or(match self.effective_posture() {
+                Posture::Standard => McpDiscovery::Eager,
+                Posture::Minimal => McpDiscovery::Cli,
+            })
+    }
+
+    /// Whether MCP tool discovery is lazy (`[tools.mcp] discovery = "lazy"`).
     pub fn effective_mcp_lazy(&self) -> bool {
-        self.tools.mcp.discovery.unwrap_or_default() == McpDiscovery::Lazy
+        self.effective_mcp_discovery() == McpDiscovery::Lazy
+    }
+
+    /// Whether MCP tool discovery uses zero-schema CLI mode
+    /// (`[tools.mcp] discovery = "cli"` or default under `posture = "minimal"`).
+    pub fn effective_mcp_cli(&self) -> bool {
+        self.effective_mcp_discovery() == McpDiscovery::Cli
     }
 
     /// The effective permission mode (free unless set in a layer).
@@ -1769,7 +1920,10 @@ impl Config {
     /// Effective auto-poke rounds per user prompt (default 3; 0
     /// disables — the documented opt-out must survive layering).
     pub fn effective_pokes_max(&self) -> u32 {
-        self.pokes.max.unwrap_or(3)
+        self.pokes.max.unwrap_or(match self.effective_posture() {
+            Posture::Standard => 3,
+            Posture::Minimal => 0,
+        })
     }
 
     /// Effective strand persistence (`[history] persistence`; default
@@ -3542,5 +3696,53 @@ mod tui_config_tests {
             Some("f4"),
             "lower keys survive"
         );
+    }
+
+    #[test]
+    fn posture_minimal_sets_lean_defaults_and_allows_overrides() {
+        let std_cfg = Config::default();
+        assert_eq!(std_cfg.effective_posture(), Posture::Standard);
+        assert!(!std_cfg.effective_model_meter());
+        assert!(!std_cfg.effective_model_edit());
+        assert!(!std_cfg.effective_autocompact_overflow_only());
+        assert_eq!(std_cfg.effective_pokes_max(), 3);
+        assert!(std_cfg.effective_features_allow().is_empty());
+
+        let min = Config::parse_layer("posture = \"minimal\"\n", "user").unwrap();
+        assert_eq!(min.effective_posture(), Posture::Minimal);
+        assert!(min.effective_model_meter());
+        assert!(min.effective_model_edit());
+        assert!(min.effective_autocompact_overflow_only());
+        assert_eq!(min.effective_pokes_max(), 0);
+        assert!(min.effective_mcp_cli());
+        assert!(!min.effective_mcp_lazy());
+        assert_eq!(
+            min.effective_features_allow(),
+            MINIMAL_CORE_HANDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>()
+        );
+
+        // Explicit field overrides win over posture defaults
+        let mut custom = min;
+        custom.overlay(
+            Config::parse_layer(
+                "[context]\nmodel_meter = false\nautocompact_pct = 85\n[pokes]\nmax = 2\n[features]\nallow = [\"bash\", \"context\"]\n",
+                "proj",
+            )
+            .unwrap(),
+        );
+        assert!(!custom.effective_model_meter());
+        assert!(custom.effective_model_edit());
+        assert!(!custom.effective_autocompact_overflow_only());
+        assert_eq!(custom.effective_pokes_max(), 2);
+        assert_eq!(
+            custom.effective_features_allow(),
+            vec!["bash".to_string(), "context".to_string()]
+        );
+
+        // Unknown posture is a hard TOML error
+        assert!(Config::parse_layer("posture = \"vibes\"\n", "u").is_err());
     }
 }

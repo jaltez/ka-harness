@@ -262,6 +262,15 @@ pub(crate) type PreFinish =
 /// hold the server table.
 pub(crate) type LspSlot = std::sync::Arc<crate::lsp::LspManager>;
 
+/// Pre-edit snapshot for automatic rollback when a provider rejects a
+/// model-edited context on the immediately following request.
+struct ContextEditBackup {
+    history: Vec<TurnMessage>,
+    meter_trailers: HashMap<usize, String>,
+    persisted_len: usize,
+    strand_edits_len: usize,
+}
+
 pub struct Voice {
     catalog: Catalog,
     speakers: HashMap<Wire, std::sync::Arc<dyn Speaker>>,
@@ -409,6 +418,40 @@ pub struct Voice {
     /// dynamically (delegate roster, lazy MCP calls). Filtering happens
     /// in `specs()` (hide) and `admit_call` (reject strays).
     features: crate::features::FeatureSlot,
+    /// `[context] model_meter`: append a compact one-line resource
+    /// meter to tool results and follow-up user messages so the model
+    /// sees its own context usage, cache rate, cost, and elapsed time.
+    model_meter: bool,
+    /// Model steps completed in the active strand (meter counter).
+    meter_steps: u64,
+    /// Session start timestamp for elapsed meter reporting.
+    meter_started: std::time::Instant,
+    /// Stable per-user-message meter trailers applied in
+    /// `speak_messages()` without mutating the strand's persisted user
+    /// record. Keyed by `history` index; shifted on digest, cleared on
+    /// reset.
+    meter_trailers: HashMap<usize, String>,
+    /// `[context] model_edit`: expose the append-only `context` hand so
+    /// the model can inspect, shorten, or drop stale context messages.
+    model_edit: bool,
+    /// Number of leading `history` entries already persisted in the
+    /// active strand (`state.record_ids.len()`). Set by the engine right
+    /// before each turn so model context edits targeting persisted
+    /// entries record `Record::ContextEdit` in the strand.
+    persisted_len: usize,
+    /// Append-only context edits applied to persisted history entries
+    /// during the turn: `(history_index_at_apply_time, Option<new_content>)`.
+    /// Drained by `persist_delta` into `Record::ContextEdit` records.
+    pending_strand_edits: Vec<(usize, Option<String>)>,
+    /// Pre-edit snapshot for automatic rollback if the very next
+    /// provider request rejects the edited context with HTTP 400/422.
+    context_edit_backup: Option<ContextEditBackup>,
+    /// Configured MCP server names exposed via CLI (`[tools.mcp] discovery = "cli"`).
+    /// Non-empty ⇒ the system prompt lists enabled server names and `ka mcp` commands
+    /// without injecting any MCP tool schemas into `specs()`.
+    cli_mcp_servers: Vec<String>,
+    /// Optional per-turn git-alternates snapshot store (`[snapshots] mode = "git"`).
+    git_snapshots: Option<crate::hands::git_snapshots::GitSnapshotSlot>,
     /// Feature/sandbox commands that arrived mid-turn: the cheap part
     /// (hide/deny layer) applied immediately, the side effects
     /// (spawn/strand record/inventory) are the engine's to run once the
@@ -495,6 +538,16 @@ impl Voice {
             specs_cache: parking_lot::Mutex::new(None),
             tables,
             features: crate::features::FeatureToggles::slot(Vec::new()),
+            model_meter: false,
+            meter_steps: 0,
+            meter_started: std::time::Instant::now(),
+            meter_trailers: HashMap::new(),
+            model_edit: false,
+            persisted_len: 0,
+            pending_strand_edits: Vec::new(),
+            context_edit_backup: None,
+            cli_mcp_servers: Vec::new(),
+            git_snapshots: None,
             pending_features: parking_lot::Mutex::new(Vec::new()),
         }
     }
@@ -555,7 +608,7 @@ impl Voice {
         self.hands
             .iter()
             .map(|h| h.def().name)
-            .filter(|n| features.tool_visible(n))
+            .filter(|n| (n != "context" || self.model_edit) && features.tool_visible(n))
             .collect()
     }
 
@@ -653,6 +706,20 @@ impl Voice {
         self.hand_ctx.snapshots.clone()
     }
 
+    /// Install the optional per-turn git-alternates snapshot store
+    /// (`[snapshots] mode = "git"`).
+    pub fn set_git_snapshots(
+        &mut self,
+        slot: Option<crate::hands::git_snapshots::GitSnapshotSlot>,
+    ) {
+        self.git_snapshots = slot;
+    }
+
+    /// Borrow the optional per-turn git-alternates snapshot store.
+    pub fn git_snapshot_sink(&self) -> Option<crate::hands::git_snapshots::GitSnapshotSlot> {
+        self.git_snapshots.clone()
+    }
+
     /// Read-only research voice (pathfinder): inspect tools only.
     pub fn new_readonly(
         catalog: Catalog,
@@ -738,6 +805,16 @@ impl Voice {
             specs_cache: parking_lot::Mutex::new(None),
             tables,
             features: crate::features::FeatureToggles::slot(Vec::new()),
+            model_meter: false,
+            meter_steps: 0,
+            meter_started: std::time::Instant::now(),
+            meter_trailers: HashMap::new(),
+            model_edit: false,
+            persisted_len: 0,
+            pending_strand_edits: Vec::new(),
+            context_edit_backup: None,
+            cli_mcp_servers: Vec::new(),
+            git_snapshots: None,
             pending_features: parking_lot::Mutex::new(Vec::new()),
         }
     }
@@ -866,6 +943,297 @@ impl Voice {
     /// Enable/disable overflow promotion ([context] promote).
     pub fn set_context_promote(&mut self, promote: bool) {
         self.context_promote = promote;
+    }
+
+    /// Enable/disable the model-facing resource meter (`[context] model_meter`).
+    pub fn set_model_meter(&mut self, enabled: bool) {
+        self.model_meter = enabled;
+    }
+
+    /// Enable/disable the model-facing `context` hand (`[context] model_edit`).
+    pub fn set_model_edit(&mut self, enabled: bool) {
+        self.model_edit = enabled;
+        self.specs_cache.lock().take();
+    }
+
+    /// Set MCP server names announced for CLI-mode discovery
+    /// (`[tools.mcp] discovery = "cli"`).
+    pub fn set_cli_mcp_servers(&mut self, names: Vec<String>) {
+        self.cli_mcp_servers = names;
+    }
+
+    /// Tell the voice how many leading `history` entries are already
+    /// persisted in the strand (`state.record_ids.len()`).
+    pub fn set_persisted_len(&mut self, len: usize) {
+        self.persisted_len = len;
+    }
+
+    /// Drain append-only strand context edits committed during the turn.
+    pub fn take_strand_edits(&mut self) -> Vec<(usize, Option<String>)> {
+        std::mem::take(&mut self.pending_strand_edits)
+    }
+
+    /// Reset per-strand meter state (when clearing or attaching a strand).
+    pub fn reset_meter(&mut self) {
+        self.meter_steps = 0;
+        self.meter_started = std::time::Instant::now();
+        self.meter_trailers.clear();
+    }
+
+    /// Remove all image attachments from `history` (user messages and
+    /// tool results), replacing each removal with a short note so the
+    /// model knows why the image vanished. Returns the number of images
+    /// removed.
+    pub fn strip_history_images(&mut self) -> usize {
+        let mut removed = 0usize;
+        for msg in &mut self.history {
+            if !msg.images.is_empty() {
+                removed += msg.images.len();
+                msg.images.clear();
+                if !msg.content.is_empty() {
+                    msg.content.push('\n');
+                }
+                msg.content
+                    .push_str("[attached image removed after provider rejection]");
+            }
+            for res in &mut msg.results {
+                if !res.images.is_empty() {
+                    removed += res.images.len();
+                    res.images.clear();
+                    if !res.content.is_empty() {
+                        res.content.push('\n');
+                    }
+                    res.content
+                        .push_str("[attached image removed after provider rejection]");
+                }
+            }
+        }
+        removed
+    }
+
+    /// Clear `thinking` blocks across `history` (used when a provider
+    /// rejects reasoning blocks produced by an earlier model). Returns
+    /// how many blocks were stripped.
+    pub fn strip_history_thinking(&mut self) -> usize {
+        let mut removed = 0usize;
+        for msg in &mut self.history {
+            if msg.thinking.take().is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    /// Repair unpaired tool-call / tool-result history in place:
+    /// - Any `Assistant` message carrying tool calls without matching
+    ///   results in the immediately following `Tool` message gets
+    ///   synthetic error results inserted.
+    /// - Any `Tool` result whose `call_id` does not match an
+    ///   immediately preceding `Assistant` tool call is dropped.
+    ///
+    /// Returns the number of calls/results repaired.
+    pub fn repair_unpaired_tool_calls(&mut self) -> usize {
+        let mut fixed = 0usize;
+        let mut out: Vec<TurnMessage> = Vec::with_capacity(self.history.len());
+        let mut i = 0usize;
+        while i < self.history.len() {
+            let msg = self.history[i].clone();
+            match msg.role {
+                TurnRole::Assistant if !msg.calls.is_empty() => {
+                    let call_ids: Vec<String> = msg.calls.iter().map(|c| c.id.clone()).collect();
+                    out.push(msg);
+                    if i + 1 < self.history.len() && self.history[i + 1].role == TurnRole::Tool {
+                        i += 1;
+                        let mut tool_msg = self.history[i].clone();
+                        let before = tool_msg.results.len();
+                        tool_msg
+                            .results
+                            .retain(|r| call_ids.iter().any(|id| id == &r.call_id));
+                        fixed += before - tool_msg.results.len();
+                        for cid in &call_ids {
+                            if !tool_msg.results.iter().any(|r| &r.call_id == cid) {
+                                tool_msg.results.push(ToolResult {
+                                    call_id: cid.clone(),
+                                    content: "[tool call had no recorded result; re-run if needed]"
+                                        .to_string(),
+                                    is_error: true,
+                                    images: Vec::new(),
+                                });
+                                fixed += 1;
+                            }
+                        }
+                        out.push(tool_msg);
+                    } else {
+                        let synth: Vec<ToolResult> = call_ids
+                            .into_iter()
+                            .map(|cid| ToolResult {
+                                call_id: cid,
+                                content: "[tool call had no recorded result; re-run if needed]"
+                                    .to_string(),
+                                is_error: true,
+                                images: Vec::new(),
+                            })
+                            .collect();
+                        fixed += synth.len();
+                        out.push(TurnMessage::tool(synth));
+                    }
+                }
+                TurnRole::Tool => {
+                    // Orphan Tool message not immediately preceded by Assistant calls.
+                    fixed += msg.results.len().max(1);
+                }
+                _ => out.push(msg),
+            }
+            i += 1;
+        }
+        if fixed > 0 {
+            self.history = out;
+            self.meter_trailers.clear();
+        }
+        fixed
+    }
+
+    /// Publish a read-only view of `history[..editable_len]` into the
+    /// shared `ContextSlot` before executing a tool step.
+    fn publish_context_snapshot(&self, editable_len: usize) {
+        let ratio = if self.ratio > 0.0 { self.ratio } else { 4.0 };
+        let mut slot = self.tables.context.lock();
+        slot.pending.clear();
+        slot.entries = self
+            .history
+            .iter()
+            .take(editable_len)
+            .enumerate()
+            .map(|(index, msg)| {
+                let role = match msg.role {
+                    TurnRole::User => "user",
+                    TurnRole::Assistant => "assistant",
+                    TurnRole::Tool => "tool",
+                };
+                let preview_src = if !msg.content.trim().is_empty() {
+                    msg.content.clone()
+                } else if !msg.calls.is_empty() {
+                    let names: Vec<&str> = msg.calls.iter().map(|c| c.tool.as_str()).collect();
+                    format!("(calls: {})", names.join(", "))
+                } else if !msg.results.is_empty() {
+                    let first = msg
+                        .results
+                        .first()
+                        .map(|r| r.content.as_str())
+                        .unwrap_or("");
+                    format!("({} result(s)) {first}", msg.results.len())
+                } else {
+                    "(empty)".to_string()
+                };
+                let summary: String = preview_src
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(100)
+                    .collect();
+                crate::hands::context::ContextEntryView {
+                    index,
+                    role,
+                    tokens: message_tokens(msg, ratio),
+                    has_calls: !msg.calls.is_empty(),
+                    has_results: !msg.results.is_empty(),
+                    summary,
+                }
+            })
+            .collect();
+    }
+
+    /// Apply queued `ContextOp`s from the model's `context` tool calls.
+    /// Snapshots state first for automatic rollback if the next provider
+    /// call rejects the edited history, and records append-only strand
+    /// edits for any affected indices `< self.persisted_len`.
+    fn apply_model_context_ops(
+        &mut self,
+        ops: Vec<crate::hands::context::ContextOp>,
+        editable_len: usize,
+    ) -> Option<String> {
+        use crate::hands::context::ContextOp;
+        let ratio = if self.ratio > 0.0 { self.ratio } else { 4.0 };
+        let tokens_before: u64 = self.history.iter().map(|m| message_tokens(m, ratio)).sum();
+        self.context_edit_backup = Some(ContextEditBackup {
+            history: self.history.clone(),
+            meter_trailers: self.meter_trailers.clone(),
+            persisted_len: self.persisted_len,
+            strand_edits_len: self.pending_strand_edits.len(),
+        });
+
+        let mut dropped: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+        let mut replaced_count = 0usize;
+        // Pass 1: apply replacements against original indices (skipping
+        // out-of-range indices).
+        for op in &ops {
+            if let ContextOp::Replace { index, replacement } = op {
+                if *index < editable_len && *index < self.history.len() {
+                    let msg = &mut self.history[*index];
+                    if msg.role == TurnRole::Tool && !msg.results.is_empty() {
+                        msg.results[0].content = replacement.clone();
+                        for extra in msg.results.iter_mut().skip(1) {
+                            extra.content = "[trimmed]".to_string();
+                        }
+                    } else {
+                        msg.content = replacement.clone();
+                    }
+                    if *index < self.persisted_len {
+                        self.pending_strand_edits
+                            .push((*index, Some(replacement.clone())));
+                    }
+                    replaced_count += 1;
+                }
+            }
+        }
+        // Pass 2: collect all dropped indices and remove in descending
+        // order so indices stay exact for both history and persisted_len.
+        for op in ops {
+            if let ContextOp::Drop(indices) = op {
+                for idx in indices {
+                    if idx < editable_len && idx < self.history.len() {
+                        dropped.insert(idx);
+                    }
+                }
+            }
+        }
+        let dropped_count = dropped.len();
+        for idx in dropped.into_iter().rev() {
+            if idx < self.history.len() {
+                if idx < self.persisted_len {
+                    self.pending_strand_edits.push((idx, None));
+                    self.persisted_len -= 1;
+                }
+                self.remove_history_at(idx);
+            }
+        }
+        if dropped_count == 0 && replaced_count == 0 {
+            self.context_edit_backup = None;
+            return None;
+        }
+        let tokens_after: u64 = self.history.iter().map(|m| message_tokens(m, ratio)).sum();
+        let saved = tokens_before.saturating_sub(tokens_after);
+        Some(format!(
+            "context: model edited working memory ({dropped_count} dropped, {replaced_count} replaced, ~{} freed)",
+            format_compact_tokens(saved)
+        ))
+    }
+
+    /// Remove one history entry and keep `meter_trailers` index-aligned.
+    pub fn remove_history_at(&mut self, idx: usize) {
+        if idx < self.history.len() {
+            self.history.remove(idx);
+            self.meter_trailers = self
+                .meter_trailers
+                .drain()
+                .filter_map(|(k, v)| match k.cmp(&idx) {
+                    std::cmp::Ordering::Less => Some((k, v)),
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some((k - 1, v)),
+                })
+                .collect();
+        }
     }
 
     /// Whether an active digest summary rides the system prompt.
@@ -2210,6 +2578,12 @@ impl Voice {
         let kept_from = cut.min(self.history.len());
         let kept_tokens: u64 = sizes.get(kept_from..).map(|s| s.iter().sum()).unwrap_or(0);
         self.history.drain(..kept_from);
+        self.persisted_len = self.persisted_len.saturating_sub(kept_from);
+        self.meter_trailers = self
+            .meter_trailers
+            .drain()
+            .filter_map(|(idx, line)| idx.checked_sub(kept_from).map(|new_idx| (new_idx, line)))
+            .collect();
         self.digest = Some(summary.clone());
         self.digest_revision += 1;
         self.last_digest = Some((summary, kept_from));
@@ -2365,7 +2739,18 @@ impl Voice {
     /// Messages as sent on the wire: the conversation (the digest rides
     /// in the system prompt as authoritative memory).
     fn speak_messages(&self) -> Vec<TurnMessage> {
-        self.history.clone()
+        let mut msgs = self.history.clone();
+        for (&idx, line) in &self.meter_trailers {
+            if let Some(msg) = msgs.get_mut(idx) {
+                if msg.role == TurnRole::User {
+                    if !msg.content.is_empty() {
+                        msg.content.push('\n');
+                    }
+                    msg.content.push_str(line);
+                }
+            }
+        }
+        msgs
     }
 
     /// Estimated context usage per component (/context). History
@@ -2439,7 +2824,10 @@ impl Voice {
         let specs: Vec<ToolSpec> = self
             .hands
             .iter()
-            .filter(|h| features.tool_visible(&h.def().name))
+            .filter(|h| {
+                let name = h.def().name;
+                (name != "context" || self.model_edit) && features.tool_visible(&name)
+            })
             .filter(|h| {
                 self.turn_tools
                     .as_ref()
@@ -2499,6 +2887,7 @@ impl Voice {
         let prompt_len = prompt.len();
         self.history
             .push(TurnMessage::user_with_images(prompt, images));
+        let user_msg_idx = self.history.len().saturating_sub(1);
         let mut parsed = match parse_selector(model_selector) {
             Ok(p) => p,
             Err(e) => {
@@ -2553,8 +2942,34 @@ impl Voice {
         };
         let mut token = resolve_request_token(&dialect, &model_id);
         let mut window = dialect.context as u64;
+        if self.model_meter && self.last_context > 0 {
+            let line = format_model_meter(
+                self.meter_steps,
+                self.last_context,
+                window,
+                0,
+                0,
+                dialect.priced.then_some(guards.session_spend),
+                self.meter_started.elapsed(),
+            );
+            self.meter_trailers.insert(user_msg_idx, line);
+        }
         let mut fallback_cursor: usize = 0;
         let mut fallback_hops: usize = 0;
+        // Optional per-turn git-alternates snapshot runs asynchronously on
+        // the blocking pool so the first model request starts immediately;
+        // only tool execution awaits this gate.
+        let mut turn_snapshot_gate: Option<tokio::sync::oneshot::Receiver<()>> =
+            self.git_snapshots.as_ref().and_then(|slot| {
+                if slot.lock().is_enabled() {
+                    Some(crate::hands::git_snapshots::spawn_turn_checkpoint(
+                        slot.clone(),
+                        format!("ka pre-turn step {}", self.meter_steps + 1),
+                    ))
+                } else {
+                    None
+                }
+            });
 
         let est_in = (prompt_len as f64 / ratio as f64).ceil() as u64;
         events
@@ -2726,12 +3141,37 @@ impl Voice {
                 ));
             }
         }
+        if !self.cli_mcp_servers.is_empty() {
+            let enabled: Vec<&str> = {
+                let features = self.features.read();
+                self.cli_mcp_servers
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|name| features.server_enabled(name))
+                    .collect()
+            };
+            if !enabled.is_empty() {
+                system.push_str(
+                    "\nConfigured MCP servers (reached via bash; zero tool schemas loaded until queried):\n\
+                     Use `ka mcp tools <server>` to list tools, `ka mcp tools <server> <tool>` for one tool's schema, \
+                     and `ka mcp call <server> <tool> '<json>'` to call it.\n",
+                );
+                for name in enabled {
+                    system.push_str(&format!("- {name}\n"));
+                }
+            }
+        }
         let identity = self.load_identity(events).await;
+        let visible_specs = self.specs();
+        let todo_visible = visible_specs.iter().any(|s| s.name == "todo");
+        let context_visible = visible_specs.iter().any(|s| s.name == "context");
         system.push_str(&core_instructions(
             &snap.summary(),
             self.mode,
             &self.hand_ctx.cwd,
             identity.as_deref(),
+            todo_visible,
+            context_visible,
         ));
         if let Some(d) = &self.digest {
             system.push_str(&format!(
@@ -2760,6 +3200,11 @@ impl Voice {
         let mut final_stop = Stop::Done;
         let mut steps = 0u32;
         let mut overflow_retried = false;
+        let mut image_strip_retried = false;
+        let mut thinking_strip_retried = false;
+        let mut pair_repair_retried = false;
+        let mut empty_retries: u32 = 0;
+        let mut refused = false;
         let mut retry_attempt: usize = 0;
 
         // native server-search injection needs the dialect flag AND the
@@ -2875,6 +3320,9 @@ impl Voice {
                                 step_calls.push(call);
                             }
                             StreamEvent::Finished { stop, usage } => {
+                                // Provider accepted the current history: commit any pending context edit.
+                                self.context_edit_backup = None;
+                                self.meter_steps += 1;
                                 usage_total.input += usage.input;
                                 usage_total.output += usage.output;
                                 usage_total.cache_read += usage.cache_read;
@@ -2976,6 +3424,41 @@ impl Voice {
             }
 
             if let Some((class, message, retryable)) = step_failed {
+                // Safety-classifier refusals stop the turn immediately:
+                // discard partial text, never retry, never failover.
+                if class == ErrorClass::Protocol && is_classifier_refusal(&message) {
+                    refused = true;
+                    assistant_text.clear();
+                    closing_thinking.clear();
+                    events
+                        .send(Event::Error {
+                            class,
+                            retryable: false,
+                            message,
+                        })
+                        .await
+                        .ok();
+                    break 'outer;
+                }
+                // Automatic rollback if the provider rejected a model-edited
+                // context on the immediately following request.
+                if class == ErrorClass::Protocol {
+                    if let Some(backup) = self.context_edit_backup.take() {
+                        self.history = backup.history;
+                        self.meter_trailers = backup.meter_trailers;
+                        self.persisted_len = backup.persisted_len;
+                        self.pending_strand_edits.truncate(backup.strand_edits_len);
+                        events
+                            .send(Event::Note {
+                                message:
+                                    "provider rejected edited context — restored previous context"
+                                        .to_string(),
+                            })
+                            .await
+                            .ok();
+                        continue 'outer;
+                    }
+                }
                 // Overflow → promote to a bigger sibling (once per
                 // strand, before digesting), else digest-and-retry once.
                 if class == ErrorClass::Overflow && !overflow_retried {
@@ -3022,6 +3505,64 @@ impl Voice {
                         .await
                     {
                         self.apply_digest(summary, self.ratio);
+                        continue 'outer;
+                    }
+                }
+                // Self-healing protocol recoveries: each fires at most
+                // once per turn when the provider rejects specific
+                // history artifacts (unpaired tool calls, bad images,
+                // or foreign encrypted reasoning blocks).
+                if class == ErrorClass::Protocol
+                    && !pair_repair_retried
+                    && is_unpaired_tool_rejection(&message)
+                {
+                    let repaired = self.repair_unpaired_tool_calls();
+                    if repaired > 0 {
+                        pair_repair_retried = true;
+                        events
+                            .send(Event::Note {
+                                message: format!(
+                                    "repaired {repaired} unpaired tool record(s) — retrying"
+                                ),
+                            })
+                            .await
+                            .ok();
+                        continue 'outer;
+                    }
+                }
+                if class == ErrorClass::Protocol
+                    && !image_strip_retried
+                    && is_image_rejection(&message)
+                {
+                    let stripped = self.strip_history_images();
+                    if stripped > 0 {
+                        image_strip_retried = true;
+                        events
+                            .send(Event::Note {
+                                message: format!(
+                                    "removed {stripped} rejected image attachment(s) — retrying"
+                                ),
+                            })
+                            .await
+                            .ok();
+                        continue 'outer;
+                    }
+                }
+                if class == ErrorClass::Protocol
+                    && !thinking_strip_retried
+                    && is_reasoning_rejection(&message)
+                {
+                    let stripped = self.strip_history_thinking();
+                    if stripped > 0 {
+                        thinking_strip_retried = true;
+                        events
+                            .send(Event::Note {
+                                message: format!(
+                                    "stripped {stripped} incompatible reasoning block(s) — retrying"
+                                ),
+                            })
+                            .await
+                            .ok();
                         continue 'outer;
                     }
                 }
@@ -3116,6 +3657,19 @@ impl Voice {
                 break 'outer;
             }
 
+            if steps == 0
+                && step_calls.is_empty()
+                && step_text.trim().is_empty()
+                && step_thought.trim().is_empty()
+                && final_stop == Stop::Done
+                && empty_retries < 2
+            {
+                empty_retries += 1;
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue 'outer;
+            }
+            empty_retries = 0;
+
             if step_calls.is_empty() || steps >= self.max_steps {
                 closing_thinking = std::mem::take(&mut step_thought);
                 break 'outer;
@@ -3126,6 +3680,12 @@ impl Voice {
             // approved calls run concurrently and results are reassembled
             // in original call order.
             let step_thinking = (!step_thought.trim().is_empty()).then(|| step_thought.clone());
+            // Publish editable snapshot (everything before this step's
+            // in-flight assistant call) for the `context` hand.
+            let editable_len = self.history.len();
+            if self.model_edit {
+                self.publish_context_snapshot(editable_len);
+            }
             self.history.push(TurnMessage {
                 role: TurnRole::Assistant,
                 content: step_text.clone(),
@@ -3150,6 +3710,11 @@ impl Voice {
             }
             let mut aborted = false;
             if !approved.is_empty() {
+                // Ensure any in-flight async pre-turn git snapshot finishes
+                // before the first mutating/exec tool touches the workspace.
+                if let Some(gate) = turn_snapshot_gate.take() {
+                    let _ = gate.await;
+                }
                 let mut in_flight = tokio::task::JoinSet::new();
                 let mut task_idx: HashMap<tokio::task::Id, Vec<usize>> = HashMap::new();
                 // the hook table moves into an Arc once per step: each
@@ -3391,7 +3956,7 @@ impl Voice {
                     *slot = Some(output);
                 }
             }
-            let results: Vec<ToolResult> = slots
+            let mut results: Vec<ToolResult> = slots
                 .into_iter()
                 .zip(step_calls.iter())
                 .map(|(slot, call)| {
@@ -3404,7 +3969,36 @@ impl Voice {
                     }
                 })
                 .collect();
+            if self.model_meter && !aborted {
+                if let Some(last) = results.last_mut() {
+                    let running_cost = dialect
+                        .priced
+                        .then(|| guards.session_spend + cost_of(&usage_total, price));
+                    let meter = format_model_meter(
+                        self.meter_steps,
+                        self.last_context,
+                        window,
+                        usage_total.cache_read,
+                        usage_total.input,
+                        running_cost,
+                        self.meter_started.elapsed(),
+                    );
+                    if !last.content.is_empty() {
+                        last.content.push('\n');
+                    }
+                    last.content.push_str(&meter);
+                }
+            }
             self.history.push(TurnMessage::tool(results));
+            if self.model_edit && !aborted {
+                let pending_ops = std::mem::take(&mut self.tables.context.lock().pending);
+                if !pending_ops.is_empty() {
+                    let summary = self.apply_model_context_ops(pending_ops, editable_len);
+                    if let Some(msg) = summary {
+                        events.send(Event::Note { message: msg }).await.ok();
+                    }
+                }
+            }
             steps += 1;
             if aborted {
                 events
@@ -3456,7 +4050,7 @@ impl Voice {
             0.0
         };
 
-        if final_stop != Stop::Aborted {
+        if final_stop != Stop::Aborted && !refused {
             let thinking = (!closing_thinking.trim().is_empty())
                 .then(|| std::mem::take(&mut closing_thinking));
             self.history.push(TurnMessage {
@@ -3502,6 +4096,17 @@ impl Voice {
     /// (0 matches; ambiguous multi-match without replace_all) skip the
     /// preview silently — the tool run reports authoritatively.
     fn ask_detail(&self, call: &ToolCall) -> Option<String> {
+        if call.tool == "bash" {
+            let desc = call.arguments.get("description")?.as_str()?;
+            let clean: String = desc
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(160)
+                .collect();
+            return (!clean.is_empty()).then_some(clean);
+        }
         if call.tool != "edit" && call.tool != "write" {
             return None;
         }
@@ -3566,6 +4171,13 @@ impl Voice {
             self.surface_decided(call, &output, events).await;
             return Err(output);
         };
+        if call.tool == "context" && !self.model_edit {
+            let output = ToolOutput::err(
+                "context is disabled ([context] model_edit = false); enable it in config or use posture = \"minimal\"",
+            );
+            self.surface_decided(call, &output, events).await;
+            return Err(output);
+        }
         // session feature toggles: specs() already hid these; this guard
         // rejects strays (a stale step, a hallucinated name) by naming
         // the toggle so the model stops reaching for the tool
@@ -4439,6 +5051,8 @@ fn core_instructions(
     mode: ka_protocol::Mode,
     cwd: &std::path::Path,
     identity: Option<&str>,
+    todo_visible: bool,
+    context_visible: bool,
 ) -> String {
     let mut s = String::new();
     match identity.map(str::trim).filter(|i| !i.is_empty()) {
@@ -4449,11 +5063,19 @@ fn core_instructions(
             "\nYou are ka, a precise coding agent. {snap_summary}. Use the provided tools to inspect and modify the repository; prefer read before edit.",
         )),
     }
-    s.push_str(
-        "\nMaintain your plan with the todo tool: on multi-step tasks keep the todo list \
+    if todo_visible {
+        s.push_str(
+            "\nMaintain your plan with the todo tool: on multi-step tasks keep the todo list \
 current — one item per step, mark items done as you finish them (each call replaces the \
 whole list).",
-    );
+        );
+    }
+    if context_visible {
+        s.push_str(
+            "\nYou can inspect, shorten, or drop stale messages from your own context with the \
+context tool.",
+        );
+    }
     if mode == ka_protocol::Mode::Readonly {
         // absolute, root-anchored: a session launched from a
         // subdirectory must draft into the one project plans dir the
@@ -5526,6 +6148,97 @@ async fn wait_or_cancel(
     }
 }
 
+/// Detect provider safety-classifier refusal errors.
+fn is_classifier_refusal(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("safety classifier refused")
+        || lower.contains("content_policy_violation")
+        || lower.contains("content_filter")
+}
+
+/// Detect provider rejections caused by an invalid or unsupported image attachment.
+fn is_image_rejection(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("invalid_image")
+        || lower.contains("invalid image")
+        || lower.contains("image_url")
+        || lower.contains("could not process image")
+        || (lower.contains("image") && (lower.contains("unsupported") || lower.contains("decode")))
+        || lower.contains("vision")
+        || lower.contains("multimodal")
+}
+
+/// Detect provider rejections caused by foreign/encrypted reasoning or thinking blocks.
+fn is_reasoning_rejection(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("thinking")
+        || lower.contains("reasoning")
+        || lower.contains("signature")
+        || lower.contains("encrypted")
+        || lower.contains("thought")
+}
+
+/// Detect provider rejections caused by unpaired tool_use / tool_result blocks.
+fn is_unpaired_tool_rejection(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("tool_use") && lower.contains("tool_result")
+        || lower.contains("no tool output found")
+        || lower.contains("no tool call found")
+        || lower.contains("must be followed by tool messages")
+        || lower.contains("number of function response parts")
+        || lower.contains("not the same number of function calls and responses")
+}
+
+/// Format a compact token count (`850`, `42.1k`, `1.05M`).
+fn format_compact_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+/// Format the one-line model-facing resource meter (`[context] model_meter`).
+pub(crate) fn format_model_meter(
+    step: u64,
+    used: u64,
+    window: u64,
+    cache_read: u64,
+    input: u64,
+    cost_usd: Option<f64>,
+    elapsed: Duration,
+) -> String {
+    let mut parts = Vec::with_capacity(5);
+    parts.push(format!("[ka] step {step}"));
+    if let Some(pct) = used.saturating_mul(100).checked_div(window) {
+        parts.push(format!(
+            "ctx {}/{} ({pct}%)",
+            format_compact_tokens(used),
+            format_compact_tokens(window)
+        ));
+    } else {
+        parts.push(format!("ctx {}", format_compact_tokens(used)));
+    }
+    let total_in = input.saturating_add(cache_read);
+    if cache_read > 0 {
+        if let Some(hit) = cache_read.saturating_mul(100).checked_div(total_in) {
+            parts.push(format!("cache {hit}%"));
+        }
+    }
+    if let Some(c) = cost_usd {
+        parts.push(format!("${c:.2}"));
+    }
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        parts.push(format!("{secs}s"));
+    } else {
+        parts.push(format!("{:.1}m", elapsed.as_secs_f64() / 60.0));
+    }
+    parts.join(" | ")
+}
+
 /// Short argument summary for [`Event::CallStarted`] transcript headers:
 /// bash → the command flattened to one line (≤48 cols), file tools → the
 /// path's last segment (≤32), searches → the pattern (≤32), anything
@@ -5533,7 +6246,9 @@ async fn wait_or_cancel(
 pub(crate) fn call_detail(tool: &str, arguments: &serde_json::Value) -> String {
     let str_arg = |key: &str| arguments.get(key).and_then(serde_json::Value::as_str);
     match tool {
-        "bash" => str_arg("command")
+        "bash" => str_arg("description")
+            .filter(|d| !d.trim().is_empty())
+            .or_else(|| str_arg("command"))
             .map(|cmd| {
                 cmd.split_whitespace()
                     .collect::<Vec<_>>()
@@ -5676,6 +6391,8 @@ mod tests {
                 mode,
                 std::path::Path::new("/tmp"),
                 None,
+                true,
+                true,
             );
             let n = core.chars().count();
             assert!(
@@ -5693,6 +6410,8 @@ mod tests {
             ka_protocol::Mode::Ask,
             std::path::Path::new("/tmp"),
             Some(identity),
+            true,
+            false,
         );
         assert!(with.contains(identity), "identity text rides the core");
         assert!(
@@ -5713,6 +6432,8 @@ mod tests {
             ka_protocol::Mode::Ask,
             std::path::Path::new("/tmp"),
             None,
+            true,
+            false,
         );
         assert!(without.contains("You are ka, a precise coding agent."));
         assert!(
@@ -5725,8 +6446,36 @@ mod tests {
             ka_protocol::Mode::Ask,
             std::path::Path::new("/tmp"),
             Some("  \n"),
+            true,
+            false,
         );
         assert_eq!(blank, without, "empty identity = default identity");
+        // when todo is hidden/disabled, its prompt discipline drops cleanly
+        let no_todo = super::core_instructions(
+            "(git: main, clean)",
+            ka_protocol::Mode::Ask,
+            std::path::Path::new("/tmp"),
+            None,
+            false,
+            false,
+        );
+        assert!(
+            !no_todo.contains("todo tool"),
+            "hidden todo must not emit todo instructions: {no_todo}"
+        );
+        // when context hand is visible, its brief descriptive line appears
+        let with_ctx = super::core_instructions(
+            "(git: main, clean)",
+            ka_protocol::Mode::Ask,
+            std::path::Path::new("/tmp"),
+            None,
+            false,
+            true,
+        );
+        assert!(
+            with_ctx.contains("context tool"),
+            "visible context hand emits guidance: {with_ctx}"
+        );
     }
 
     /// A speaker that records the system prompt of its one and only
@@ -6022,6 +6771,18 @@ mod tests {
         // everything else: empty
         assert_eq!(call_detail("todo", &json!({"items": []})), "");
         assert_eq!(call_detail("bash", &json!({})), "");
+        // bash.description wins over raw command when non-empty; blank falls back
+        assert_eq!(
+            call_detail(
+                "bash",
+                &json!({"command": "cargo test --workspace", "description": "Run the test suite"})
+            ),
+            "Run the test suite"
+        );
+        assert_eq!(
+            call_detail("bash", &json!({"command": "ls -la", "description": "   "})),
+            "ls -la"
+        );
     }
     #[test]
     fn cost_of_computes_from_price() {
@@ -6104,6 +6865,7 @@ mod tests {
         ) -> SpeakFuture<'a> {
             Box::pin(async move {
                 self.seen.lock().push(req.session_id.clone());
+                out.send(StreamEvent::Text("ok".into())).await.ok();
                 out.send(StreamEvent::Finished {
                     stop: Stop::Done,
                     usage: ka_protocol::Usage::default(),
@@ -9683,6 +10445,608 @@ mod tests {
         assert!(
             matches!(gate, Gate::Deny { .. }),
             "plan mode denies; protected must not downgrade to ask: {gate:?}"
+        );
+    }
+
+    #[test]
+    fn format_model_meter_renders_compact_metrics() {
+        let full = super::format_model_meter(
+            3,
+            42_100,
+            200_000,
+            84_000,
+            16_000,
+            Some(0.18),
+            std::time::Duration::from_secs(90),
+        );
+        assert_eq!(
+            full,
+            "[ka] step 3 | ctx 42.1k/200.0k (21%) | cache 84% | $0.18 | 1.5m"
+        );
+        // unpriced, unknown window, zero cache, sub-minute elapsed
+        let bare =
+            super::format_model_meter(1, 850, 0, 0, 850, None, std::time::Duration::from_secs(12));
+        assert_eq!(bare, "[ka] step 1 | ctx 850 | 12s");
+    }
+
+    #[tokio::test]
+    async fn model_meter_appends_to_tool_result_and_followup_turn_without_mutating_user_history() {
+        use ka_dialect::speaker::{SpeakRequest, StreamEvent, ToolCall};
+        use ka_protocol::Usage;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let seen: std::sync::Arc<parking_lot::Mutex<Vec<Vec<TurnMessage>>>> =
+            std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_clone = seen.clone();
+        let step_num = std::sync::Arc::new(AtomicUsize::new(0));
+        let step_clone = step_num.clone();
+
+        struct MeterSpeaker {
+            seen: std::sync::Arc<parking_lot::Mutex<Vec<Vec<TurnMessage>>>>,
+            step: std::sync::Arc<AtomicUsize>,
+        }
+        impl Speaker for MeterSpeaker {
+            fn speak<'a>(
+                &'a self,
+                req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> ka_dialect::speaker::SpeakFuture<'a> {
+                self.seen.lock().push(req.messages);
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 0 {
+                        let _ = out
+                            .send(StreamEvent::Call(ToolCall {
+                                id: "c1".into(),
+                                tool: "glob".into(),
+                                arguments: serde_json::json!({"pattern": "*.nonexistent"}),
+                            }))
+                            .await;
+                        let _ = out
+                            .send(StreamEvent::Finished {
+                                stop: Stop::Done,
+                                usage: Usage {
+                                    input: 1_000,
+                                    output: 200,
+                                    cache_read: 4_000,
+                                    cache_write: 0,
+                                    cost: 0.0,
+                                },
+                            })
+                            .await;
+                    } else {
+                        let _ = out.send(StreamEvent::Text("done".into())).await;
+                        let _ = out
+                            .send(StreamEvent::Finished {
+                                stop: Stop::Done,
+                                usage: Usage {
+                                    input: 2_000,
+                                    output: 100,
+                                    cache_read: 8_000,
+                                    cache_write: 0,
+                                    cost: 0.0,
+                                },
+                            })
+                            .await;
+                    }
+                })
+            }
+        }
+
+        let catalog = Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 100000\n",
+        )
+        .unwrap();
+        let mut voice = Voice::new(catalog, std::env::temp_dir(), ka_protocol::Mode::Allow, 5)
+            .with_speaker(
+                Wire::OpenaiChat,
+                std::sync::Arc::new(MeterSpeaker {
+                    seen: seen_clone,
+                    step: step_clone,
+                }),
+            );
+        voice.set_model_meter(true);
+
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (evt_tx, _evt_rx) = mpsc::channel(64);
+        let mut steers = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut guards = GuardRuntime::default();
+
+        // Turn 1: triggers tool call + second request carrying meter on tool result
+        let _ = voice
+            .turn(
+                "test/m",
+                "first prompt".into(),
+                &mut cmd_rx,
+                &evt_tx,
+                &mut steers,
+                &mut queue,
+                &mut guards,
+                None,
+                Vec::new(),
+            )
+            .await;
+        // Turn 2: follow-up user prompt receives meter in SpeakRequest without polluting voice.history
+        let _ = voice
+            .turn(
+                "test/m",
+                "second prompt".into(),
+                &mut cmd_rx,
+                &evt_tx,
+                &mut steers,
+                &mut queue,
+                &mut guards,
+                None,
+                Vec::new(),
+            )
+            .await;
+
+        let reqs = seen.lock();
+        assert_eq!(reqs.len(), 3, "two steps in turn 1 + one step in turn 2");
+        let tool_msg = reqs[1]
+            .iter()
+            .find(|m| m.role == TurnRole::Tool)
+            .expect("tool result in step 2");
+        assert!(
+            tool_msg.results[0].content.contains("[ka] step 1 | ctx "),
+            "tool result carries model meter: {}",
+            tool_msg.results[0].content
+        );
+        let followup_sent = reqs[2].last().expect("follow-up user msg sent");
+        assert!(
+            followup_sent.content.contains("[ka] step 2 | ctx "),
+            "follow-up user message carries meter on the wire: {}",
+            followup_sent.content
+        );
+        let followup_stored = voice
+            .history
+            .iter()
+            .rev()
+            .find(|m| m.role == TurnRole::User)
+            .expect("stored user msg");
+        assert_eq!(
+            followup_stored.content, "second prompt",
+            "stored strand history must keep verbatim user prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn self_healing_strips_bad_images_thinking_and_repairs_unpaired_calls() {
+        use ka_dialect::speaker::{SpeakRequest, StreamEvent, ToolCall};
+        use ka_protocol::{ErrorClass, ImagePart, Usage};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Poisoned image rejection → strip images + retry succeeds
+        struct ImageRejectOnce {
+            calls: std::sync::Arc<AtomicUsize>,
+        }
+        impl Speaker for ImageRejectOnce {
+            fn speak<'a>(
+                &'a self,
+                req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> ka_dialect::speaker::SpeakFuture<'a> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let has_img = req.messages.iter().any(|m| !m.images.is_empty());
+                Box::pin(async move {
+                    if n == 0 && has_img {
+                        let _ = out
+                            .send(StreamEvent::Failed {
+                                class: ErrorClass::Protocol,
+                                retryable: false,
+                                message: "HTTP 400: invalid_image_format could not decode"
+                                    .to_string(),
+                            })
+                            .await;
+                    } else {
+                        assert!(!has_img, "retry must strip rejected image");
+                        let _ = out.send(StreamEvent::Text("recovered".into())).await;
+                        let _ = out
+                            .send(StreamEvent::Finished {
+                                stop: Stop::Done,
+                                usage: Usage::default(),
+                            })
+                            .await;
+                    }
+                })
+            }
+        }
+
+        let catalog = Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 100000\n",
+        )
+        .unwrap();
+        let img_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut voice = Voice::new(
+            catalog.clone(),
+            std::env::temp_dir(),
+            ka_protocol::Mode::Allow,
+            5,
+        )
+        .with_speaker(
+            Wire::OpenaiChat,
+            std::sync::Arc::new(ImageRejectOnce {
+                calls: img_calls.clone(),
+            }),
+        );
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (evt_tx, _evt_rx) = mpsc::channel(64);
+        let mut steers = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut guards = GuardRuntime::default();
+        let _ = voice
+            .turn(
+                "test/m",
+                "see attached".into(),
+                &mut cmd_rx,
+                &evt_tx,
+                &mut steers,
+                &mut queue,
+                &mut guards,
+                None,
+                vec![ImagePart {
+                    data: "AAAA".into(),
+                    media_type: "image/png".into(),
+                }],
+            )
+            .await;
+        assert_eq!(img_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(voice.last_stop(), Stop::Done);
+
+        // 2. Unpaired tool call repair
+        let mut v2 = Voice::new(
+            catalog.clone(),
+            std::env::temp_dir(),
+            ka_protocol::Mode::Allow,
+            5,
+        );
+        v2.history.push(TurnMessage::user("hi"));
+        v2.history.push(TurnMessage::assistant_with_calls(
+            "",
+            vec![ToolCall {
+                id: "orphan-1".into(),
+                tool: "read".into(),
+                arguments: serde_json::json!({"path": "a.rs"}),
+            }],
+        ));
+        let fixed = v2.repair_unpaired_tool_calls();
+        assert_eq!(fixed, 1);
+        assert_eq!(v2.history.len(), 3);
+        assert_eq!(v2.history[2].role, TurnRole::Tool);
+        assert_eq!(v2.history[2].results[0].call_id, "orphan-1");
+
+        // 3. Thinking strip
+        v2.history[1].thinking = Some("foreign signature".into());
+        assert_eq!(v2.strip_history_thinking(), 1);
+        assert!(v2.history[1].thinking.is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_reply_retries_silently_and_refusal_stops_cleanly() {
+        use ka_dialect::speaker::{SpeakRequest, StreamEvent};
+        use ka_protocol::{ErrorClass, Usage};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Empty reply twice, then valid text on 3rd attempt
+        struct EmptyThenOk {
+            calls: std::sync::Arc<AtomicUsize>,
+        }
+        impl Speaker for EmptyThenOk {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> ka_dialect::speaker::SpeakFuture<'a> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n >= 2 {
+                        let _ = out.send(StreamEvent::Text("finally".into())).await;
+                    }
+                    let _ = out
+                        .send(StreamEvent::Finished {
+                            stop: Stop::Done,
+                            usage: Usage::default(),
+                        })
+                        .await;
+                })
+            }
+        }
+
+        let catalog = Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 100000\n",
+        )
+        .unwrap();
+        let c1 = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut voice = Voice::new(
+            catalog.clone(),
+            std::env::temp_dir(),
+            ka_protocol::Mode::Allow,
+            5,
+        )
+        .with_speaker(
+            Wire::OpenaiChat,
+            std::sync::Arc::new(EmptyThenOk { calls: c1.clone() }),
+        );
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (evt_tx, _evt_rx) = mpsc::channel(64);
+        let mut steers = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut guards = GuardRuntime::default();
+        let _ = voice
+            .turn(
+                "test/m",
+                "hello".into(),
+                &mut cmd_rx,
+                &evt_tx,
+                &mut steers,
+                &mut queue,
+                &mut guards,
+                None,
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(c1.load(Ordering::SeqCst), 3);
+        assert_eq!(voice.history.last().unwrap().content, "finally");
+
+        // Safety refusal: emits Error, never falls back, does NOT push refused partial text
+        struct RefusalSpeaker {
+            calls: std::sync::Arc<AtomicUsize>,
+        }
+        impl Speaker for RefusalSpeaker {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> ka_dialect::speaker::SpeakFuture<'a> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    let _ = out.send(StreamEvent::Text("partial".into())).await;
+                    let _ = out
+                        .send(StreamEvent::Failed {
+                            class: ErrorClass::Protocol,
+                            retryable: false,
+                            message: "safety classifier refused this turn (refusal)".into(),
+                        })
+                        .await;
+                })
+            }
+        }
+        let c2 = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut v_ref = Voice::new(catalog, std::env::temp_dir(), ka_protocol::Mode::Allow, 5)
+            .with_speaker(
+                Wire::OpenaiChat,
+                std::sync::Arc::new(RefusalSpeaker { calls: c2.clone() }),
+            );
+        v_ref.set_fallbacks(vec!["test/m".into()]);
+        let _ = v_ref
+            .turn(
+                "test/m",
+                "prompt".into(),
+                &mut cmd_rx,
+                &evt_tx,
+                &mut steers,
+                &mut queue,
+                &mut guards,
+                None,
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(
+            c2.load(Ordering::SeqCst),
+            1,
+            "refusal must never retry or failover"
+        );
+        assert_eq!(v_ref.last_stop(), Stop::Error);
+        assert_eq!(
+            v_ref.history.len(),
+            1,
+            "refused partial text must not be pushed to history"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_context_hand_drops_pair_records_strand_edits_and_rolls_back_on_reject() {
+        use ka_dialect::speaker::{SpeakRequest, StreamEvent, ToolCall, ToolResult};
+        use ka_protocol::{ErrorClass, Usage};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let catalog = Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 100000\n",
+        )
+        .unwrap();
+
+        // Disabled by default: hidden from specs
+        let voice_off = Voice::new(
+            catalog.clone(),
+            std::env::temp_dir(),
+            ka_protocol::Mode::Allow,
+            5,
+        );
+        assert!(
+            !voice_off
+                .visible_hand_names()
+                .iter()
+                .any(|n| n == "context"),
+            "context hand must stay hidden when model_edit = false"
+        );
+
+        // Enabled: model drops a stale tool result pair; provider accepts on next step
+        struct ContextDropSpeaker {
+            step: std::sync::Arc<AtomicUsize>,
+            seen_lens: std::sync::Arc<parking_lot::Mutex<Vec<usize>>>,
+        }
+        impl Speaker for ContextDropSpeaker {
+            fn speak<'a>(
+                &'a self,
+                req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> ka_dialect::speaker::SpeakFuture<'a> {
+                self.seen_lens.lock().push(req.messages.len());
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 0 {
+                        let _ = out
+                            .send(StreamEvent::Call(ToolCall {
+                                id: "ctx-1".into(),
+                                tool: "context".into(),
+                                arguments: serde_json::json!({"action": "drop", "indices": [2]}),
+                            }))
+                            .await;
+                    } else {
+                        let _ = out.send(StreamEvent::Text("trimmed".into())).await;
+                    }
+                    let _ = out
+                        .send(StreamEvent::Finished {
+                            stop: Stop::Done,
+                            usage: Usage::default(),
+                        })
+                        .await;
+                })
+            }
+        }
+
+        let seen_lens = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut voice = Voice::new(
+            catalog.clone(),
+            std::env::temp_dir(),
+            ka_protocol::Mode::Allow,
+            5,
+        )
+        .with_speaker(
+            Wire::OpenaiChat,
+            std::sync::Arc::new(ContextDropSpeaker {
+                step: std::sync::Arc::new(AtomicUsize::new(0)),
+                seen_lens: seen_lens.clone(),
+            }),
+        );
+        voice.set_model_edit(true);
+        assert!(voice.visible_hand_names().iter().any(|n| n == "context"));
+
+        // Seed 3 already-persisted history entries: [0: user, 1: assistant(call), 2: tool(result)]
+        voice.history.push(TurnMessage::user("old task"));
+        voice.history.push(TurnMessage::assistant_with_calls(
+            "checking",
+            vec![ToolCall {
+                id: "old-c".into(),
+                tool: "read".into(),
+                arguments: serde_json::json!({"path": "big.rs"}),
+            }],
+        ));
+        voice.history.push(TurnMessage::tool(vec![ToolResult {
+            call_id: "old-c".into(),
+            content: "x".repeat(4000),
+            is_error: false,
+            images: Vec::new(),
+        }]));
+        voice.set_persisted_len(3);
+
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (evt_tx, _evt_rx) = mpsc::channel(64);
+        let mut steers = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut guards = GuardRuntime::default();
+        let _ = voice
+            .turn(
+                "test/m",
+                "continue".into(),
+                &mut cmd_rx,
+                &evt_tx,
+                &mut steers,
+                &mut queue,
+                &mut guards,
+                None,
+                Vec::new(),
+            )
+            .await;
+
+        let lens = seen_lens.lock().clone();
+        // Step 0 saw [0, 1, 2, 3(new user)] = 4 messages.
+        // Drop of [1, 2] removes 2 messages while adding [assistant(ctx), tool(ctx)] = net 4 messages!
+        assert_eq!(lens, vec![4, 4]);
+        let strand_edits = voice.take_strand_edits();
+        // Descending drops of persisted indices 2 then 1
+        assert_eq!(strand_edits, vec![(2, None), (1, None)]);
+
+        // Rollback test: provider rejects the edited history once -> restored automatically
+        struct RejectAfterEditSpeaker {
+            step: std::sync::Arc<AtomicUsize>,
+            seen_lens: std::sync::Arc<parking_lot::Mutex<Vec<usize>>>,
+        }
+        impl Speaker for RejectAfterEditSpeaker {
+            fn speak<'a>(
+                &'a self,
+                req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> ka_dialect::speaker::SpeakFuture<'a> {
+                self.seen_lens.lock().push(req.messages.len());
+                let n = self.step.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    if n == 0 {
+                        let _ = out
+                            .send(StreamEvent::Call(ToolCall {
+                                id: "ctx-rb".into(),
+                                tool: "context".into(),
+                                arguments: serde_json::json!({"action": "drop", "indices": [0]}),
+                            }))
+                            .await;
+                        let _ = out
+                            .send(StreamEvent::Finished {
+                                stop: Stop::Done,
+                                usage: Usage::default(),
+                            })
+                            .await;
+                    } else if n == 1 {
+                        let _ = out
+                            .send(StreamEvent::Failed {
+                                class: ErrorClass::Protocol,
+                                retryable: false,
+                                message: "HTTP 400: invalid message order".into(),
+                            })
+                            .await;
+                    } else {
+                        let _ = out.send(StreamEvent::Text("restored ok".into())).await;
+                        let _ = out
+                            .send(StreamEvent::Finished {
+                                stop: Stop::Done,
+                                usage: Usage::default(),
+                            })
+                            .await;
+                    }
+                })
+            }
+        }
+        let rb_lens = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut v_rb = Voice::new(catalog, std::env::temp_dir(), ka_protocol::Mode::Allow, 5)
+            .with_speaker(
+                Wire::OpenaiChat,
+                std::sync::Arc::new(RejectAfterEditSpeaker {
+                    step: std::sync::Arc::new(AtomicUsize::new(0)),
+                    seen_lens: rb_lens.clone(),
+                }),
+            );
+        v_rb.set_model_edit(true);
+        v_rb.history.push(TurnMessage::user("first"));
+        v_rb.set_persisted_len(1);
+        let _ = v_rb
+            .turn(
+                "test/m",
+                "second".into(),
+                &mut cmd_rx,
+                &evt_tx,
+                &mut steers,
+                &mut queue,
+                &mut guards,
+                None,
+                Vec::new(),
+            )
+            .await;
+        // Step 0 saw 2 msgs -> dropped #0 -> Step 1 saw 3 msgs (rejected) -> rolled back -> Step 2 saw 4 msgs!
+        assert_eq!(rb_lens.lock().as_slice(), &[2, 3, 4]);
+        assert_eq!(v_rb.last_stop(), Stop::Done);
+        assert!(
+            v_rb.take_strand_edits().is_empty(),
+            "rolled-back edit must not emit strand Record::ContextEdit"
         );
     }
 }

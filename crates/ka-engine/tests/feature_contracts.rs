@@ -293,6 +293,7 @@ fn registry_core_tools_contract() {
         vec![
             "bash",
             "checkpoint",
+            "context",
             "cron",
             "edit",
             "glob",
@@ -320,6 +321,8 @@ fn registry_core_tools_contract() {
     assert_eq!(by_name("pathfinder").clearance, hands::Clearance::Read);
     assert_eq!(by_name("todo").clearance, hands::Clearance::Read);
     assert!(by_name("todo").read_only, "todo must auto-allow");
+    assert_eq!(by_name("context").clearance, hands::Clearance::Read);
+    assert!(by_name("context").read_only, "context hand must auto-allow");
     assert_eq!(by_name("edit").clearance, hands::Clearance::Write);
     assert_eq!(by_name("write").clearance, hands::Clearance::Write);
     assert_eq!(by_name("bash").clearance, hands::Clearance::Exec);

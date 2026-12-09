@@ -386,7 +386,18 @@ fn history_from_records(
                 // ignored (already retracted or unknown).
                 if let Some(pos) = ka_strand::resolve_context_edit(&ids, target) {
                     match new_content {
-                        Some(text) => out[pos].content = text.clone(),
+                        Some(text) => {
+                            if out[pos].role == ka_dialect::speaker::TurnRole::Tool
+                                && !out[pos].results.is_empty()
+                            {
+                                out[pos].results[0].content = text.clone();
+                                for extra in out[pos].results.iter_mut().skip(1) {
+                                    extra.content = "[trimmed]".to_string();
+                                }
+                            } else {
+                                out[pos].content = text.clone();
+                            }
+                        }
                         None => {
                             out.remove(pos);
                             ids.remove(pos);
@@ -570,6 +581,11 @@ struct EngineState {
     /// (max(15% of window, 16k) of free space). Set from
     /// `[context] autocompact_pct` and the `SetAutoCompact` command.
     autocompact_pct: Option<u64>,
+    /// Skip preemptive threshold compaction (compact only on actual
+    /// provider overflow). Set by `posture = "minimal"` when no
+    /// explicit `autocompact_pct` is configured; cleared by live
+    /// `/autocompact N`.
+    autocompact_overflow_only: bool,
     /// CTX-07: `[context] idle_minutes` — idle-task gate in minutes.
     /// `None` = idle task off.
     idle_minutes: Option<u64>,
@@ -654,6 +670,8 @@ impl From<Config> for EngineState {
     fn from(c: Config) -> Self {
         let mode = c.effective_mode();
         let warming = c.effective_cache_warming() == "idle";
+        let poke_max = c.effective_pokes_max();
+        let autocompact_overflow_only = c.effective_autocompact_overflow_only();
         Self {
             model: c.model,
             effort: c.effort,
@@ -668,7 +686,7 @@ impl From<Config> for EngineState {
             needs_title: false,
             auto_commit: c.git.auto_commit.unwrap_or(false),
             commit_trailers: c.git.trailers,
-            poke_max: c.pokes.max.unwrap_or(3),
+            poke_max,
             history: c.history,
             verify_test: c.verify.test.clone(),
             pokes_used: 0,
@@ -676,6 +694,7 @@ impl From<Config> for EngineState {
             verify_round_done: false,
             shell_context: Vec::new(),
             autocompact_pct: c.context.autocompact_pct,
+            autocompact_overflow_only,
             idle_minutes: c.context.idle_minutes,
             recap_minutes: c.context.recap_minutes,
             idle_compact_pct: c.context.idle_compact_pct,
@@ -725,6 +744,9 @@ struct Ctx {
     /// [tools.mcp] discovery = "lazy": one mcp_call hand instead of a
     /// hand per server tool.
     mcp_lazy: bool,
+    /// [tools.mcp] discovery = "cli": zero-schema CLI mode (no MCP hands
+    /// registered and no servers spawned at startup).
+    mcp_cli: bool,
     /// Background delegate-task registry (/tasks rows).
     agent_tasks: std::sync::Arc<crate::hands::tasks::AgentTaskTable>,
     /// EXT-12: the team member table (`team` hand + /tasks rows). None
@@ -902,8 +924,10 @@ async fn run(
     // filter, admit guard, prompt build, the dynamic hands)
     let disabled_specs = crate::features::parse_specs(&config.features.disable)
         .map_err(|e| -> DynError { format!("[features] disable: {e}").into() })?;
-    let features =
-        crate::features::FeatureToggles::slot_with(disabled_specs, config.features.allow.clone());
+    let features = crate::features::FeatureToggles::slot_with(
+        disabled_specs,
+        config.effective_features_allow(),
+    );
     voice.set_feature_slot(features.clone());
     voice.set_rules(rules);
     voice.set_verify(config.verify.clone());
@@ -939,6 +963,14 @@ async fn run(
     voice.set_routers(&config.virtual_models);
     voice.set_max_image_mb(config.effective_max_image_mb());
     voice.set_context_promote(config.effective_context_promote());
+    voice.set_model_meter(config.effective_model_meter());
+    voice.set_model_edit(config.effective_model_edit());
+    if config.effective_snapshot_mode() == crate::config::SnapshotMode::Git {
+        let slot = std::sync::Arc::new(parking_lot::Mutex::new(
+            crate::hands::git_snapshots::GitSnapshots::open(&cwd),
+        ));
+        voice.set_git_snapshots(Some(slot));
+    }
     // MODEL-03: the pass-through service_tier hint rides every
     // main-line request from here on
     voice.set_service_tier(config.service_tier.clone());
@@ -979,6 +1011,7 @@ async fn run(
         slot.write().catalog = pathfinder_catalog;
     }
     let mcp_lazy = config.effective_mcp_lazy();
+    let mcp_cli = config.effective_mcp_cli();
     let sandbox_cfg = config.sandbox.clone();
     // TOOL-04 code mode: the `[code]` limits ride the hand; resolved
     // now, before the config is consumed by EngineState (cfg-gated)
@@ -1037,6 +1070,7 @@ async fn run(
         monitors: tables.monitors.clone(),
         maintenance: maintenance_rx,
         mcp_lazy,
+        mcp_cli,
         agent_tasks: agent_tasks.clone(),
         teams: None,
         tangential: std::sync::Arc::new(crate::hands::tangential::Tangential::new(
@@ -1169,16 +1203,21 @@ async fn run(
     // Servers disabled by toggle at startup (config or strand) are not
     // spawned — enabling one later spawns it on the spot.
     let mut mcp_summary = Vec::with_capacity(mcp_servers.len());
-    for cfg in &mcp_servers {
-        if !features.read().server_enabled(&cfg.name) {
-            mcp_summary.push(McpSummary {
-                name: cfg.name.clone(),
-                ok: false,
-                tools: 0,
-            });
-            continue;
+    if ctx.mcp_cli {
+        ctx.voice
+            .set_cli_mcp_servers(mcp_servers.iter().map(|s| s.name.clone()).collect());
+    } else {
+        for cfg in &mcp_servers {
+            if !features.read().server_enabled(&cfg.name) {
+                mcp_summary.push(McpSummary {
+                    name: cfg.name.clone(),
+                    ok: false,
+                    tools: 0,
+                });
+                continue;
+            }
+            mcp_summary.push(ensure_mcp_server(&mut ctx, cfg.clone()).await);
         }
-        mcp_summary.push(ensure_mcp_server(&mut ctx, cfg.clone()).await);
     }
     features.write().set_live_mcp(
         ctx.mcp_shared
@@ -2107,7 +2146,7 @@ async fn apply_feature_toggle(ctx: &mut Ctx, spec: &ka_protocol::FeatureSpec, en
 /// Spawn one MCP server on enable (no-op when it's already connected —
 /// it was merely hidden). Disable needs nothing here.
 async fn mcp_toggle(ctx: &mut Ctx, name: &str, enabled: bool) -> Option<String> {
-    if !enabled || ctx.mcp_shared.iter().any(|s| s.name() == name) {
+    if ctx.mcp_cli || !enabled || ctx.mcp_shared.iter().any(|s| s.name() == name) {
         return None;
     }
     let Some(cfg) = ctx.mcp_servers_cfg.iter().find(|c| c.name == name).cloned() else {
@@ -2686,6 +2725,7 @@ async fn handle_command(
                 }
                 Some(p) => {
                     ctx.state.autocompact_pct = Some(p);
+                    ctx.state.autocompact_overflow_only = false;
                     ctx.events
                         .send(Event::Note {
                             message: format!("auto-compact trigger: {p}%"),
@@ -2695,6 +2735,7 @@ async fn handle_command(
                 }
                 None => {
                     ctx.state.autocompact_pct = None;
+                    ctx.state.autocompact_overflow_only = false;
                     ctx.events
                         .send(Event::Note {
                             message: "auto-compact trigger: default".to_string(),
@@ -3418,7 +3459,7 @@ async fn handle_command(
                             )
                         }
                         None => {
-                            ctx.voice.history.remove(idx);
+                            ctx.voice.remove_history_at(idx);
                             ctx.state.record_ids.remove(idx);
                             format!("context edit: {} dropped", target.0)
                         }
@@ -3603,6 +3644,40 @@ async fn handle_command(
             ctx.events.send(Event::Idle).await.ok();
         }
         Command::UndoFile => {
+            // When `[snapshots] mode = "git"` has a turn snapshot for
+            // this strand, undo restores the whole working tree (covering
+            // bash mutations too); otherwise fall back to per-file undo.
+            let git_outcome = ctx.voice.git_snapshot_sink().map(|slot| slot.lock().undo());
+            match git_outcome {
+                Some(Ok(Some(res))) => {
+                    ctx.events
+                        .send(Event::Note {
+                            message: format!(
+                                "↩ restored snapshot {} ({} file(s) restored, {} created file(s) removed)",
+                                crate::checkpoint::short(&res.commit),
+                                res.restored,
+                                res.removed
+                            ),
+                        })
+                        .await
+                        .ok();
+                    ctx.events.send(Event::Idle).await.ok();
+                    return Ok(());
+                }
+                Some(Err(e)) => {
+                    ctx.events
+                        .send(Event::Error {
+                            class: ErrorClass::Protocol,
+                            retryable: false,
+                            message: format!("git undo failed: {e}"),
+                        })
+                        .await
+                        .ok();
+                    ctx.events.send(Event::Idle).await.ok();
+                    return Ok(());
+                }
+                None | Some(Ok(None)) => {}
+            }
             let sink = ctx.voice.snapshot_sink();
             let outcome = sink.lock().undo();
             match outcome {
@@ -3868,6 +3943,9 @@ async fn attach_strand(
         .ok();
     // the snapshot journal follows the active strand (undo is session-scoped)
     voice.snapshot_sink().lock().set_strand(id.clone());
+    if let Some(git_sink) = voice.git_snapshot_sink() {
+        git_sink.lock().set_strand(id.clone());
+    }
     // and so does the per-request session id gateways route by
     // (opencode-go's `x-opencode-session`); nested voices inherit it
     // through the pathfinder slot
@@ -3937,6 +4015,7 @@ async fn attach_strand(
     if title != "(empty)" {
         events.send(Event::Title { title }).await.ok();
     }
+    voice.reset_meter();
     // replay resumed history so surfaces can rebuild the transcript;
     // emit unconditionally — an empty replay tells surfaces to clear
     // (fresh strands via /new rely on this to reset the transcript)
@@ -4950,26 +5029,31 @@ async fn settle_context(
             .await
             .ok();
     }
-    // speculative zone: pressure ≥80% but not yet tripping — fire the
-    // background candidate so the next real digest is instant (always
-    // reserve-based: it is a warm-up, not a trigger)
-    if !voice.context_pressure(window) && voice.context_pressure_frac(window, 80) {
-        voice.start_speculative(state.roles.fast.as_deref());
-    }
-    // CTX-12: the configured percent replaces the reserve rule when
-    // set — digest once the meter reaches `autocompact_pct` of the
-    // window. Unknown window never trips either trigger.
-    let trigger_pct = state.autocompact_pct;
-    let tripped = |v: &Voice| match trigger_pct {
-        Some(pct) => v.used_pct(window) >= pct,
-        None => v.context_pressure(window),
-    };
-    let mut digests = 0;
-    while tripped(voice) && digests < 3 {
-        digests += 1;
-        match run_digest(voice, state, strand, events, None).await {
-            DigestResult::Digested => continue,
-            DigestResult::NoModel => break,
+    // speculative zone + preemptive auto-digest: skipped in
+    // overflow-only mode (e.g. `posture = "minimal"`), where the model
+    // manages its own context and overflow recovery remains the safety net.
+    if !state.autocompact_overflow_only {
+        // speculative zone: pressure ≥80% but not yet tripping — fire the
+        // background candidate so the next real digest is instant (always
+        // reserve-based: it is a warm-up, not a trigger)
+        if !voice.context_pressure(window) && voice.context_pressure_frac(window, 80) {
+            voice.start_speculative(state.roles.fast.as_deref());
+        }
+        // CTX-12: the configured percent replaces the reserve rule when
+        // set — digest once the meter reaches `autocompact_pct` of the
+        // window. Unknown window never trips either trigger.
+        let trigger_pct = state.autocompact_pct;
+        let tripped = |v: &Voice| match trigger_pct {
+            Some(pct) => v.used_pct(window) >= pct,
+            None => v.context_pressure(window),
+        };
+        let mut digests = 0;
+        while tripped(voice) && digests < 3 {
+            digests += 1;
+            match run_digest(voice, state, strand, events, None).await {
+                DigestResult::Digested => continue,
+                DigestResult::NoModel => break,
+            }
         }
     }
     // CTX-05: the goal judge runs on Done settles only, once per turn
@@ -5240,6 +5324,7 @@ async fn dispatch_turn(
                 fut
             }) as crate::voice::PreFinish)
         });
+        voice.set_persisted_len(state.record_ids.len());
         voice
             .turn(
                 &model,
@@ -5650,6 +5735,22 @@ fn persist_delta(
     strand: &mut ka_strand::StrandFile,
     first: Option<ka_strand::Record>,
 ) {
+    // Model-driven context edits committed during the turn land first
+    // as append-only Record::ContextEdit entries so record_ids stay
+    // aligned before any digest or new-message delta is appended.
+    let mut edit_records = Vec::new();
+    for (idx, new_content) in voice.take_strand_edits() {
+        if let Some(target) = state.record_ids.get(idx).cloned() {
+            edit_records.push(ka_strand::Record::ContextEdit {
+                id: ka_strand::new_record_id(),
+                target,
+                new_content: new_content.clone(),
+            });
+            if new_content.is_none() {
+                state.record_ids.remove(idx);
+            }
+        }
+    }
     let digest = voice.take_pending_digest().map(|(summary, kept, _rev)| {
         let kept_from = state
             .record_ids
@@ -5676,6 +5777,7 @@ fn persist_delta(
     }
     let records: Vec<ka_strand::Record> = first
         .into_iter()
+        .chain(edit_records)
         .chain(digest.iter().map(|(record, _)| record.clone()))
         .chain(delta.iter().cloned())
         .collect();

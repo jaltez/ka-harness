@@ -479,9 +479,27 @@ async fn handle_responses_event(
                 }
             }
         }
+        "response.refusal.delta" | "response.refusal.done" => {
+            return Err(WireError {
+                class: ka_protocol::ErrorClass::Protocol,
+                retryable: false,
+                message: "safety classifier refused this turn (refusal)".to_string(),
+            });
+        }
         "response.completed" | "response.incomplete" => {
             *saw_terminal = true;
             let response = &v["response"];
+            if response
+                .pointer("/incomplete_details/reason")
+                .and_then(Value::as_str)
+                == Some("content_filter")
+            {
+                return Err(WireError {
+                    class: ka_protocol::ErrorClass::Protocol,
+                    retryable: false,
+                    message: "safety classifier refused this turn (content_filter)".to_string(),
+                });
+            }
             if evt_type == "response.incomplete" {
                 *stop = Stop::Length;
             }
@@ -637,5 +655,57 @@ mod tests {
         )
         .await;
         assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn responses_refusal_and_content_filter_fail_non_retryable() {
+        let (tx, _rx) = mpsc::channel(8);
+        let mut calls = Vec::new();
+        let mut usage = ka_protocol::Usage::default();
+        let mut stop = Stop::Done;
+        let mut saw_any = false;
+        let mut saw_terminal = false;
+
+        let evt_refusal = SseEvent {
+            data: json!({ "type": "response.refusal.done", "refusal": "declined" }).to_string(),
+        };
+        let Err(err) = handle_responses_event(
+            &evt_refusal,
+            &mut calls,
+            &mut usage,
+            &mut stop,
+            &mut saw_any,
+            &mut saw_terminal,
+            &tx,
+        )
+        .await
+        else {
+            panic!("refusal event must fail");
+        };
+        assert_eq!(err.class, ka_protocol::ErrorClass::Protocol);
+        assert!(!err.retryable);
+
+        let evt_filter = SseEvent {
+            data: json!({
+                "type": "response.incomplete",
+                "response": { "status": "incomplete", "incomplete_details": { "reason": "content_filter" } }
+            })
+            .to_string(),
+        };
+        let Err(err2) = handle_responses_event(
+            &evt_filter,
+            &mut calls,
+            &mut usage,
+            &mut stop,
+            &mut saw_any,
+            &mut saw_terminal,
+            &tx,
+        )
+        .await
+        else {
+            panic!("content_filter incomplete must fail");
+        };
+        assert_eq!(err2.class, ka_protocol::ErrorClass::Protocol);
+        assert!(!err2.retryable);
     }
 }
