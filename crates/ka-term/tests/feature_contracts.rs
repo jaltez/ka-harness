@@ -12,6 +12,12 @@ use ka_term::tui::{
     write_memory_inbox,
 };
 
+/// Two contracts below write real `~/.config/ka/commands` fixtures (the
+/// user-dir scan has no injectable root). Serialize them so one test's
+/// cleanup cannot delete the shared directory between the other's
+/// `create_dir_all` and `write`.
+static USER_COMMANDS_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Every built-in slash command documented in the README parses. A
 /// command removed or renamed without updating this list is a breaking
 /// UX change. (The list is a superset of the README's — it pins every
@@ -654,6 +660,9 @@ fn custom_command_frontmatter_scopes_the_turn() {
     if home.is_empty() {
         return; // nothing to install against
     }
+    let _guard = USER_COMMANDS_DIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // KNOWN COUPLING: the user-commands scan reads the real
     // ~/.config/ka (no injectable root at the tui.rs source); the
     // fixture uses a distinctive stem and removes both file and dir
@@ -1710,6 +1719,9 @@ fn ext08_side_and_shell_commands_dispatch() {
     assert_eq!(body, "Ask about $ARGUMENTS");
 
     let home = std::env::var("HOME").expect("HOME set");
+    let _guard = USER_COMMANDS_DIR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let commands = std::path::PathBuf::from(&home).join(".config/ka/commands");
     std::fs::create_dir_all(&commands).unwrap();
     std::fs::write(

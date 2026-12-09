@@ -1066,6 +1066,7 @@ pub(crate) mod tests {
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_read_timeout(Some(STRAY_READ_TIMEOUT));
             let mut own = false;
+            let mut peeked = 0usize;
             // a peer that sent a partial request line and holds would
             // otherwise spin here forever: peek keeps returning the same
             // bytes, so bound the wait per peer
@@ -1076,6 +1077,7 @@ pub(crate) mod tests {
                     // EOF, reset or read timeout: a stray that never spoke
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        peeked = n;
                         let queued = &buf[..n];
                         if queued.contains(&b'\n') || n == buf.len() {
                             own = queued.starts_with(own_line);
@@ -1101,6 +1103,17 @@ pub(crate) mod tests {
                 return stream;
             }
             let _ = stream.write_all(STRAY_RESPONSE.as_bytes());
+            // Consume the peeked bytes before closing. Windows resets a
+            // connection closed with unread data, which can discard the
+            // 404 before the peer reads it; draining makes the close a
+            // clean FIN.
+            let mut drained = 0usize;
+            while drained < peeked {
+                match stream.read(&mut buf[drained..peeked]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => drained += n,
+                }
+            }
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         panic!("the test's own request never reached the listener: {request:?}");

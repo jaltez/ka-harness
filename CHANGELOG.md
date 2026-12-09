@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.13.0 — 2026-12-09
+
+### Features
+- **Minimal posture** (`posture = "minimal"` or `--posture minimal`): lean frontier-model setup with core hands only (`read`, `edit`, `write`, `bash`, `glob`, `grep`, `context`), model-facing resource meter, append-only model context hand, overflow-only compaction, zero auto-pokes, and CLI-mode MCP discovery; any explicit config key overrides the posture default.
+- **Model-facing `context` hand** (`[context] model_edit = true`): lets the model `inspect`, `drop`, or `replace` stale messages in its own working memory with automatic tool-call/result pair preservation, append-only `Record::ContextEdit` persistence (user prompts never rewritten), and automatic rollback if the provider rejects an edited history.
+- **Model-facing resource meter** (`[context] model_meter = true`): appends a wire-only one-line meter (`step | ctx | cache | cost | elapsed`) to model-facing step boundaries without mutating persisted strand records or invalidating prompt caches.
+- **Zero-schema CLI MCP mode** (`[tools.mcp] discovery = "cli"`): skips startup server spawns and tool-schema injection, exposing `ka mcp tools <server> [tool]` and `ka mcp call <server> <tool> '<json>'` over bash under the session's MCP admission policy.
+- **Git workdir snapshots** (`[snapshots] mode = "git"`): takes asynchronous per-turn snapshots of the working tree in a private git store borrowing `.git/objects` via `objects/info/alternates` (never touching the project's `.git/`), so `/undo` and `ka undo` revert `bash` mutations alongside `edit`/`write`; includes mandatory pre-undo parking and `ka gc` reclamation of abandoned stores.
+- **Essence themes**: recalibrated the default TUI palette to `essence-dark` (`default` alias) and added built-in `essence-light` selectable via `/theme` or `[tui] theme` with no external theme file.
+- **Bash call descriptions**: optional `description` argument on `bash` surfaces as the collapsed transcript header and supplemental ask detail alongside the verbatim command; `todo` prompt instructions now emit only when the `todo` hand is offered.
+
+### Reliability & Security
+- Provider safety-classifier refusals (`refusal` / `content_filter`) now fail non-retryably across Anthropic, OpenAI Chat, and OpenAI Responses wires, stop the turn without failover, and never keep partial refused text.
+- Self-healing history recovery automatically strips rejected image attachments and foreign reasoning blocks, repairs unpaired tool-call/result records, fails fast on loopback `ECONNREFUSED`, and retries empty opening replies cleanly.
+- Hardened session MCP child-env admission across sandboxed backends (bwrap/landlock) via per-voice admission slots and an in-sandbox prelude, fixed in-turn overflow digest `record_ids` truncation, and hardened loopback test fixtures and contract suites.
+
 ## 0.12.2 — 2026-11-27
 
 ### Security
