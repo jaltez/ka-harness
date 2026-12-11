@@ -1331,9 +1331,18 @@ async fn background_delegate_registers_and_reports() {
         );
     let table = hands::tasks::AgentTaskTable::new();
     let (note_tx, _note_rx) = tokio::sync::mpsc::channel(16);
+    // Hold an open loopback listener (never replying) so the background nested
+    // voice stays deterministically `running` until cancelled, instead of racing
+    // against fast loopback ECONNREFUSED on `127.0.0.1:1`.
+    let hold_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hold_port = hold_listener.local_addr().unwrap().port();
+    let hold_catalog = Catalog::parse(&format!(
+        "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:{hold_port}\"\ncontext = 1000000\nfirst_byte_timeout_ms = 0\n"
+    ))
+    .unwrap();
     {
         let slot = voice.pathfinder_slot();
-        slot.write().catalog = test_catalog();
+        slot.write().catalog = hold_catalog;
         slot.write().model = Some("test/m".into());
     }
     voice.push_hand(Arc::new(hands::delegate::DelegateHand::new(
@@ -1402,6 +1411,7 @@ async fn background_delegate_registers_and_reports() {
         "cancel sticks: {:?}",
         table.result(1)
     );
+    drop(hold_listener);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
