@@ -257,6 +257,32 @@ pub enum ErrorClass {
     Internal,
 }
 
+/// One unified diff hunk presented in the interactive `/review` overlay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ReviewHunk {
+    /// Relative path of the changed file.
+    pub file: String,
+    /// Zero-based hunk index within `file`.
+    pub hunk_index: usize,
+    /// Unified hunk header (`@@ -a,b +c,d @@`).
+    pub header: String,
+    /// Unified diff lines (`" ctx"`, `"-del"`, `"+ins"`).
+    pub lines: Vec<String>,
+}
+
+/// One inline review comment attached to a hunk in `/review`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ReviewComment {
+    /// Relative file path.
+    pub file: String,
+    /// Hunk header (`@@ ... @@`).
+    pub header: String,
+    /// Short excerpt of the hunk lines.
+    pub snippet: String,
+    /// Reviewer's instruction/comment.
+    pub comment: String,
+}
+
 /// One streaming delta from the engine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -542,6 +568,39 @@ pub enum Command {
     /// originals vs current disk). The full diff goes to a spill file
     /// (pointer on the Note); a capped excerpt rides the Note.
     SessionDiff,
+    /// Interactive `/review`: request the session's structured diff hunks
+    /// (emits [`Event::ReviewHunks`]).
+    ReviewOpen,
+    /// Interactive `/review`: surgically revert rejected `(file, hunk_index)`
+    /// hunks without losing accepted changes or user edits, and optionally
+    /// send inline review comments as a structured follow-up turn.
+    ReviewApply {
+        /// `(file, hunk_index)` pairs to surgically revert.
+        #[serde(default)]
+        rejected: Vec<(String, usize)>,
+        /// Inline comments to synthesize into a follow-up steering turn.
+        #[serde(default)]
+        comments: Vec<ReviewComment>,
+    },
+    /// Binary-search the active strand's git turn snapshots against a shell
+    /// test command to pinpoint the first failing turn.
+    Bisect {
+        /// Shell command whose exit code 0 = good, non-zero = bad.
+        command: String,
+    },
+    /// Speculative parallel race (`/race`) across multiple model selectors or
+    /// strategy variants in isolated snapshot trees, graded by an optional
+    /// verification command.
+    Race {
+        /// Task prompt sent to every contender.
+        prompt: String,
+        /// Model selectors to race (empty = 2 strategy variants of active model).
+        #[serde(default)]
+        models: Vec<String>,
+        /// Optional verification command (`exit 0` = PASS).
+        #[serde(default)]
+        verify: Option<String>,
+    },
     /// CTX-05: goal mode — keep working toward a condition.
     Goal {
         /// The goal action.
@@ -966,6 +1025,11 @@ pub enum Event {
         parts: Vec<ContextPart>,
         /// Context window of the active model (0 = unknown).
         window: u64,
+    },
+    /// Structured session diff hunks for the interactive `/review` overlay.
+    ReviewHunks {
+        /// Ordered list of file hunks (empty when no pending session diff).
+        hunks: Vec<ReviewHunk>,
     },
     /// Engine-level error report.
     Error {

@@ -1823,3 +1823,51 @@ fn ext09_style_slash_intercepted_like_theme() {
         "/style must appear in the command catalog"
     );
 }
+
+#[test]
+fn hunks_bisect_and_race_slash_contracts() {
+    // /hunks and `/review hunks` both open the interactive hunk reviewer
+    let h = slash_command("/hunks").expect("/hunks parses");
+    assert!(matches!(h.event, Some(Command::ReviewOpen)));
+    let rh = slash_command("/review hunks").expect("/review hunks parses");
+    assert!(matches!(rh.event, Some(Command::ReviewOpen)));
+    // plain `/review` preserves the read-only AI review preset
+    let r = slash_command("/review").expect("/review parses");
+    assert!(matches!(
+        r.event,
+        Some(Command::SetMode {
+            mode: ka_protocol::Mode::Readonly
+        })
+    ));
+
+    // /bisect <cmd> dispatches Command::Bisect
+    let b = slash_command("/bisect cargo test").expect("/bisect parses");
+    assert!(matches!(
+        b.event,
+        Some(Command::Bisect { command }) if command == "cargo test"
+    ));
+
+    // /race parses --models, quoted --verify, and prompt
+    let rc = slash_command(r#"/race --models a/1,b/2 --verify "cargo test -p x" fix the race"#)
+        .expect("/race parses");
+    match rc.event {
+        Some(Command::Race {
+            models,
+            verify,
+            prompt,
+        }) => {
+            assert_eq!(models, vec!["a/1".to_string(), "b/2".to_string()]);
+            assert_eq!(verify.as_deref(), Some("cargo test -p x"));
+            assert_eq!(prompt, "fix the race");
+        }
+        other => panic!("expected Command::Race, got {other:?}"),
+    }
+
+    let catalog = available_slash_commands();
+    for name in ["/hunks", "/bisect", "/race"] {
+        assert!(
+            catalog.iter().any(|(c, _)| c == name),
+            "{name} must appear in slash catalog"
+        );
+    }
+}

@@ -246,6 +246,197 @@ pub(crate) fn unified(path: &str, old: &str, new: &str, context: usize) -> Strin
     out
 }
 
+/// One unified diff hunk extracted by Myers edit clustering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hunk {
+    /// Relative display path of the file.
+    pub file: String,
+    /// Zero-based hunk index within `file`.
+    pub hunk_index: usize,
+    /// Unified hunk header (`@@ -a,b +c,d @@`).
+    pub header: String,
+    /// Diff body lines (`" ctx"`, `"-del"`, `"+ins"`).
+    pub lines: Vec<String>,
+}
+
+/// Extract structured hunks between `old` and `new` using the same Myers
+/// edit clustering as `unified`. Empty when identical.
+pub fn extract_hunks(path: &str, old: &str, new: &str, context: usize) -> Vec<Hunk> {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    let script = edits(&old_lines, &new_lines);
+    if script.iter().all(|&e| e == Edit::Match) {
+        return Vec::new();
+    }
+    enum Row<'a> {
+        Ctx(&'a str),
+        Del(&'a str),
+        Ins(&'a str),
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    let mut row_a: Vec<usize> = Vec::new();
+    let mut row_b: Vec<usize> = Vec::new();
+    let mut changed: Vec<usize> = Vec::new();
+    let (mut ai, mut bi) = (0usize, 0usize);
+    for e in &script {
+        let (row, a, b) = match e {
+            Edit::Match => {
+                let r = Row::Ctx(old_lines[ai]);
+                ai += 1;
+                bi += 1;
+                (r, ai - 1, bi - 1)
+            }
+            Edit::Delete => {
+                let r = Row::Del(old_lines[ai]);
+                ai += 1;
+                changed.push(rows.len());
+                (r, ai - 1, bi)
+            }
+            Edit::Insert => {
+                let r = Row::Ins(new_lines[bi]);
+                bi += 1;
+                changed.push(rows.len());
+                (r, ai, bi - 1)
+            }
+        };
+        rows.push(row);
+        row_a.push(a);
+        row_b.push(b);
+    }
+    let mut clusters: Vec<&[usize]> = Vec::new();
+    let mut start = 0;
+    for i in 1..=changed.len() {
+        let split = i == changed.len() || changed[i] - changed[i - 1] > 2 * context + 1;
+        if split {
+            clusters.push(&changed[start..i]);
+            start = i;
+        }
+    }
+    let mut out = Vec::with_capacity(clusters.len());
+    for (hunk_index, cluster) in clusters.iter().enumerate() {
+        let lo = cluster[0].saturating_sub(context);
+        let hi = (cluster[cluster.len() - 1] + context + 1).min(rows.len());
+        let a_len = (lo..hi)
+            .filter(|&r| !matches!(rows[r], Row::Ins(_)))
+            .count();
+        let b_len = (lo..hi)
+            .filter(|&r| !matches!(rows[r], Row::Del(_)))
+            .count();
+        let a_show = if a_len > 0 { row_a[lo] + 1 } else { row_a[lo] };
+        let b_show = if b_len > 0 { row_b[lo] + 1 } else { row_b[lo] };
+        let header = format!("@@ -{a_show},{a_len} +{b_show},{b_len} @@");
+        let lines = rows[lo..hi]
+            .iter()
+            .map(|r| match r {
+                Row::Ctx(l) => format!(" {l}"),
+                Row::Del(l) => format!("-{l}"),
+                Row::Ins(l) => format!("+{l}"),
+            })
+            .collect();
+        out.push(Hunk {
+            file: path.to_string(),
+            hunk_index,
+            header,
+            lines,
+        });
+    }
+    out
+}
+
+/// Surgically revert ONLY the hunk indices in `reject_indices` (0-based
+/// clusters of the diff from `old` -> `current`), keeping every accepted hunk
+/// (and any concurrent user edits in other hunks) intact. Preserves line
+/// endings and trailing newline.
+pub fn reverse_apply_hunks(
+    old: &str,
+    current: &str,
+    reject_indices: &[usize],
+    context: usize,
+) -> Result<String, String> {
+    if reject_indices.is_empty() {
+        return Ok(current.to_string());
+    }
+    let eol = if current.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let trailing_nl = current.ends_with('\n') || (current.is_empty() && old.ends_with('\n'));
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = current.lines().collect();
+    let script = edits(&old_lines, &new_lines);
+    if script.iter().all(|&e| e == Edit::Match) {
+        return Ok(current.to_string());
+    }
+
+    // Build flat row index + cluster boundaries identical to `extract_hunks`
+    let mut changed: Vec<usize> = Vec::new();
+    for (idx, e) in script.iter().enumerate() {
+        if *e != Edit::Match {
+            changed.push(idx);
+        }
+    }
+    let mut cluster_spans: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    for i in 1..=changed.len() {
+        let split = i == changed.len() || changed[i] - changed[i - 1] > 2 * context + 1;
+        if split {
+            let lo = changed[start];
+            let hi = changed[i - 1];
+            cluster_spans.push((lo, hi));
+            start = i;
+        }
+    }
+    let reject_set: std::collections::HashSet<usize> = reject_indices.iter().copied().collect();
+    for &idx in &reject_set {
+        if idx >= cluster_spans.len() {
+            return Err(format!(
+                "hunk index {idx} out of range (file has {} hunk(s))",
+                cluster_spans.len()
+            ));
+        }
+    }
+
+    // Reconstruct output: for each edit op, if it falls inside a rejected
+    // cluster keep `old` (emit Delete, drop Insert); otherwise keep `current`
+    // (emit Insert, drop Delete). Matches always emit.
+    let mut result_lines: Vec<&str> = Vec::with_capacity(new_lines.len());
+    let (mut ai, mut bi) = (0usize, 0usize);
+    for (op_idx, e) in script.iter().enumerate() {
+        let in_rejected = cluster_spans
+            .iter()
+            .enumerate()
+            .any(|(ci, &(lo, hi))| reject_set.contains(&ci) && op_idx >= lo && op_idx <= hi);
+        match e {
+            Edit::Match => {
+                result_lines.push(old_lines[ai]);
+                ai += 1;
+                bi += 1;
+            }
+            Edit::Delete => {
+                if in_rejected {
+                    result_lines.push(old_lines[ai]);
+                }
+                ai += 1;
+            }
+            Edit::Insert => {
+                if !in_rejected {
+                    result_lines.push(new_lines[bi]);
+                }
+                bi += 1;
+            }
+        }
+    }
+    if result_lines.is_empty() {
+        return Ok(String::new());
+    }
+    let mut out = result_lines.join(eol);
+    if trailing_nl {
+        out.push_str(eol);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -374,5 +565,35 @@ mod tests {
     fn insertion_at_top_reports_zero_start() {
         let out = unified("f", "", "a\nb\nc\n", 3);
         assert!(out.contains("@@ -0,0 +1,3 @@"), "{out}");
+    }
+
+    #[test]
+    fn extract_and_surgically_reverse_apply_single_hunk() {
+        let mut old = String::new();
+        let mut cur = String::new();
+        for i in 0..30 {
+            old.push_str(&format!("line{i}\n"));
+            if i == 2 {
+                cur.push_str("EDIT_ONE\n");
+            } else if i == 25 {
+                cur.push_str("EDIT_TWO\n");
+            } else {
+                cur.push_str(&format!("line{i}\n"));
+            }
+        }
+        let hunks = extract_hunks("src/a.rs", &old, &cur, 3);
+        assert_eq!(hunks.len(), 2, "two well-separated hunks");
+        assert_eq!(hunks[0].hunk_index, 0);
+        assert_eq!(hunks[1].hunk_index, 1);
+
+        // Reject ONLY hunk 0: hunk 1 must stay intact!
+        let reverted = reverse_apply_hunks(&old, &cur, &[0], 3).unwrap();
+        assert!(reverted.contains("line2\n"), "hunk 0 reverted");
+        assert!(!reverted.contains("EDIT_ONE"), "hunk 0 edit removed");
+        assert!(reverted.contains("EDIT_TWO\n"), "hunk 1 preserved");
+
+        // Reject both: exact original restored
+        let all = reverse_apply_hunks(&old, &cur, &[0, 1], 3).unwrap();
+        assert_eq!(all, old);
     }
 }

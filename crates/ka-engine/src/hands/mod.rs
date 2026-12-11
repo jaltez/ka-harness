@@ -361,6 +361,11 @@ impl Ledger {
         self.stamps.get(&canon).copied()
     }
 
+    /// Forget one tracked file (e.g., removed during surgical revert).
+    pub fn drop_path(&mut self, path: &Path) {
+        self.stamps.remove(path);
+    }
+
     /// Drop all stamps (after arbitrary shell execution, any file may have
     /// changed — conservative and cheap).
     pub fn invalidate_all(&mut self) {

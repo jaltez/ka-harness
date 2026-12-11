@@ -208,6 +208,35 @@ pub fn modal_lines(
             }
             ("features".into(), rows)
         }
+        Modal::Review(rev) => {
+            let mut rows = Vec::new();
+            let (acc, rej, com) = rev.counts();
+            if let Some(h) = rev.hunks.get(rev.cursor) {
+                let verdict = match rev.verdicts.get(rev.cursor) {
+                    Some(crate::review::Verdict::Reject) => "reject",
+                    _ => "accept",
+                };
+                rows.push(format!(
+                    "hunk {}/{} {} [{}] (accept:{acc} reject:{rej} comments:{com})",
+                    rev.cursor + 1,
+                    rev.hunks.len(),
+                    h.file,
+                    verdict
+                ));
+                rows.push(h.header.clone());
+                for line in h.lines.iter().skip(rev.scroll).take(24) {
+                    rows.push(line.clone());
+                }
+                if let Some(draft) = &rev.comment_draft {
+                    rows.push(format!("comment draft: {draft}"));
+                } else if let Some(Some(saved)) = rev.comments.get(rev.cursor) {
+                    rows.push(format!("comment: {saved}"));
+                }
+            } else {
+                rows.push("(no hunks)".to_string());
+            }
+            ("review".into(), rows)
+        }
         Modal::Model(picker) => {
             let mut rows = if picker.filter.is_empty() {
                 Vec::new()

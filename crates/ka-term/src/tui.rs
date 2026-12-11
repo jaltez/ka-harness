@@ -5243,6 +5243,8 @@ pub enum Modal {
         /// Selected row index.
         selected: usize,
     },
+    /// Interactive hunk-level session diff reviewer (`/review`).
+    Review(crate::review::ReviewState),
     /// MCP prompt picker (/prompt): `server/name (args)` rows.
     Prompts {
         /// Prompt rows in inventory order.
@@ -6622,6 +6624,57 @@ async fn app(
                                 KeyCode::Home => *scroll = Some(0),
                                 _ => {}
                             },
+                            Modal::Review(rev) => {
+                                if let Some(draft) = rev.comment_draft.as_mut() {
+                                    match key.code {
+                                        KeyCode::Esc => rev.cancel_comment(),
+                                        KeyCode::Enter => rev.save_comment(),
+                                        KeyCode::Backspace => {
+                                            draft.pop();
+                                        }
+                                        KeyCode::Char(c)
+                                            if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                        {
+                                            draft.push(c);
+                                        }
+                                        _ => {}
+                                    }
+                                } else {
+                                    match key.code {
+                                        KeyCode::Esc | KeyCode::Char('q') => {
+                                            modal = None;
+                                        }
+                                        KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('n') => {
+                                            rev.next();
+                                        }
+                                        KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('p') => {
+                                            rev.prev();
+                                        }
+                                        KeyCode::PageDown => {
+                                            rev.scroll = rev.scroll.saturating_add(6);
+                                        }
+                                        KeyCode::PageUp => {
+                                            rev.scroll = rev.scroll.saturating_sub(6);
+                                        }
+                                        KeyCode::Char('a') => {
+                                            rev.set_verdict(crate::review::Verdict::Accept);
+                                        }
+                                        KeyCode::Char('r') => {
+                                            rev.toggle_reject();
+                                        }
+                                        KeyCode::Char('c') => {
+                                            rev.start_comment();
+                                        }
+                                        KeyCode::Enter | KeyCode::Char('s') => {
+                                            if let Some(cmd) = rev.into_apply_command() {
+                                                let _ = commands.send(cmd).await;
+                                            }
+                                            modal = None;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
                             Modal::Key(prompt) => match key.code {
                                 KeyCode::Esc => modal = None,
                                 KeyCode::Backspace => {
@@ -9673,6 +9726,7 @@ async fn app(
                                 }
                             }
                             Modal::Help { .. }
+                            | Modal::Review(_)
                             | Modal::Spills { .. }
                             | Modal::Usage { .. }
                             | Modal::Context { .. }
@@ -10214,6 +10268,13 @@ async fn app(
                             }
                             Event::ModelChanged { selector } => {
                                 pop_toast(&mut toast, format!("model · {selector}"));
+                            }
+                            Event::ReviewHunks { hunks } => {
+                                if !hunks.is_empty() {
+                                    modal = Some(Modal::Review(crate::review::ReviewState::new(
+                                        hunks.clone(),
+                                    )));
+                                }
                             }
                                 Event::Tasks { rows }
                                     if pending_modal == Some(PendingModal::Tasks) =>
@@ -11229,7 +11290,10 @@ fn apply_event(
         // the job pill). A roster snapshot is never a transcript row —
         // the poll used to print "▸ background tasks" on every tick.
         Event::ContextBreakdown { .. } => {}
-        Event::Tasks { .. } | Event::TaskDetail { .. } | Event::DebugRoster { .. } => {}
+        Event::Tasks { .. }
+        | Event::TaskDetail { .. }
+        | Event::DebugRoster { .. }
+        | Event::ReviewHunks { .. } => {}
         // serve-side observer presence: the in-process writer TUI never
         // receives it (the server emits it to SSE subscribers only)
         Event::Presence { .. } => {}
@@ -11286,6 +11350,60 @@ fn parse_prompt_row(row: &str) -> (Option<(String, String)>, Vec<String>) {
         })
         .unwrap_or_default();
     (coords, arg_names)
+}
+
+/// Parse `/race [--models m1,m2] [--verify "cmd"] <prompt>` into
+/// `(models, verify, prompt)`.
+fn parse_race_slash(rest: &str) -> Result<(Vec<String>, Option<String>, String), String> {
+    let mut s = rest.trim();
+    let mut models = Vec::new();
+    let mut verify = None;
+    loop {
+        if let Some(after) = s.strip_prefix("--models ") {
+            let after = after.trim_start();
+            let (val, tail) = split_shell_token(after);
+            models = val
+                .split(',')
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+                .collect();
+            s = tail.trim_start();
+            continue;
+        }
+        if let Some(after) = s.strip_prefix("--verify ") {
+            let after = after.trim_start();
+            let (val, tail) = split_shell_token(after);
+            if !val.is_empty() {
+                verify = Some(val);
+            }
+            s = tail.trim_start();
+            continue;
+        }
+        break;
+    }
+    if s.is_empty() {
+        return Err(
+            "missing prompt — usage: /race [--models m1,m2] [--verify \"cmd\"] <prompt>".into(),
+        );
+    }
+    Ok((models, verify, s.to_string()))
+}
+
+fn split_shell_token(s: &str) -> (String, &str) {
+    let bytes = s.as_bytes();
+    if let Some(&q) = bytes.first().filter(|&&b| b == b'"' || b == b'\'') {
+        let qch = q as char;
+        let rest = &s[1..];
+        if let Some(end) = rest.find(qch) {
+            return (rest[..end].to_string(), &rest[end + 1..]);
+        }
+        return (rest.to_string(), "");
+    }
+    match s.find(char::is_whitespace) {
+        Some(pos) => (s[..pos].to_string(), &s[pos..]),
+        None => (s.to_string(), ""),
+    }
 }
 
 /// Parse `/prompt server/name k=v k2=v2` into a CallPrompt triple.
@@ -11892,6 +12010,18 @@ fn builtin_slash_commands() -> Vec<(String, String)> {
         (
             "/diff".to_string(),
             "session file diff (excerpt + spill pointer as a note)".to_string(),
+        ),
+        (
+            "/hunks".to_string(),
+            "interactive hunk-level diff review: accept, reject, or comment".to_string(),
+        ),
+        (
+            "/bisect".to_string(),
+            "binary-search git turn snapshots: /bisect <test-command>".to_string(),
+        ),
+        (
+            "/race".to_string(),
+            "parallel race: /race [--models a,b] [--verify cmd] <prompt>".to_string(),
         ),
         (
             "/fork".to_string(),
@@ -12918,6 +13048,9 @@ pub fn slash_command(text: &str) -> Option<Slash> {
             | "/goal"
             | "/loop"
             | "/diff"
+            | "/hunks"
+            | "/bisect"
+            | "/race"
             | "/session"
             | "/resume"
             | "/new"
@@ -13075,6 +13208,15 @@ then write a concrete numbered implementation plan to {}. Task: {task}",
             followup: Some(build_followup()),
         }),
         "/review" => {
+            if rest.map(str::trim) == Some("hunks") {
+                return Some(Slash {
+                    note: None,
+                    event: Some(Command::ReviewOpen),
+                    quit: false,
+                    followup: None,
+                    modal: None,
+                });
+            }
             // read-only review preset (codex /review shape): plan-mode
             // locking + a strict reviewer prompt; the report lands in
             // chat where /copy and /export can reach it
@@ -13548,6 +13690,60 @@ blocker > major > minor > nit, each as `file:line — issue — concrete fix`, \
                 modal: None,
             })
         }
+        "/hunks" => Some(Slash {
+            note: None,
+            event: Some(Command::ReviewOpen),
+            quit: false,
+            followup: None,
+            modal: None,
+        }),
+        "/bisect" => match rest.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cmd) => Some(Slash {
+                note: Some(format!("bisect · running `{cmd}` across turn snapshots…")),
+                event: Some(Command::Bisect {
+                    command: cmd.to_string(),
+                }),
+                quit: false,
+                followup: None,
+                modal: None,
+            }),
+            None => Some(Slash {
+                note: Some("bisect · usage: /bisect <test-command>".to_string()),
+                event: None,
+                quit: false,
+                followup: None,
+                modal: None,
+            }),
+        },
+        "/race" => match rest.map(parse_race_slash) {
+            Some(Ok((models, verify, prompt))) => Some(Slash {
+                note: Some("race · starting parallel contenders…".to_string()),
+                event: Some(Command::Race {
+                    prompt,
+                    models,
+                    verify,
+                }),
+                quit: false,
+                followup: None,
+                modal: None,
+            }),
+            Some(Err(msg)) => Some(Slash {
+                note: Some(format!("race · {msg}")),
+                event: None,
+                quit: false,
+                followup: None,
+                modal: None,
+            }),
+            None => Some(Slash {
+                note: Some(
+                    "race · usage: /race [--models m1,m2] [--verify \"cmd\"] <prompt>".to_string(),
+                ),
+                event: None,
+                quit: false,
+                followup: None,
+                modal: None,
+            }),
+        },
         "/autocompact" => match rest {
             // CTX-12: set the digest trigger as a context-use percent,
             // `off` restores the default. The bare form only displays —
@@ -14282,6 +14478,20 @@ fn modal_hints(open: &Modal) -> &'static [(&'static str, &'static str)] {
         }
         Modal::Settings(_) => &[("⏎", "edit/cycle"), ("s", "save"), ("esc", "close")],
         Modal::Spills { .. } => &[("↑↓", "choose"), ("⏎", "open"), ("esc", "close")],
+        Modal::Review(rev) => {
+            if rev.comment_draft.is_some() {
+                &[("⏎", "save comment"), ("esc", "cancel")]
+            } else {
+                &[
+                    ("j/k", "hunk"),
+                    ("a", "accept"),
+                    ("r", "reject"),
+                    ("c", "comment"),
+                    ("⏎", "apply"),
+                    ("esc", "close"),
+                ]
+            }
+        }
         Modal::Prompts { .. } => &[("↑↓", "choose"), ("⏎", "run / fill args"), ("esc", "close")],
         Modal::Tree { .. } => &[
             ("↑↓", "choose"),
@@ -16659,6 +16869,72 @@ fn render(
                 }
                 (width, height, modal_title("spills"), text)
             }
+            Modal::Review(rev) => {
+                let width = 88.min(fw);
+                let height = 24.min(fh);
+                let mut text = Vec::new();
+                let (acc, rej, com) = rev.counts();
+                if let Some(h) = rev.hunks.get(rev.cursor) {
+                    let verdict = rev
+                        .verdicts
+                        .get(rev.cursor)
+                        .copied()
+                        .unwrap_or(crate::review::Verdict::Accept);
+                    let badge = match verdict {
+                        crate::review::Verdict::Accept => Span::styled(
+                            " [✓ accept] ",
+                            Style::new()
+                                .fg(crate::palette::OK)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        crate::review::Verdict::Reject => Span::styled(
+                            " [✗ reject] ",
+                            Style::new()
+                                .fg(crate::palette::ERR)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    };
+                    text.push(TuiLine::from(vec![
+                        Span::styled(
+                            format!("Hunk {}/{} · {}  ", rev.cursor + 1, rev.hunks.len(), h.file),
+                            Style::new()
+                                .fg(crate::palette::ACCENT)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        badge,
+                        Span::styled(format!("  (✓{acc} ✗{rej} ✎{com})"), meta),
+                    ]));
+                    text.push(TuiLine::styled(
+                        h.header.clone(),
+                        Style::new().fg(crate::palette::ACCENT),
+                    ));
+                    let body_cap = (height as usize).saturating_sub(8).max(4);
+                    for line in h.lines.iter().skip(rev.scroll).take(body_cap) {
+                        let style = if line.starts_with('+') {
+                            Style::new().fg(crate::palette::OK)
+                        } else if line.starts_with('-') {
+                            Style::new().fg(crate::palette::ERR)
+                        } else {
+                            Style::new()
+                        };
+                        text.push(TuiLine::styled(line.clone(), style));
+                    }
+                    if let Some(draft) = &rev.comment_draft {
+                        text.push(TuiLine::styled(
+                            format!("✎ comment: {draft}▏"),
+                            Style::new().fg(crate::palette::WARN),
+                        ));
+                    } else if let Some(Some(saved)) = rev.comments.get(rev.cursor) {
+                        text.push(TuiLine::styled(
+                            format!("✎ comment: {saved}"),
+                            Style::new().fg(crate::palette::WARN),
+                        ));
+                    }
+                } else {
+                    text.push(TuiLine::styled("(no hunks to review)", meta));
+                }
+                (width, height, modal_title("review"), text)
+            }
             Modal::Prompts { items, selected } => {
                 let height = (items.len() as u16 + 5).clamp(7, 21).min(fh);
                 let width = 68.min(fw);
@@ -18044,6 +18320,18 @@ pub(crate) fn help_modal_rows(width: usize) -> Vec<ratatui::text::Line<'static>>
             ("/prompt", "run an MCP prompt"),
             ("/spills", "browse spilled tool output (/spills <id> jumps)"),
             ("/diff", "session file diff (excerpt + spill pointer)"),
+            (
+                "/hunks",
+                "interactive hunk-level diff review (accept/reject/comment)",
+            ),
+            (
+                "/bisect",
+                "binary-search git turn snapshots against a test command",
+            ),
+            (
+                "/race",
+                "speculative parallel race across models/variants with verify",
+            ),
             ("/context", "context usage breakdown + tips"),
             ("/shake", "trim stale output now [+ thinking|images]"),
             (

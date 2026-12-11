@@ -1,0 +1,67 @@
+# Embedded test & compiler failure digest profiles (data over code).
+# Each profile matches when a failed bash command or output contains any
+# `detect` substring, then extracts compact high-signal lines (failing test
+# headers, compiler errors, assertion diffs, and in-repo source frames) while
+# letting the raw noisy log park in `spill://`.
+
+[[profiles]]
+name = "cargo"
+detect = ["error[E", "test result: FAILED", "panicked at ", "error: could not compile"]
+error_prefixes = [
+    "error[",
+    "error:",
+    "test ",
+    "thread '",
+    "panicked at",
+    "  left:",
+    " right:",
+    "assertion ",
+    "test result:",
+]
+frame_contains = ["--> ", ".rs:"]
+max_lines = 24
+
+[[profiles]]
+name = "pytest"
+detect = ["=== FAILURES ===", "FAILED ", "AssertionError", "pytest"]
+error_prefixes = [
+    "FAILED ",
+    "ERROR ",
+    "E       ",
+    "E   ",
+    "AssertionError",
+    "=== short test summary",
+]
+frame_contains = [".py:"]
+max_lines = 24
+
+[[profiles]]
+name = "go"
+detect = ["--- FAIL:", "FAIL\t", "panic: "]
+error_prefixes = [
+    "--- FAIL:",
+    "FAIL\t",
+    "panic:",
+    "    Error:",
+    "    expected:",
+    "    actual:",
+]
+frame_contains = [".go:"]
+max_lines = 24
+
+[[profiles]]
+name = "js_test"
+detect = ["FAIL ", "AssertionError", "Expected:", "Received:", "error TS"]
+error_prefixes = [
+    "FAIL ",
+    "● ",
+    "✕ ",
+    "× ",
+    "Expected:",
+    "Received:",
+    "error TS",
+    "TypeError:",
+    "ReferenceError:",
+]
+frame_contains = [".ts:", ".tsx:", ".js:", ".jsx:"]
+max_lines = 24

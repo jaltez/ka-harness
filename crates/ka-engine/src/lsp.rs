@@ -52,6 +52,96 @@ const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// request is answered `applied: false` rather than parked.
 const MAX_REVERSE: usize = 16;
 
+/// One structural symbol span inside a source file (1-based inclusive lines),
+/// produced either by LSP `textDocument/documentSymbol` or the zero-dep
+/// heuristic outline scanner in `hands::read`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolSpan {
+    /// Bare symbol name (`run_turn`).
+    pub name: String,
+    /// Container-qualified name (`Voice::run_turn`, or `name` at top level).
+    pub qualified: String,
+    /// Compact kind label (`fn`, `struct`, `enum`, `trait`, `impl`, `class`, `method`, …).
+    pub kind: &'static str,
+    /// 1-based inclusive start line.
+    pub start_line: usize,
+    /// 1-based inclusive end line.
+    pub end_line: usize,
+}
+
+fn lsp_symbol_kind_label(kind: u64) -> &'static str {
+    match kind {
+        2 => "mod",
+        3 => "ns",
+        4 => "pkg",
+        5 => "class",
+        6 => "method",
+        7 => "prop",
+        8 => "field",
+        9 => "ctor",
+        10 => "enum",
+        11 => "interface",
+        12 => "fn",
+        13 => "var",
+        14 => "const",
+        22 => "member",
+        23 => "struct",
+        25 => "op",
+        26 => "type",
+        _ => "sym",
+    }
+}
+
+fn flatten_document_symbols(
+    arr: &[serde_json::Value],
+    parent: Option<&str>,
+    out: &mut Vec<SymbolSpan>,
+) {
+    for item in arr {
+        let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let kind = lsp_symbol_kind_label(
+            item.get("kind")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        );
+        let range = item
+            .get("range")
+            .or_else(|| item.get("location").and_then(|l| l.get("range")));
+        let Some(range) = range else { continue };
+        let start_line = range
+            .pointer("/start/line")
+            .and_then(serde_json::Value::as_u64)
+            .map(|l| l as usize + 1)
+            .unwrap_or(1);
+        let end_line = range
+            .pointer("/end/line")
+            .and_then(serde_json::Value::as_u64)
+            .map(|l| (l as usize + 1).max(start_line))
+            .unwrap_or(start_line);
+        let container = parent.or_else(|| {
+            item.get("containerName")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+        });
+        let qualified = match container {
+            Some(c) => format!("{c}::{name}"),
+            None => name.to_string(),
+        };
+        out.push(SymbolSpan {
+            name: name.to_string(),
+            qualified: qualified.clone(),
+            kind,
+            start_line,
+            end_line,
+        });
+        if let Some(children) = item.get("children").and_then(serde_json::Value::as_array) {
+            flatten_document_symbols(children, Some(&qualified), out);
+        }
+    }
+}
+
 /// One cached diagnostic (normalized off the wire).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diag {
@@ -696,6 +786,29 @@ impl LspManager {
     /// cache, never the server table.
     pub fn diagnostics(&self, path: &Path) -> Option<Vec<String>> {
         cached(&self.shared.cache, &uri_for(path))
+    }
+
+    /// Query `textDocument/documentSymbol` for `path`, returning flattened
+    /// 1-based symbol spans. Returns `None` when LSP is disabled, the
+    /// language has no configured server, or the server returns nothing.
+    pub async fn document_symbols(&self, path: &Path) -> Option<Vec<SymbolSpan>> {
+        if !self.shared.enabled {
+            return None;
+        }
+        let lang = language_for(path)?;
+        let uri = self.open_if_needed(path).await.ok()?;
+        let val = self
+            .request(
+                lang,
+                "textDocument/documentSymbol",
+                serde_json::json!({ "textDocument": { "uri": uri } }),
+            )
+            .await
+            .ok()?;
+        let arr = val.as_array()?;
+        let mut out = Vec::new();
+        flatten_document_symbols(arr, None, &mut out);
+        (!out.is_empty()).then_some(out)
     }
 
     /// Languages with a configured server command (sorted).

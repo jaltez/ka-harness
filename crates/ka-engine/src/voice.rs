@@ -20,6 +20,15 @@ use crate::hands::{
     Clearance, Hand, HandContext, Ledger, Spill, ToolOutput, registry_with_pathfinder,
 };
 
+/// Interactive permission ask forwarded from an in-flight `code` script
+/// back to the engine's surface (`Event::Ask` / `Command::Answer`).
+pub struct CodeAskRequest {
+    /// Human-readable confirmation question.
+    pub question: String,
+    /// One-shot reply: `true` = allow once, `false` = deny.
+    pub reply: oneshot::Sender<bool>,
+}
+
 /// Session-scoped mutable state the voice needs (owned by the engine).
 #[derive(Default)]
 pub struct VoiceState {
@@ -29,6 +38,9 @@ pub struct VoiceState {
     pub ask_counter: u64,
     /// Identical tool+argument counts (loop guard).
     pub loop_counts: HashMap<String, u32>,
+    /// Set whenever the loop guard trips in the active turn (consumed by
+    /// `[routing.escalate]` on `doom_loop`).
+    pub doom_loop_hit: bool,
     /// Loop-gate signatures the user allowed "always" (session scope).
     pub loop_ok: HashSet<String>,
     /// Sandbox-expansion grants remembered per command signature
@@ -447,6 +459,36 @@ pub struct Voice {
     /// `[context] model_edit`: expose the append-only `context` hand so
     /// the model can inspect, shorten, or drop stale context messages.
     model_edit: bool,
+    /// `[context] cache_firewall`: freeze volatile workspace state out of
+    /// the system prompt into an ephemeral trailing message overlay and
+    /// track the provider KV-cache watermark across steps. Default true.
+    cache_firewall: bool,
+    /// `[tools.read] line_hashes`: emit `N:hh\t` prefixes on rehydrated
+    /// hot files after compaction so anchored edits work immediately.
+    read_line_hashes: bool,
+    /// Highest history index covered by the active provider KV cache prefix.
+    cached_through: Option<usize>,
+    /// Approximate tokens in the cached prefix (from provider usage true-up).
+    cached_tokens: u64,
+    /// Last active model's input price ($/1M tok) for cache-bust estimates.
+    last_input_price_per_m: Option<f64>,
+    /// Ephemeral trailing workspace state (git branch / dirty files) appended
+    /// on the wire ONLY when `snap.summary()` diverges from the frozen
+    /// Turn-1 summary pinned in `system`, keeping `system` byte-identical
+    /// across turns while adding zero noise when workspace state is static.
+    ephemeral_turn_state: Option<String>,
+    /// Initial workspace summary pinned in `system` by the cache firewall.
+    frozen_workspace_summary: Option<String>,
+    /// Interactive ask bridge for in-flight `code` scripts (sender cloned into
+    /// `CodeRouter`, receiver drained inside `in_flight` select!).
+    code_ask_tx: mpsc::Sender<CodeAskRequest>,
+    code_ask_rx: mpsc::Receiver<CodeAskRequest>,
+    /// Adaptive effort routing (`[routing]`): explore / edit / debug levels.
+    routing_explore_effort: Option<String>,
+    routing_edit_effort: Option<String>,
+    routing_debug_effort: Option<String>,
+    /// True while running a verify-fix or escalated debugging turn.
+    routing_debug_phase: bool,
     /// Number of leading `history` entries already persisted in the
     /// active strand (`state.record_ids.len()`). Set by the engine right
     /// before each turn so model context edits targeting persisted
@@ -513,6 +555,7 @@ impl Voice {
             tables.session_env = parent;
         }
         let jobs = tables.jobs.clone();
+        let (code_ask_tx, code_ask_rx) = mpsc::channel(8);
         Self {
             catalog,
             speakers: Default::default(),
@@ -583,6 +626,19 @@ impl Voice {
             meter_started: std::time::Instant::now(),
             meter_trailers: HashMap::new(),
             model_edit: false,
+            cache_firewall: true,
+            read_line_hashes: true,
+            cached_through: None,
+            cached_tokens: 0,
+            last_input_price_per_m: None,
+            ephemeral_turn_state: None,
+            frozen_workspace_summary: None,
+            code_ask_tx,
+            code_ask_rx,
+            routing_explore_effort: None,
+            routing_edit_effort: None,
+            routing_debug_effort: None,
+            routing_debug_phase: false,
             persisted_len: 0,
             pending_strand_edits: Vec::new(),
             context_edit_backup: None,
@@ -594,6 +650,37 @@ impl Voice {
             git_snapshots: None,
             pending_features: parking_lot::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Reference to the voice's resolved model catalog (embedded + overlays +
+    /// local discovery).
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// Refresh the read ledger for `path` after an engine-owned mutation
+    /// (such as `/hunks` surgical revert): re-mints if the file still exists,
+    /// or removes its stale stamp if it was deleted.
+    pub fn refresh_ledger(&self, path: &std::path::Path) {
+        let mut ledger = self.hand_ctx.ledger.lock();
+        if let Ok(meta) = std::fs::metadata(path) {
+            if ledger.is_tracked(path) {
+                ledger.mint(path, &meta);
+            }
+        } else {
+            ledger.drop_path(path);
+        }
+    }
+
+    /// Clone of the registered hands list (used to sync late-registered LSP,
+    /// MCP, web, and debug hands into `CodeRouter`).
+    pub fn all_hands(&self) -> Vec<std::sync::Arc<dyn Hand>> {
+        self.hands.clone()
+    }
+
+    /// Sender end of the interactive ask bridge for `code` scripts.
+    pub fn code_ask_sender(&self) -> mpsc::Sender<CodeAskRequest> {
+        self.code_ask_tx.clone()
     }
 
     /// Register an extra tool (MCP hands arrive after async discovery).
@@ -779,6 +866,7 @@ impl Voice {
         ));
         let todos = crate::hands::todo::slot();
         let tables = crate::hands::Tables::new();
+        let (code_ask_tx, code_ask_rx) = mpsc::channel(8);
         let mut hands =
             crate::hands::registry_with_pathfinder(slot.clone(), todos.clone(), tables.clone());
         // Research voices are read-only by contract even when the
@@ -857,6 +945,19 @@ impl Voice {
             meter_started: std::time::Instant::now(),
             meter_trailers: HashMap::new(),
             model_edit: false,
+            cache_firewall: true,
+            read_line_hashes: true,
+            cached_through: None,
+            cached_tokens: 0,
+            last_input_price_per_m: None,
+            ephemeral_turn_state: None,
+            frozen_workspace_summary: None,
+            code_ask_tx,
+            code_ask_rx,
+            routing_explore_effort: None,
+            routing_edit_effort: None,
+            routing_debug_effort: None,
+            routing_debug_phase: false,
             persisted_len: 0,
             pending_strand_edits: Vec::new(),
             context_edit_backup: None,
@@ -880,6 +981,51 @@ impl Voice {
         &self,
     ) -> std::sync::Arc<parking_lot::RwLock<crate::hands::pathfinder::PathfinderSource>> {
         self.pathfinder_slot.clone()
+    }
+
+    /// Configure `[routing]` phase-aware effort levels (explore/edit/debug).
+    pub fn set_routing_effort(
+        &mut self,
+        explore: Option<ka_protocol::Effort>,
+        edit: Option<ka_protocol::Effort>,
+        debug: Option<ka_protocol::Effort>,
+    ) {
+        let fmt = |e: ka_protocol::Effort| {
+            match e {
+                ka_protocol::Effort::Off => "off",
+                ka_protocol::Effort::Low => "low",
+                ka_protocol::Effort::Medium => "medium",
+                ka_protocol::Effort::High => "high",
+                ka_protocol::Effort::Max => "max",
+            }
+            .to_string()
+        };
+        self.routing_explore_effort = explore.map(fmt);
+        self.routing_edit_effort = edit.map(fmt);
+        self.routing_debug_effort = debug.map(fmt);
+    }
+
+    /// Mark whether the current turn is in the debugging/fix phase.
+    pub fn set_routing_debug_phase(&mut self, debug: bool) {
+        self.routing_debug_phase = debug;
+    }
+
+    /// Consume and clear the turn's doom-loop signal for `[routing.escalate]`.
+    pub fn take_doom_loop_hit(&mut self) -> bool {
+        std::mem::take(&mut self.state.doom_loop_hit)
+    }
+
+    fn routed_effort(&self) -> Option<String> {
+        if self.routing_debug_phase {
+            return self
+                .routing_debug_effort
+                .clone()
+                .or_else(|| self.routing_edit_effort.clone());
+        }
+        if self.mode == ka_protocol::Mode::Readonly {
+            return self.routing_explore_effort.clone();
+        }
+        self.routing_edit_effort.clone()
     }
 
     /// Set the reasoning-effort level name from the engine's live
@@ -1243,6 +1389,13 @@ impl Voice {
         let ratio = if self.ratio > 0.0 { self.ratio } else { 4.0 };
         let mut slot = self.tables.context.lock();
         slot.persisted_len = self.persisted_len.min(editable_len);
+        slot.cached_through = self.cached_through.filter(|&pin| pin < editable_len);
+        slot.cached_tokens = if slot.cached_through.is_some() {
+            self.cached_tokens
+        } else {
+            0
+        };
+        slot.input_price_per_m = self.last_input_price_per_m;
         slot.pending.clear();
         slot.entries = self
             .history
@@ -1319,6 +1472,24 @@ impl Voice {
 
         let mut dropped: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
         let mut replaced_count = 0usize;
+        // Keep the cache watermark truthful if any edit touched <= pin.
+        if let Some(pin) = self.cached_through {
+            let lowest_touched = ops
+                .iter()
+                .filter_map(|op| match op {
+                    ContextOp::Replace { index, .. } => Some(*index),
+                    ContextOp::Drop(ids) => ids.iter().copied().min(),
+                })
+                .min();
+            if let Some(low) = lowest_touched {
+                if low <= pin {
+                    self.cached_through = low.checked_sub(1);
+                    if self.cached_through.is_none() {
+                        self.cached_tokens = 0;
+                    }
+                }
+            }
+        }
         // Pass 1: apply replacements against original indices (skipping
         // out-of-range indices).
         for op in &ops {
@@ -1642,6 +1813,31 @@ impl Voice {
             };
         }
         None
+    }
+
+    /// Configure the `read` hand with `[tools.read] line_hashes` and optional
+    /// LSP manager for structural reads (`outline` / `symbol`). Replaces the
+    /// default `ReadHand` entry in place so tool ordering stays stable.
+    pub fn configure_read(&mut self, line_hashes: bool, lsp: Option<LspSlot>) {
+        self.read_line_hashes = line_hashes;
+        let replacement: std::sync::Arc<dyn Hand> = std::sync::Arc::new(
+            crate::hands::read::ConfiguredReadHand::new(line_hashes, lsp),
+        );
+        if let Some(slot) = self.hands.iter_mut().find(|h| h.def().name == "read") {
+            *slot = replacement;
+        } else {
+            self.hands.push(replacement);
+        }
+    }
+
+    /// Enable/disable the prompt-cache firewall (`[context] cache_firewall`).
+    pub fn set_cache_firewall(&mut self, on: bool) {
+        self.cache_firewall = on;
+    }
+
+    /// Current cached-prefix watermark (`None` when uncached).
+    pub fn cached_through(&self) -> Option<usize> {
+        self.cached_through
     }
 
     /// Set the LSP diagnostics manager (engine bootstrap).
@@ -2763,6 +2959,8 @@ impl Voice {
         self.digest = Some(summary.clone());
         self.digest_revision += 1;
         self.last_digest = Some((summary, kept_from));
+        self.cached_through = None;
+        self.cached_tokens = 0;
         // pressure reflects the real post-digest estimate: the persistent
         // digest only — the pressure formula already adds the tail budget
         let digest_tokens =
@@ -2794,7 +2992,19 @@ impl Voice {
             if text.trim().is_empty() {
                 continue;
             }
-            let mut body: String = text.lines().take(400).collect::<Vec<_>>().join("\n");
+            let mut body: String = text
+                .lines()
+                .take(400)
+                .enumerate()
+                .map(|(i, line)| {
+                    if self.read_line_hashes {
+                        format!("{}:{}\t{line}", i + 1, crate::hands::read::line_hash(line))
+                    } else {
+                        line.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             if text.lines().count() > 400 {
                 body.push_str("\n… (truncated at 400 lines)");
             }
@@ -2832,7 +3042,38 @@ impl Voice {
     /// First matching configured rule's verdict for this call — the
     /// shared `evaluate_rules` matcher (same fn `ka rules check` uses).
     fn match_rule(&self, call: &ToolCall) -> Option<crate::config::Verdict> {
-        crate::config::evaluate_rules(&self.rules_cfg, &call.tool, &call.primary_arg())
+        let targets = write_target_args(&call.tool, &call.arguments);
+        if targets.len() > 1 {
+            // Multi-file edit batch: most restrictive verdict wins
+            // (Deny > Ask > Allow; Allow only if every target is allowed).
+            let mut saw_ask = false;
+            let mut all_allow = true;
+            for t in &targets {
+                match crate::config::evaluate_rules(&self.rules_cfg, &call.tool, t) {
+                    Some(crate::config::Verdict::Deny) => {
+                        return Some(crate::config::Verdict::Deny);
+                    }
+                    Some(crate::config::Verdict::Ask) => {
+                        saw_ask = true;
+                        all_allow = false;
+                    }
+                    Some(crate::config::Verdict::Allow) => {}
+                    None => all_allow = false,
+                }
+            }
+            if saw_ask {
+                return Some(crate::config::Verdict::Ask);
+            }
+            if all_allow {
+                return Some(crate::config::Verdict::Allow);
+            }
+            return None;
+        }
+        let primary = targets
+            .first()
+            .cloned()
+            .unwrap_or_else(|| call.primary_arg());
+        crate::config::evaluate_rules(&self.rules_cfg, &call.tool, &primary)
     }
 
     /// Truncate history so it ends just before the Nth-last user
@@ -2952,6 +3193,11 @@ impl Voice {
                 .join("\n");
             if let Some(last) = msgs.last_mut() {
                 append_line(last, &note);
+            }
+        }
+        if let Some(state) = &self.ephemeral_turn_state {
+            if let Some(last) = msgs.last_mut() {
+                append_line(last, state);
             }
         }
         msgs
@@ -3162,6 +3408,7 @@ impl Voice {
                 input: 0,
                 cost_usd: dialect.priced.then_some(guards.session_spend),
                 elapsed: self.meter_started.elapsed(),
+                cached_through: self.cached_through,
             });
             self.meter_trailers.insert(user_msg_idx, line);
         }
@@ -3399,8 +3646,25 @@ impl Voice {
         let identity = self.load_identity(events).await;
         let todo_visible = visible_specs.iter().any(|s| s.name == "todo");
         let context_visible = visible_specs.iter().any(|s| s.name == "context");
+        let system_workspace = if self.cache_firewall {
+            let live = snap.summary();
+            let pinned = self
+                .frozen_workspace_summary
+                .get_or_insert_with(|| live.clone())
+                .clone();
+            if live != pinned {
+                self.ephemeral_turn_state = Some(format!("[workspace] {live}"));
+            } else {
+                self.ephemeral_turn_state = None;
+            }
+            pinned
+        } else {
+            self.ephemeral_turn_state = None;
+            self.frozen_workspace_summary = None;
+            snap.summary()
+        };
         system.push_str(&core_instructions(
-            &snap.summary(),
+            &system_workspace,
             self.mode,
             &self.hand_ctx.cwd,
             identity.as_deref(),
@@ -3426,6 +3690,7 @@ impl Voice {
         };
         // (the user message was persisted before validation above)
         self.state.loop_counts.clear();
+        self.state.doom_loop_hit = false;
         let mut usage_total = Usage::default();
         let mut assistant_text = String::new();
         // the closing (text-only) round's thinking: step rounds attach
@@ -3451,7 +3716,11 @@ impl Voice {
             // one failure's decision never leaks into the next
             rolled_back_for_heal = false;
             let req = SpeakRequest {
-                effort: parsed.effort.clone().or_else(|| self.effort.clone()),
+                effort: parsed
+                    .effort
+                    .clone()
+                    .or_else(|| self.effort.clone())
+                    .or_else(|| self.routed_effort()),
                 model_id: model_id.clone(),
                 dialect: dialect.clone(),
                 system: system.clone(),
@@ -3567,6 +3836,13 @@ impl Voice {
                                 usage_total.output += usage.output;
                                 usage_total.cache_read += usage.cache_read;
                                 usage_total.cache_write += usage.cache_write;
+                                let cached_now = usage.cache_read.saturating_add(usage.cache_write);
+                                if cached_now > 0 && !self.history.is_empty() {
+                                    self.cached_through = Some(self.history.len() - 1);
+                                    self.cached_tokens = cached_now;
+                                }
+                                self.last_input_price_per_m =
+                                    dialect.priced.then_some(dialect.price.input_per_mtok);
                                 self.last_context = usage.input
                                     + usage.cache_read
                                     + usage.cache_write
@@ -3760,6 +4036,18 @@ impl Voice {
                         .await
                     {
                         self.apply_digest(summary, self.ratio);
+                        let rehydrated = self.reinject_hot_files(5, 6144);
+                        if !rehydrated.is_empty() {
+                            events
+                                .send(Event::Note {
+                                    message: format!(
+                                        "rehydrated {} ledger-hot file(s) after overflow digest",
+                                        rehydrated.len()
+                                    ),
+                                })
+                                .await
+                                .ok();
+                        }
                         continue 'outer;
                     }
                 }
@@ -4085,27 +4373,33 @@ impl Voice {
                 // futures chained in call order (the second verify sees
                 // the first write). Distinct groups and non-write calls
                 // stay fully concurrent.
-                let write_target = |call: &ToolCall| match call.tool.as_str() {
-                    "edit" | "write" => call
-                        .arguments
-                        .get("path")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string),
-                    // write-through LSP hands take their target under
-                    // `file` (lsp_actions/lsp_format) or `to` for
-                    // kind:"file" renames (the move destination is the
-                    // write target)
-                    "lsp_rename" | "lsp_actions" | "lsp_format" => call
-                        .arguments
-                        .get("file")
-                        .or_else(|| call.arguments.get("to"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string),
-                    _ => None,
+                let write_targets = |call: &ToolCall| -> Vec<String> {
+                    match call.tool.as_str() {
+                        "edit" => crate::hands::edit::target_paths(&call.arguments),
+                        "write" => call
+                            .arguments
+                            .get("path")
+                            .and_then(serde_json::Value::as_str)
+                            .map(|s| vec![s.to_string()])
+                            .unwrap_or_default(),
+                        // write-through LSP hands take their target under
+                        // `file` (lsp_actions/lsp_format) or `to` for
+                        // kind:"file" renames (the move destination is the
+                        // write target)
+                        "lsp_rename" | "lsp_actions" | "lsp_format" => call
+                            .arguments
+                            .get("file")
+                            .or_else(|| call.arguments.get("to"))
+                            .and_then(serde_json::Value::as_str)
+                            .map(|s| vec![s.to_string()])
+                            .unwrap_or_default(),
+                        _ => Vec::new(),
+                    }
                 };
                 // group keys are RESOLVED paths (~/ expansion + cwd join,
                 // `.` components normalized) so two spellings of one
-                // file cannot race as separate groups
+                // file cannot race as separate groups; multi-file edit
+                // batches merge any intersecting path groups.
                 let mut group_by_path: HashMap<std::path::PathBuf, usize> = HashMap::new();
                 let mut members_of: Vec<Vec<(usize, std::sync::Arc<dyn Hand>)>> = Vec::new();
                 // same-path groups chain members in ONE task: a panic
@@ -4115,34 +4409,57 @@ impl Voice {
                 // harvests it before filling the remaining slots
                 let flushed = flushed_map();
                 for (idx, hand) in approved {
-                    let group = match write_target(&step_calls[idx]) {
-                        Some(path) => {
-                            // resolve AND lexically normalize (`.`/`..`
-                            // collapsed): components().collect() keeps a
-                            // leading CurDir and ParentDir, so `./a.rs`
-                            // and `src/../a.rs` would otherwise race as
-                            // separate groups
-                            let resolved = crate::hands::protected::normalize(
-                                &crate::hands::read::resolve(&self.hand_ctx, &path),
-                            );
-                            match group_by_path.get(&resolved) {
-                                Some(g) => *g,
-                                None => {
-                                    let g = members_of.len();
-                                    group_by_path.insert(resolved, g);
-                                    members_of.push(Vec::new());
-                                    g
+                    let targets = write_targets(&step_calls[idx]);
+                    let group = if targets.is_empty() {
+                        members_of.push(Vec::new());
+                        members_of.len() - 1
+                    } else {
+                        let resolved: Vec<std::path::PathBuf> = targets
+                            .iter()
+                            .map(|p| {
+                                crate::hands::protected::normalize(&crate::hands::read::resolve(
+                                    &self.hand_ctx,
+                                    p,
+                                ))
+                            })
+                            .collect();
+                        let mut existing: Vec<usize> = resolved
+                            .iter()
+                            .filter_map(|p| group_by_path.get(p).copied())
+                            .collect();
+                        existing.sort_unstable();
+                        existing.dedup();
+                        let target_g = match existing.first().copied() {
+                            Some(g) => {
+                                // merge any additional overlapping groups into g
+                                for &other in &existing[1..] {
+                                    let moved = std::mem::take(&mut members_of[other]);
+                                    members_of[g].extend(moved);
+                                    for val in group_by_path.values_mut() {
+                                        if *val == other {
+                                            *val = g;
+                                        }
+                                    }
                                 }
+                                g
                             }
+                            None => {
+                                let g = members_of.len();
+                                members_of.push(Vec::new());
+                                g
+                            }
+                        };
+                        for p in resolved {
+                            group_by_path.insert(p, target_g);
                         }
-                        None => {
-                            members_of.push(Vec::new());
-                            members_of.len() - 1
-                        }
+                        target_g
                     };
                     members_of[group].push((idx, hand));
                 }
                 for members in members_of {
+                    if members.is_empty() {
+                        continue;
+                    }
                     // resolve each member's call + ctx (a "this run"
                     // sandbox grant rides exactly its call)
                     let mut prepared = Vec::with_capacity(members.len());
@@ -4179,6 +4496,7 @@ impl Voice {
                     task_idx.insert(handle.id(), idxs);
                 }
                 let mut mode_change: Option<ka_protocol::Mode> = None;
+                let mut pending_code_ask: Option<(AskId, oneshot::Sender<bool>)> = None;
                 while !in_flight.is_empty() {
                     tokio::select! {
                         biased;
@@ -4186,14 +4504,45 @@ impl Voice {
                         // children die via their drop guards
                         maybe_cmd = commands.recv() => match maybe_cmd {
                             None | Some(Command::Abort) => {
+                                if let Some((_, reply)) = pending_code_ask.take() {
+                                    let _ = reply.send(false);
+                                }
                                 aborted = true;
                                 break;
+                            }
+                            Some(Command::Answer { question, choice }) => {
+                                if let Some((ask_id, reply)) = pending_code_ask.take() {
+                                    if ask_id == question {
+                                        let _ = reply.send(choice == 0);
+                                    } else {
+                                        pending_code_ask = Some((ask_id, reply));
+                                    }
+                                }
                             }
                             Some(Command::Steer { text }) => steers.push(text),
                             Some(Command::Queue { text }) => queue.push_back(text),
                             Some(Command::SetMode { mode }) => mode_change = Some(mode),
                             Some(_) => {}
                         },
+                        Some(req) = self.code_ask_rx.recv(), if pending_code_ask.is_none() => {
+                            self.state.ask_counter += 1;
+                            let id = AskId(format!("code-ask-{}", self.state.ask_counter));
+                            events
+                                .send(Event::Ask {
+                                    id: id.clone(),
+                                    questions: vec![AskQuestion {
+                                        text: format!("code script: {}", req.question),
+                                        options: vec![
+                                            "allow once".to_string(),
+                                            "deny".to_string(),
+                                        ],
+                                        detail: None,
+                                    }],
+                                })
+                                .await
+                                .ok();
+                            pending_code_ask = Some((id, req.reply));
+                        }
                         joined = in_flight.join_next() => match joined {
                             Some(Ok(results)) => {
                                 for (idx, output, steer) in results {
@@ -4334,6 +4683,7 @@ impl Voice {
                     input: usage_total.input,
                     cost_usd: running_cost,
                     elapsed: self.meter_started.elapsed(),
+                    cached_through: self.cached_through,
                 });
                 // an overlay on the wire, never part of the stored result —
                 // and only the latest tool result carries one
@@ -4485,33 +4835,16 @@ impl Voice {
             // carries the actual command
             return (!clean.is_empty()).then(|| format!("model: {clean}"));
         }
-        if call.tool != "edit" && call.tool != "write" {
+        if call.tool == "edit" {
+            return crate::hands::edit::preview_diff(&self.hand_ctx, &call.arguments);
+        }
+        if call.tool != "write" {
             return None;
         }
         let path = call.arguments.get("path")?.as_str()?;
         let full = crate::hands::read::resolve(&self.hand_ctx, path);
         let old = std::fs::read_to_string(&full).unwrap_or_default();
-        let new = match call.tool.as_str() {
-            "write" => call.arguments.get("content")?.as_str()?.to_string(),
-            _ => {
-                let old_str = call.arguments.get("old")?.as_str()?;
-                let new_str = call.arguments.get("new")?.as_str()?;
-                let replace_all = call
-                    .arguments
-                    .get("replace_all")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false);
-                let count = old.matches(old_str).count();
-                if count == 0 || (count > 1 && !replace_all) {
-                    return None;
-                }
-                if replace_all {
-                    old.replace(old_str, new_str)
-                } else {
-                    old.replacen(old_str, new_str, 1)
-                }
-            }
-        };
+        let new = call.arguments.get("content")?.as_str()?.to_string();
         let diff = crate::hands::unified_diff(path, &old, &new, 24);
         (!diff.is_empty()).then_some(diff)
     }
@@ -5055,6 +5388,7 @@ impl Voice {
             return None;
         }
         if count >= 3 && rule.is_some() {
+            self.state.doom_loop_hit = true;
             match rule {
                 Some(crate::config::Verdict::Deny) => {
                     return Some(
@@ -5111,6 +5445,7 @@ impl Voice {
         // default trip (no rule): unchanged at 4+ — an Ask rule owns the
         // threshold from 3 upward and never falls through to this
         if count >= 4 && rule.is_none() {
+            self.state.doom_loop_hit = true;
             return Some(
                 loop_refused(
                     call,
@@ -5193,8 +5528,14 @@ impl Voice {
                 hardstop(&command, &analysis).map(|s| s.reason)
             }
             Clearance::Write => {
-                crate::hands::protected::reason(&self.hand_ctx.cwd, &call.primary_arg())
-                    .map(str::to_string)
+                for target in write_target_args(&call.tool, &call.arguments) {
+                    if let Some(reason) =
+                        crate::hands::protected::reason(&self.hand_ctx.cwd, &target)
+                    {
+                        return Some(reason.to_string());
+                    }
+                }
+                None
             }
             _ => None,
         }
@@ -5235,22 +5576,18 @@ impl Voice {
         // mode logic so free mode or readonly plans-dir cannot wave them
         // through.
         if clearance == Clearance::Write {
-            if let Some(reason) =
-                crate::hands::protected::reason(&self.hand_ctx.cwd, &call.primary_arg())
-            {
-                if self.mode == ka_protocol::Mode::Readonly {
-                    return Gate::Deny {
-                        reason: format!(
-                            "plan mode is read-only (protected path — {reason}): `{}`",
-                            call.primary_arg()
-                        ),
-                    };
+            for target in write_target_args(&call.tool, &call.arguments) {
+                if let Some(reason) = crate::hands::protected::reason(&self.hand_ctx.cwd, &target) {
+                    if self.mode == ka_protocol::Mode::Readonly {
+                        return Gate::Deny {
+                            reason: format!(
+                                "plan mode is read-only (protected path — {reason}): `{target}`"
+                            ),
+                        };
+                    }
+                    let question = format!("PROTECTED — {reason}: `{target}`. Proceed anyway?");
+                    return self.ask_gate(question, false);
                 }
-                let question = format!(
-                    "PROTECTED — {reason}: `{}`. Proceed anyway?",
-                    call.primary_arg()
-                );
-                return self.ask_gate(question, false);
             }
         }
         // configured rules: first match wins, before mode logic
@@ -5296,16 +5633,19 @@ impl Voice {
                     let plans_dir = crate::hands::protected::canonicalize_deepest(
                         &crate::project_root(&self.hand_ctx.cwd).join(".ka/plans"),
                     );
-                    let path =
-                        crate::hands::read::resolve_normalized(&self.hand_ctx, &call.primary_arg());
-                    if path.starts_with(&plans_dir) {
+                    let targets = write_target_args(&call.tool, &call.arguments);
+                    let bad = targets.iter().find(|t| {
+                        let path = crate::hands::read::resolve_normalized(&self.hand_ctx, t);
+                        !path.starts_with(&plans_dir)
+                    });
+                    if bad.is_none() && !targets.is_empty() {
                         Gate::Allow
                     } else {
+                        let offending = bad.cloned().unwrap_or_else(|| call.primary_arg());
                         Gate::Deny {
                             reason: format!(
-                                "plan mode is read-only except .ka/plans/ (got {:?}); \
-use /build to switch to implementation",
-                                call.primary_arg()
+                                "plan mode is read-only except .ka/plans/ (got {offending:?}); \
+use /build to switch to implementation"
                             ),
                         }
                     }
@@ -5594,12 +5934,12 @@ async fn run_admitted_call(
     // results as informational context — never errors (opencode
     // #9102: diagnostics must not read as tool failure)
     if !output.is_error && (call.tool == "edit" || call.tool == "write") {
-        if let Some(path) = call
-            .arguments
-            .get("path")
-            .and_then(serde_json::Value::as_str)
+        let touched = write_target_args(&call.tool, &call.arguments);
         {
-            edited.lock().push(path.to_string());
+            let mut list = edited.lock();
+            for path in &touched {
+                list.push(path.clone());
+            }
         }
         if let Some(lsp) = lsp.as_ref() {
             enrich_with_lsp(&mut output, &call, ctx, lsp).await;
@@ -5658,52 +5998,58 @@ async fn enrich_with_lsp(
     ctx: &HandContext,
     lsp: &LspSlot,
 ) {
-    let Some(path_arg) = call
-        .arguments
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let paths = write_target_args(&call.tool, &call.arguments);
+    if paths.is_empty() {
         return;
-    };
-    let full = crate::hands::read::resolve(ctx, path_arg);
-    let Ok(text) = std::fs::read_to_string(&full) else {
-        return;
-    };
-    // the manager is a cheap handle: internal locks are held only per
-    // call, so concurrent edits never serialize on the poll
+    }
     let mgr = lsp.clone();
-    // touch reports whether content actually went to a server; when it
-    // didn't (disabled, unknown language, unconfigured, still starting)
-    // there is nothing to poll — skipping the wait keeps default-config
-    // edits fast
-    if !mgr.touch(&full, &text).await {
+    let mut all_rendered: Vec<String> = Vec::new();
+    for path_arg in &paths {
+        let full = crate::hands::read::resolve(ctx, path_arg);
+        let Ok(text) = std::fs::read_to_string(&full) else {
+            continue;
+        };
+        // Snapshot pre-edit cached diagnostics (if any) so newly introduced
+        // issues are clearly tagged vs pre-existing ones.
+        let prior: HashSet<String> = mgr
+            .diagnostics(&full)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if !mgr.touch(&full, &text).await {
+            continue;
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2500);
+        let mut rendered = mgr.diagnostics(&full);
+        while rendered.is_none() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            rendered = mgr.diagnostics(&full);
+        }
+        let Some(rendered) = rendered else {
+            continue;
+        };
+        if rendered.is_empty() {
+            continue;
+        }
+        for line in rendered {
+            let tagged = if !prior.is_empty() && !prior.contains(&line) {
+                format!("[new] {line}")
+            } else {
+                line
+            };
+            if paths.len() > 1 {
+                all_rendered.push(format!("{path_arg}: {tagged}"));
+            } else {
+                all_rendered.push(tagged);
+            }
+        }
+    }
+    if all_rendered.is_empty() {
         return;
     }
-    // 2.5s budget: a warm rust-analyzer flycheck publish measures
-    // ~1.5s after didChange (2026-09 host measurement); the extra
-    // second is headroom. Cold first-ever checks still lose the race
-    // by design — later edits get the diagnostics.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(2500);
-    // None = server hasn't published for THIS content yet (the cache was
-    // invalidated on touch); a published-empty result also exits the
-    // loop immediately (clean file). The prior edit's diagnostics can
-    // never leak through here.
-    let mut rendered = mgr.diagnostics(&full);
-    while rendered.is_none() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        rendered = mgr.diagnostics(&full);
-    }
-    let Some(rendered) = rendered else {
-        return;
-    };
-    if rendered.is_empty() {
-        return;
-    }
-    // the block is appended after execute_approved's redaction — apply
-    // the same one-way redaction here (diagnostics quote file text)
     let block = crate::hands::secrets::redact(&format!(
         "\n<lsp-diagnostics note=\"informational context — your edit succeeded\">\n{}\n</lsp-diagnostics>",
-        rendered.join("\n")
+        all_rendered.join("\n")
     ));
     output.content.push_str(&block);
 }
@@ -5717,13 +6063,18 @@ async fn enrich_with_lint(
     ctx: &HandContext,
     verify: &crate::config::Verify,
 ) {
-    let Some(path) = call
-        .arguments
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-    else {
-        return;
-    };
+    let paths = write_target_args(&call.tool, &call.arguments);
+    for path in paths {
+        enrich_one_lint(output, &path, ctx, verify).await;
+    }
+}
+
+async fn enrich_one_lint(
+    output: &mut ToolOutput,
+    path: &str,
+    ctx: &HandContext,
+    verify: &crate::config::Verify,
+) {
     let rel = path.replace('\\', "/");
     let base = rel.rsplit('/').next().unwrap_or(rel.as_str());
     let Some(rule) = verify
@@ -6696,6 +7047,8 @@ pub(crate) struct MeterReading {
     pub input: u64,
     pub cost_usd: Option<f64>,
     pub elapsed: Duration,
+    /// Prompt-cache watermark (`Some(pin)` appends `pin<=#pin` to the meter).
+    pub cached_through: Option<usize>,
 }
 
 /// Format the one-line model-facing resource meter (`[context] model_meter`).
@@ -6709,8 +7062,9 @@ pub(crate) fn format_model_meter(reading: &MeterReading) -> String {
         input,
         cost_usd,
         elapsed,
+        cached_through,
     } = *reading;
-    let mut parts = Vec::with_capacity(5);
+    let mut parts = Vec::with_capacity(6);
     parts.push(format!("[ka] step {step}"));
     if let Some(pct) = used.saturating_mul(100).checked_div(window) {
         parts.push(format!(
@@ -6728,6 +7082,9 @@ pub(crate) fn format_model_meter(reading: &MeterReading) -> String {
         if let Some(hit) = cache_read.saturating_mul(100).checked_div(total_in) {
             parts.push(format!("cache {hit}%"));
         }
+    }
+    if let Some(pin) = cached_through {
+        parts.push(format!("pin<=#{pin}"));
     }
     if let Some(c) = cost_usd {
         parts.push(format!("${c:.2}"));
@@ -6769,7 +7126,23 @@ pub(crate) fn call_detail(tool: &str, arguments: &serde_json::Value) -> String {
                 (None, None) => String::new(),
             }
         }
-        "edit" | "write" | "read" => str_arg("path")
+        "edit" => {
+            let paths = crate::hands::edit::target_paths(arguments);
+            if paths.len() > 1 {
+                let first = flat(&paths[0]);
+                let base = first.rsplit('/').next().unwrap_or(&first);
+                format!("{} files ({}, …)", paths.len(), head(base, 18))
+            } else {
+                paths
+                    .first()
+                    .map(|p| {
+                        let clean = flat(p);
+                        head(clean.rsplit('/').next().unwrap_or(&clean), 32)
+                    })
+                    .unwrap_or_default()
+            }
+        }
+        "write" | "read" => str_arg("path")
             .map(|p| {
                 let clean = flat(p);
                 head(clean.rsplit('/').next().unwrap_or(&clean), 32)
@@ -6779,6 +7152,29 @@ pub(crate) fn call_detail(tool: &str, arguments: &serde_json::Value) -> String {
             .map(|p| head(&flat(p), 32))
             .unwrap_or_default(),
         _ => String::new(),
+    }
+}
+
+/// Return all write target paths for a tool call: multi-file `edit` batches
+/// return every `edits[*].path`, while single-path write tools return their
+/// primary argument.
+pub(crate) fn write_target_args(tool: &str, arguments: &serde_json::Value) -> Vec<String> {
+    if tool == "edit" {
+        let paths = crate::hands::edit::target_paths(arguments);
+        if !paths.is_empty() {
+            return paths;
+        }
+    }
+    let call = ToolCall {
+        id: String::new(),
+        tool: tool.to_string(),
+        arguments: arguments.clone(),
+    };
+    let primary = call.primary_arg();
+    if primary.is_empty() {
+        Vec::new()
+    } else {
+        vec![primary]
     }
 }
 
@@ -11100,6 +11496,7 @@ mod tests {
             input: 16_000,
             cost_usd: Some(0.18),
             elapsed: std::time::Duration::from_secs(90),
+            cached_through: None,
         });
         assert_eq!(
             full,
@@ -11116,6 +11513,7 @@ mod tests {
             input: 16_000,
             cost_usd: None,
             elapsed: std::time::Duration::from_secs(5),
+            cached_through: None,
         });
         assert_eq!(wrote, "[ka] step 2 | ctx 1.0k | cache 80% | 5s");
         // unpriced, unknown window, zero cache, sub-minute elapsed
@@ -11128,6 +11526,7 @@ mod tests {
             input: 850,
             cost_usd: None,
             elapsed: std::time::Duration::from_secs(12),
+            cached_through: None,
         });
         assert_eq!(bare, "[ka] step 1 | ctx 850 | 12s");
     }

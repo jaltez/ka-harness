@@ -768,6 +768,195 @@ impl GitSnapshots {
     fn git_code(&self, args: &[&str]) -> Option<i32> {
         self.git_command().args(args).output().ok()?.status.code()
     }
+
+    /// Chronological list of `(turn_index, commit_sha)` snapshots currently
+    /// held for the active strand (excluding failed `None` placeholders).
+    pub fn snapshots_for_strand(&self) -> Vec<(usize, String)> {
+        let strand = self.strand.read().clone();
+        let store = self.store.lock();
+        store
+            .stack
+            .iter()
+            .filter(|s| s.strand == strand)
+            .enumerate()
+            .filter_map(|(idx, s)| s.commit.as_ref().map(|sha| (idx, sha.clone())))
+            .collect()
+    }
+
+    /// Export one snapshot `commit` from the private store into a fresh
+    /// directory `dest` without touching the live working tree or `.git/`.
+    pub fn export_snapshot_tree(&self, commit: &str, dest: &Path) -> Result<(), String> {
+        if let Some(reason) = &self.disabled {
+            return Err(reason.clone());
+        }
+        std::fs::create_dir_all(dest)
+            .map_err(|e| format!("create snapshot export dir {}: {e}", dest.display()))?;
+        let out = self
+            .git_command()
+            .args([
+                "--work-tree",
+                &dest.to_string_lossy(),
+                "checkout",
+                "--force",
+                commit,
+                "--",
+                ".",
+            ])
+            .output()
+            .map_err(|e| format!("export snapshot {commit}: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("export snapshot {commit}: {}", err.trim()));
+        }
+        Ok(())
+    }
+
+    /// Short `git diff --stat` between two snapshot commits in the private store.
+    pub fn diff_stat_between(&self, from_commit: &str, to_commit: &str) -> Result<String, String> {
+        self.git(&["diff", "--stat", from_commit, to_commit])
+    }
+
+    /// Binary-search the active strand's chronological snapshots to pinpoint
+    /// the first snapshot where `test_cmd` fails, exporting each probe into
+    /// an isolated temp directory (never mutating the user's working tree).
+    /// Each probe is capped at 120 seconds (use [`Self::bisect_with_timeout`]
+    /// for a custom cap).
+    pub fn bisect(&self, test_cmd: &str) -> Result<BisectOutcome, String> {
+        self.bisect_with_timeout(test_cmd, Duration::from_secs(120))
+    }
+
+    /// Like [`Self::bisect`], with an explicit per-probe wall-clock timeout:
+    /// a hung test child is killed cleanly and counted as failing rather than
+    /// wedging the blocking pool forever.
+    pub fn bisect_with_timeout(
+        &self,
+        test_cmd: &str,
+        probe_timeout: Duration,
+    ) -> Result<BisectOutcome, String> {
+        let snaps = self.snapshots_for_strand();
+        if snaps.len() < 2 {
+            return Err(format!(
+                "bisect needs at least 2 git snapshots for this strand (found {})",
+                snaps.len()
+            ));
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let probe_root =
+            std::env::temp_dir().join(format!("ka-bisect-{}-{stamp}", std::process::id()));
+        let run_probe = |commit: &str, step: usize| -> Result<bool, String> {
+            let dir = probe_root.join(format!("s{step}"));
+            self.export_snapshot_tree(commit, &dir)?;
+            let mut child = Command::new("sh")
+                .args(["-c", test_cmd])
+                .current_dir(&dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("bisect command failed to spawn: {e}"))?;
+            let deadline = std::time::Instant::now() + probe_timeout;
+            let ok = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break status.success(),
+                    Ok(None) => {
+                        if std::time::Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break false;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return Err(format!("bisect probe wait failed: {e}"));
+                    }
+                }
+            };
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok(ok)
+        };
+
+        let mut probes = 0usize;
+        let first_ok = run_probe(&snaps[0].1, {
+            probes += 1;
+            probes
+        })?;
+        if !first_ok {
+            let _ = std::fs::remove_dir_all(&probe_root);
+            return Ok(BisectOutcome::AlreadyFailing {
+                turn_index: snaps[0].0,
+                commit: snaps[0].1.clone(),
+                probes,
+            });
+        }
+        let last_idx = snaps.len() - 1;
+        let last_ok = run_probe(&snaps[last_idx].1, {
+            probes += 1;
+            probes
+        })?;
+        if last_ok {
+            let _ = std::fs::remove_dir_all(&probe_root);
+            return Ok(BisectOutcome::NeverFailed {
+                checked: snaps.len(),
+                probes,
+            });
+        }
+
+        // Invariant: snaps[lo] passes, snaps[hi] fails
+        let mut lo = 0usize;
+        let mut hi = last_idx;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            let ok = run_probe(&snaps[mid].1, {
+                probes += 1;
+                probes
+            })?;
+            if ok {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&probe_root);
+        let diff_stat = self
+            .diff_stat_between(&snaps[lo].1, &snaps[hi].1)
+            .unwrap_or_default();
+        Ok(BisectOutcome::FirstFailure {
+            last_good_turn: snaps[lo].0,
+            first_bad_turn: snaps[hi].0,
+            last_good_commit: snaps[lo].1.clone(),
+            first_bad_commit: snaps[hi].1.clone(),
+            diff_stat,
+            probes,
+        })
+    }
+}
+
+/// Result of binary-searching turn snapshots with [`GitSnapshots::bisect`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BisectOutcome {
+    /// Even the earliest snapshot failed the command.
+    AlreadyFailing {
+        turn_index: usize,
+        commit: String,
+        probes: usize,
+    },
+    /// Both earliest and latest snapshots passed.
+    NeverFailed { checked: usize, probes: usize },
+    /// Pinpointed the exact transition from passing to failing.
+    FirstFailure {
+        last_good_turn: usize,
+        first_bad_turn: usize,
+        last_good_commit: String,
+        first_bad_commit: String,
+        diff_stat: String,
+        probes: usize,
+    },
 }
 
 /// Spawn a pre-turn git snapshot on the blocking pool and return a
@@ -1580,5 +1769,79 @@ mod tests {
         assert!(fresh.store_dir().exists(), "the live store stays");
         cleanup(&fresh, &dir);
         let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn bisect_pinpoints_first_failing_turn_snapshot() {
+        let dir = temp_repo("bisect");
+        let snaps = GitSnapshots::open(&dir);
+        snaps.set_strand("s-bisect");
+
+        // Turn 0: good
+        std::fs::write(dir.join("val.txt"), "ok\n").unwrap();
+        snaps.checkpoint("t0", 0).unwrap();
+        // Turn 1: still good
+        std::fs::write(dir.join("other.txt"), "x\n").unwrap();
+        snaps.checkpoint("t1", 1).unwrap();
+        // Turn 2: regression introduced!
+        std::fs::write(dir.join("val.txt"), "broken\n").unwrap();
+        snaps.checkpoint("t2", 2).unwrap();
+        // Turn 3: still broken
+        std::fs::write(dir.join("extra.txt"), "y\n").unwrap();
+        snaps.checkpoint("t3", 3).unwrap();
+
+        let outcome = snaps.bisect("grep -qx ok val.txt").unwrap();
+        match outcome {
+            BisectOutcome::FirstFailure {
+                last_good_turn,
+                first_bad_turn,
+                diff_stat,
+                ..
+            } => {
+                assert_eq!(last_good_turn, 1);
+                assert_eq!(first_bad_turn, 2);
+                assert!(diff_stat.contains("val.txt"), "{diff_stat}");
+            }
+            other => panic!("expected FirstFailure, got {other:?}"),
+        }
+        // Live working tree untouched
+        assert_eq!(
+            std::fs::read_to_string(dir.join("val.txt")).unwrap(),
+            "broken\n"
+        );
+        cleanup(&snaps, &dir);
+    }
+
+    #[test]
+    fn bisect_timeout_kills_hung_probe_and_treats_it_as_failing() {
+        let dir = temp_repo("bisect-timeout");
+        let snaps = GitSnapshots::open(&dir);
+        snaps.set_strand("s-bisect-timeout");
+        std::fs::write(dir.join("flag.txt"), "fast\n").unwrap();
+        snaps.checkpoint("t0", 0).unwrap();
+        std::fs::write(dir.join("flag.txt"), "hang\n").unwrap();
+        snaps.checkpoint("t1", 1).unwrap();
+
+        let started = std::time::Instant::now();
+        let outcome = snaps
+            .bisect_with_timeout(
+                "grep -qx fast flag.txt || sleep 30",
+                Duration::from_millis(200),
+            )
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "hung probe must be killed promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(matches!(
+            outcome,
+            BisectOutcome::FirstFailure {
+                last_good_turn: 0,
+                first_bad_turn: 1,
+                ..
+            }
+        ));
+        cleanup(&snaps, &dir);
     }
 }

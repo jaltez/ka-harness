@@ -15,31 +15,103 @@ pub const MAX_LINES: usize = 2_000;
 /// Maximum bytes returned in one read.
 pub const MAX_BYTES: usize = 256_000;
 
-/// The read tool.
+/// Compute a compact 2-char lowercase hex content tag for one line (FNV-1a
+/// folded to 8 bits). Paired with a 1-based line number (`42:a7`), this lets
+/// the `edit` hand verify target lines without forcing the model to parrot
+/// long verbatim `old` blocks.
+pub fn line_hash(line: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in line.as_bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    let folded = (h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24)) as u8;
+    format!("{folded:02x}")
+}
+
+/// Parse a hash-anchored line reference (`"42:a7"` or `"42#a7"`). Returns the
+/// 1-based line number and the normalized 2-char lowercase hex hash.
+pub fn parse_line_anchor(anchor: &str) -> Result<(usize, String), String> {
+    let trimmed = anchor.trim();
+    let Some((num_str, hash_str)) = trimmed.split_once(':').or_else(|| trimmed.split_once('#'))
+    else {
+        return Err(format!(
+            "invalid line anchor {anchor:?}: expected `<line>:<hash>` (e.g. `42:a7`)"
+        ));
+    };
+    let line: usize = num_str.trim().parse().map_err(|_| {
+        format!("invalid line number in anchor {anchor:?}: expected 1-based integer")
+    })?;
+    if line == 0 {
+        return Err(format!(
+            "invalid line number 0 in anchor {anchor:?}: line numbers are 1-based"
+        ));
+    }
+    let hash = hash_str.trim().to_ascii_lowercase();
+    if hash.len() != 2 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid hash in anchor {anchor:?}: expected 2 hex characters (e.g. `42:a7`)"
+        ));
+    }
+    Ok((line, hash))
+}
+
+/// The read tool (unit struct: plain numbered lines unless `hashes: true` is
+/// passed, keeping direct unit callers and MCP read-only surfaces stable).
 pub struct ReadHand;
+
+/// Configured read tool used by live engine voices: respects
+/// `[tools.read] line_hashes` (default true) and optional LSP-backed
+/// structural reads (`outline` / `symbol`).
+pub struct ConfiguredReadHand {
+    line_hashes: bool,
+    lsp: Option<std::sync::Arc<crate::lsp::LspManager>>,
+}
+
+impl ConfiguredReadHand {
+    /// Build with the session's line-hash default and optional LSP manager.
+    pub fn new(line_hashes: bool, lsp: Option<std::sync::Arc<crate::lsp::LspManager>>) -> Self {
+        Self { line_hashes, lsp }
+    }
+}
+
+fn read_hand_def(default_hashes: bool) -> HandDef {
+    let hash_note = if default_hashes {
+        " Lines are prefixed `N:hh\\t` (1-based line + 2-hex content hash) for anchored `edit` ops; pass `hashes: false` for plain `N\\t`."
+    } else {
+        " Pass `hashes: true` to prefix lines with `N:hh\\t` content hashes for anchored `edit` ops."
+    };
+    HandDef {
+        name: "read".to_string(),
+        description: format!(
+            "Read a file. Returns numbered lines. Use offset/limit for ranges, `outline: true` \
+             for a compact symbol table (LSP or structural scan), or `symbol: \"Name\"` to read \
+             just one symbol's span.{hash_note} Directories return a shallow listing. PDFs return \
+             extracted text; zip/jar/apk/whl and tar/tar.gz archives list their members, and \
+             archive_entry reads one member."
+        ),
+        parameters: json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "File path (relative to cwd or absolute)" },
+                "offset": { "type": "integer", "description": "1-based first line" },
+                "limit": { "type": "integer", "description": "Max lines to return" },
+                "hashes": { "type": "boolean", "description": "Prefix lines with 2-hex content hashes (`42:a7\\t`) for hash-anchored edits" },
+                "outline": { "type": "boolean", "description": "Return only the structural symbol outline (declarations + line ranges + start-line anchors)" },
+                "symbol": { "type": "string", "description": "Read only this symbol's span (bare or qualified name like `Voice::run_turn`); mints file into read ledger" },
+                "archive_entry": { "type": "string", "description": "Member path inside an \
+                    archive (zip/jar/apk/whl/tar/tar.gz) to read instead of listing it" }
+            },
+            "required": ["path"]
+        }),
+        clearance: super::Clearance::Read,
+        read_only: true,
+    }
+}
 
 impl Hand for ReadHand {
     fn def(&self) -> HandDef {
-        HandDef {
-            name: "read".to_string(),
-            description: "Read a file. Returns numbered lines. Use offset/limit for ranges. \
-                Directories return a shallow listing. PDFs return extracted text; zip/jar/apk/whl \
-                and tar/tar.gz archives list their members, and archive_entry reads one member."
-                .to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string", "description": "File path (relative to cwd or absolute)" },
-                    "offset": { "type": "integer", "description": "1-based first line" },
-                    "limit": { "type": "integer", "description": "Max lines to return" },
-                    "archive_entry": { "type": "string", "description": "Member path inside an \
-                        archive (zip/jar/apk/whl/tar/tar.gz) to read instead of listing it" }
-                },
-                "required": ["path"]
-            }),
-            clearance: super::Clearance::Read,
-            read_only: true,
-        }
+        read_hand_def(false)
     }
 
     fn execute<'a>(
@@ -47,50 +119,511 @@ impl Hand for ReadHand {
         args: &'a Value,
         ctx: &'a HandContext,
     ) -> Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
-        Box::pin(async move {
-            let Some(path_str) = args.get("path").and_then(Value::as_str) else {
-                return ToolOutput::err("read: missing required 'path'");
-            };
-            let path = resolve(ctx, path_str);
-            let offset = args
-                .get("offset")
-                .and_then(Value::as_u64)
-                .unwrap_or(1)
-                .max(1) as usize;
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .map(|l| (l as usize).min(MAX_LINES))
-                .unwrap_or(MAX_LINES);
+        execute_read(args, ctx, false, None)
+    }
+}
 
-            // File reads are blocking I/O (image payloads reach MBs): run
-            // them on the blocking pool so the single-threaded async
-            // runtime keeps pumping events during the read.
-            let entry = args
-                .get("archive_entry")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+impl Hand for ConfiguredReadHand {
+    fn def(&self) -> HandDef {
+        read_hand_def(self.line_hashes)
+    }
+
+    fn execute<'a>(
+        &'a self,
+        args: &'a Value,
+        ctx: &'a HandContext,
+    ) -> Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
+        execute_read(args, ctx, self.line_hashes, self.lsp.clone())
+    }
+}
+
+fn execute_read<'a>(
+    args: &'a Value,
+    ctx: &'a HandContext,
+    default_hashes: bool,
+    lsp: Option<std::sync::Arc<crate::lsp::LspManager>>,
+) -> Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
+    Box::pin(async move {
+        let Some(path_str) = args.get("path").and_then(Value::as_str) else {
+            return ToolOutput::err("read: missing required 'path'");
+        };
+        let path = resolve(ctx, path_str);
+        let offset = args
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|l| (l as usize).min(MAX_LINES))
+            .unwrap_or(MAX_LINES);
+        let with_hashes = args
+            .get("hashes")
+            .and_then(Value::as_bool)
+            .unwrap_or(default_hashes);
+        let outline = args
+            .get("outline")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let symbol = args
+            .get("symbol")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        if outline || symbol.is_some() {
+            let lsp_syms = match lsp.as_ref() {
+                Some(mgr) => mgr.document_symbols(&path).await,
+                None => None,
+            };
             let ledger = ctx.ledger.clone();
-            let spill = ctx.spill.clone();
-            let cap_mb = ctx.max_image_mb;
             let joined = tokio::task::spawn_blocking(move || {
-                read_blocking(
+                read_structural(
                     &path,
-                    offset,
-                    limit,
-                    cap_mb,
+                    outline,
+                    symbol.as_deref(),
+                    with_hashes,
+                    lsp_syms,
                     &ledger,
-                    &spill,
-                    entry.as_deref(),
                 )
             })
             .await;
-            match joined {
+            return match joined {
                 Ok(output) => output,
                 Err(e) => ToolOutput::err(format!("read: task failed: {e}")),
-            }
+            };
+        }
+
+        // File reads are blocking I/O (image payloads reach MBs): run
+        // them on the blocking pool so the single-threaded async
+        // runtime keeps pumping events during the read.
+        let entry = args
+            .get("archive_entry")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let ledger = ctx.ledger.clone();
+        let spill = ctx.spill.clone();
+        let cap_mb = ctx.max_image_mb;
+        let joined = tokio::task::spawn_blocking(move || {
+            read_blocking(
+                &path,
+                offset,
+                limit,
+                with_hashes,
+                cap_mb,
+                &ledger,
+                &spill,
+                entry.as_deref(),
+            )
         })
+        .await;
+        match joined {
+            Ok(output) => output,
+            Err(e) => ToolOutput::err(format!("read: task failed: {e}")),
+        }
+    })
+}
+
+/// Structural read worker: renders either an outline table (`outline = true`)
+/// or a single symbol's exact line span (`symbol = Some(name)`), preferring
+/// live LSP document symbols and falling back to [`heuristic_outline`].
+fn read_structural(
+    path: &std::path::Path,
+    outline: bool,
+    symbol: Option<&str>,
+    with_hashes: bool,
+    lsp_syms: Option<Vec<crate::lsp::SymbolSpan>>,
+    ledger: &std::sync::Arc<parking_lot::Mutex<crate::hands::Ledger>>,
+) -> ToolOutput {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) => return ToolOutput::err(format!("read {}: {e}", path.display())),
+    };
+    if !meta.is_file() {
+        return ToolOutput::err(format!(
+            "read {}: outline/symbol requires a regular file",
+            path.display()
+        ));
     }
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return ToolOutput::err(format!("read {}: {e}", path.display())),
+    };
+    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let (source, syms) = match lsp_syms {
+        Some(s) if !s.is_empty() => ("lsp", s),
+        _ => ("scan", heuristic_outline(path, &lines)),
+    };
+    if let Some(query) = symbol {
+        let matches: Vec<&crate::lsp::SymbolSpan> = syms
+            .iter()
+            .filter(|s| {
+                s.qualified == query
+                    || s.name == query
+                    || s.qualified.ends_with(&format!("::{query}"))
+                    || s.qualified.ends_with(&format!(".{query}"))
+            })
+            .collect();
+        if matches.is_empty() {
+            let preview: Vec<String> = syms
+                .iter()
+                .take(25)
+                .map(|s| {
+                    format!(
+                        "{} {} (L{}-{})",
+                        s.kind, s.qualified, s.start_line, s.end_line
+                    )
+                })
+                .collect();
+            let list = if preview.is_empty() {
+                "(no symbols detected in this file)".to_string()
+            } else {
+                preview.join("\n")
+            };
+            return ToolOutput::err(format!(
+                "read {}: symbol {query:?} not found ({source}). Available symbols:\n{list}",
+                path.display()
+            ));
+        }
+        // Prefer exact qualified match if multiple suffix matches exist
+        let chosen = matches
+            .iter()
+            .find(|s| s.qualified == query)
+            .copied()
+            .unwrap_or(matches[0]);
+        ledger.lock().mint(path, &meta);
+        let start = chosen.start_line.saturating_sub(1).min(lines.len());
+        let end = chosen.end_line.min(lines.len());
+        let slice = &lines[start..end];
+        let mut out = format!(
+            "[symbol {} {} L{}-{} ({source})]\n",
+            chosen.kind, chosen.qualified, chosen.start_line, chosen.end_line
+        );
+        out.push_str(&render_window_fmt(start, slice, lines.len(), with_hashes));
+        if matches.len() > 1 && chosen.qualified != query {
+            let others: Vec<String> = matches
+                .iter()
+                .skip(1)
+                .take(5)
+                .map(|s| format!("{} (L{}-{})", s.qualified, s.start_line, s.end_line))
+                .collect();
+            out.push_str(&format!("[other matches: {}]\n", others.join(", ")));
+        }
+        return ToolOutput::ok(out);
+    }
+
+    // outline == true
+    let _ = outline;
+    if syms.is_empty() {
+        return ToolOutput::ok(format!(
+            "[outline {} ({} lines, {source})]\n(no structural symbols detected)\n",
+            path.display(),
+            lines.len()
+        ));
+    }
+    let mut out = format!(
+        "[outline {} ({} symbols, {} lines, {source})]\n",
+        path.display(),
+        syms.len(),
+        lines.len()
+    );
+    for s in &syms {
+        let sig = lines
+            .get(s.start_line.saturating_sub(1))
+            .map(|l| l.trim())
+            .unwrap_or("");
+        let anchor = format!(
+            "{}:{}",
+            s.start_line,
+            line_hash(
+                lines
+                    .get(s.start_line.saturating_sub(1))
+                    .map(String::as_str)
+                    .unwrap_or("")
+            )
+        );
+        let sig_cut: String = sig.chars().take(100).collect();
+        out.push_str(&format!(
+            "{:<9} {:<32} L{:<5}-{:<5} {:<8} {}\n",
+            s.kind, s.qualified, s.start_line, s.end_line, anchor, sig_cut
+        ));
+    }
+    ToolOutput::ok(out)
+}
+
+/// Zero-dependency structural outline scanner for common languages (Rust,
+/// Python, JS/TS, Go, C/C++/Java/Kotlin, Markdown). Used whenever LSP is
+/// unavailable or not yet warm, and by `prewalk` to build a repo symbol atlas.
+pub fn heuristic_outline(path: &std::path::Path, lines: &[String]) -> Vec<crate::lsp::SymbolSpan> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_py = ext == "py" || ext == "pyi";
+    let is_md = ext == "md" || ext == "mdx";
+    let mut syms: Vec<crate::lsp::SymbolSpan> = Vec::new();
+    let mut current_container: Option<(String, usize)> = None; // (name, end_line)
+
+    for (idx, raw) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        if let Some((_, end)) = &current_container {
+            if line_no > *end {
+                current_container = None;
+            }
+        }
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") {
+            continue;
+        }
+        if is_md {
+            if let Some(rest) = trimmed.strip_prefix('#') {
+                let title = rest.trim_start_matches('#').trim();
+                if !title.is_empty() {
+                    syms.push(crate::lsp::SymbolSpan {
+                        name: title.to_string(),
+                        qualified: title.to_string(),
+                        kind: "section",
+                        start_line: line_no,
+                        end_line: line_no,
+                    });
+                }
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+
+        let detected = if is_py {
+            detect_python_symbol(trimmed)
+        } else {
+            detect_brace_symbol(trimmed, &ext)
+        };
+        let Some((kind, name, is_container)) = detected else {
+            continue;
+        };
+        let end_line = if is_py {
+            find_indent_block_end(lines, idx)
+        } else {
+            find_brace_block_end(lines, idx)
+        };
+        let qualified = match (&current_container, is_container) {
+            (Some((parent, _)), false) => format!("{parent}::{name}"),
+            _ => name.clone(),
+        };
+        if is_container {
+            current_container = Some((name.clone(), end_line));
+        }
+        syms.push(crate::lsp::SymbolSpan {
+            name,
+            qualified,
+            kind,
+            start_line: line_no,
+            end_line,
+        });
+    }
+    syms
+}
+
+fn first_ident(s: &str) -> Option<String> {
+    let s = s.trim_start();
+    let ident: String = s
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    (!ident.is_empty()).then_some(ident)
+}
+
+fn detect_python_symbol(trimmed: &str) -> Option<(&'static str, String, bool)> {
+    if let Some(rest) = trimmed.strip_prefix("class ") {
+        return first_ident(rest).map(|n| ("class", n, true));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("async def ")
+        .or_else(|| trimmed.strip_prefix("def "))
+    {
+        return first_ident(rest).map(|n| ("fn", n, false));
+    }
+    None
+}
+
+fn detect_brace_symbol(trimmed: &str, ext: &str) -> Option<(&'static str, String, bool)> {
+    // Strip common visibility/modifier prefixes
+    let mut s = trimmed;
+    for prefix in [
+        "pub(crate) ",
+        "pub(super) ",
+        "pub ",
+        "export default ",
+        "export ",
+        "default ",
+        "async ",
+        "unsafe ",
+        "const ",
+        "static ",
+        "abstract ",
+        "declare ",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+        }
+    }
+    // Rust / TS / JS / Go declarations
+    if let Some(rest) = s.strip_prefix("fn ") {
+        return first_ident(rest).map(|n| ("fn", n, false));
+    }
+    if let Some(rest) = s.strip_prefix("function ") {
+        return first_ident(rest).map(|n| ("fn", n, false));
+    }
+    if let Some(rest) = s.strip_prefix("func ") {
+        // Go: `func (r *Recv) Name(...)` or `func Name(...)`
+        let after_recv = if let Some(after_paren) = rest.strip_prefix('(') {
+            after_paren.split_once(')').map(|(_, r)| r).unwrap_or(rest)
+        } else {
+            rest
+        };
+        return first_ident(after_recv).map(|n| ("fn", n, false));
+    }
+    if let Some(rest) = s.strip_prefix("struct ") {
+        return first_ident(rest).map(|n| ("struct", n, true));
+    }
+    if let Some(rest) = s.strip_prefix("enum ") {
+        return first_ident(rest).map(|n| ("enum", n, true));
+    }
+    if let Some(rest) = s.strip_prefix("trait ") {
+        return first_ident(rest).map(|n| ("trait", n, true));
+    }
+    if let Some(rest) = s.strip_prefix("class ") {
+        return first_ident(rest).map(|n| ("class", n, true));
+    }
+    if let Some(rest) = s.strip_prefix("interface ") {
+        return first_ident(rest).map(|n| ("interface", n, true));
+    }
+    if let Some(rest) = s.strip_prefix("mod ") {
+        return first_ident(rest).map(|n| ("mod", n, true));
+    }
+    if let Some(rest) = s.strip_prefix("type ") {
+        if matches!(ext, "ts" | "tsx" | "go" | "rs") {
+            return first_ident(rest).map(|n| ("type", n, false));
+        }
+    }
+    if let Some(rest) = s.strip_prefix("impl") {
+        if rest.starts_with(' ') || rest.starts_with('<') {
+            // Skip optional generics `impl<T> ...` and extract the target type name
+            let body = if let Some(after_lt) = rest.trim_start().strip_prefix('<') {
+                after_lt.split_once('>').map(|(_, r)| r).unwrap_or(rest)
+            } else {
+                rest
+            };
+            // `impl Trait for Type` -> take `Type`; `impl Type` -> take `Type`
+            let target = body.split_once(" for ").map(|(_, t)| t).unwrap_or(body);
+            return first_ident(target).map(|n| ("impl", n, true));
+        }
+    }
+    None
+}
+
+fn find_indent_block_end(lines: &[String], start_idx: usize) -> usize {
+    let base_indent = lines[start_idx]
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .count();
+    let mut last_non_empty = start_idx + 1;
+    for (i, line) in lines.iter().enumerate().skip(start_idx + 1) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let indent = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+        if indent <= base_indent {
+            return last_non_empty;
+        }
+        last_non_empty = i + 1;
+    }
+    last_non_empty
+}
+
+fn find_brace_block_end(lines: &[String], start_idx: usize) -> usize {
+    let mut depth: i32 = 0;
+    let mut saw_open = false;
+    for (i, line) in lines.iter().enumerate().skip(start_idx) {
+        for ch in line.chars() {
+            if ch == '{' {
+                depth += 1;
+                saw_open = true;
+            } else if ch == '}' {
+                depth -= 1;
+            }
+        }
+        if saw_open && depth <= 0 {
+            return i + 1;
+        }
+        // Single-line declaration (e.g., `type Foo = Bar;` or `mod foo;`)
+        if !saw_open && line.trim_end().ends_with(';') {
+            return i + 1;
+        }
+        // Don't scan forever on unbalanced macros/strings
+        if i - start_idx > 2_000 {
+            return i + 1;
+        }
+    }
+    start_idx + 1
+}
+
+/// Build a compact working-set symbol atlas across up to `max_files` source
+/// files (used by `prewalk` to give the model an immediate architectural map
+/// without reading whole files).
+pub fn working_set_atlas(
+    cwd: &std::path::Path,
+    paths: &[PathBuf],
+    max_files: usize,
+    max_symbols_per_file: usize,
+) -> String {
+    const CODE_EXTS: &[&str] = &[
+        "rs", "py", "ts", "tsx", "js", "jsx", "go", "c", "cc", "cpp", "h", "hpp", "java", "kt",
+    ];
+    let mut rows = Vec::new();
+    for p in paths {
+        if rows.len() >= max_files {
+            break;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !CODE_EXTS.contains(&ext.as_str()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(p) else {
+            continue;
+        };
+        let lines: Vec<String> = text.lines().take(1_500).map(str::to_string).collect();
+        let syms = heuristic_outline(p, &lines);
+        if syms.is_empty() {
+            continue;
+        }
+        let rel = p.strip_prefix(cwd).unwrap_or(p).display();
+        let brief: Vec<String> = syms
+            .iter()
+            .take(max_symbols_per_file)
+            .map(|s| {
+                format!(
+                    "{} {}(L{}-{})",
+                    s.kind, s.qualified, s.start_line, s.end_line
+                )
+            })
+            .collect();
+        let more = if syms.len() > max_symbols_per_file {
+            format!(" (+{} more)", syms.len() - max_symbols_per_file)
+        } else {
+            String::new()
+        };
+        rows.push(format!("- {rel}: {}{more}", brief.join(", ")));
+    }
+    rows.join("\n")
 }
 
 /// Extracted text over this size parks on the spill store; the model
@@ -135,10 +668,12 @@ fn read_line_capped<R: BufRead>(
 
 /// Blocking worker: the whole read — metadata, listing, minting, image
 /// sniffing/base64, rich-format extraction, line windowing.
+#[allow(clippy::too_many_arguments)]
 fn read_blocking(
     path: &std::path::Path,
     offset: usize,
     limit: usize,
+    with_hashes: bool,
     cap_mb: u32,
     ledger: &std::sync::Arc<parking_lot::Mutex<crate::hands::Ledger>>,
     spill: &std::sync::Arc<crate::hands::Spill>,
@@ -241,17 +776,27 @@ fn read_blocking(
         }
         total += 1;
     }
-    ToolOutput::ok(render_window(start, &window, total))
+    ToolOutput::ok(render_window_fmt(start, &window, total, with_hashes))
 }
 
 /// Numbered-line rendering shared by the streaming path and the
-/// extraction paths: `N\tline` rows under the byte cap, plus a
-/// remainder trailer when more lines exist.
+/// extraction paths: `N\tline` (or `N:hh\tline` when `with_hashes` is
+/// set) rows under the byte cap, plus a remainder trailer when more
+/// lines exist.
 fn render_window(start: usize, window: &[String], total: usize) -> String {
+    render_window_fmt(start, window, total, false)
+}
+
+fn render_window_fmt(start: usize, window: &[String], total: usize, with_hashes: bool) -> String {
     let mut out = String::new();
     let mut bytes = 0usize;
     for (i, line) in window.iter().enumerate() {
-        let numbered = format!("{}\t{}\n", start + i + 1, line);
+        let num = start + i + 1;
+        let numbered = if with_hashes {
+            format!("{num}:{}\t{line}\n", line_hash(line))
+        } else {
+            format!("{num}\t{line}\n")
+        };
         bytes += numbered.len();
         if bytes > MAX_BYTES {
             out.push_str("[...byte cap reached; narrow with offset/limit]\n");
@@ -620,6 +1165,19 @@ mod tests {
             ctx.ledger.lock().verify(&dir.join("f.txt")).is_ok(),
             "read must mint ledger"
         );
+        let hashed = ReadHand
+            .execute(
+                &json!({"path": "f.txt", "offset": 2, "limit": 2, "hashes": true}),
+                &ctx,
+            )
+            .await;
+        assert!(!hashed.is_error);
+        let h2 = line_hash("l2");
+        let h3 = line_hash("l3");
+        assert_eq!(
+            hashed.content,
+            format!("2:{h2}\tl2\n3:{h3}\tl3\n[...2 of 5 lines shown; lines 4-5 remain]\n")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -948,6 +1506,57 @@ mod tests {
         let out = ReadHand.execute(&json!({"path": "plain.txt"}), &ctx).await;
         assert!(!out.is_error);
         assert!(ctx.ledger.lock().is_tracked(&dir.join("plain.txt")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn structural_outline_and_symbol_read_with_ledger_mint() {
+        let dir = std::env::temp_dir().join(format!("ka-read-struct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("sample.rs");
+        std::fs::write(
+            &src,
+            "pub struct Engine {\n    x: u32,\n}\n\nimpl Engine {\n    pub fn run(&self) -> u32 {\n        self.x + 1\n    }\n}\n",
+        )
+        .unwrap();
+        let ctx = ctx_for(&dir);
+
+        let outline = ReadHand
+            .execute(&json!({"path": "sample.rs", "outline": true}), &ctx)
+            .await;
+        assert!(!outline.is_error, "{}", outline.content);
+        assert!(
+            outline.content.contains("Engine::run"),
+            "{}",
+            outline.content
+        );
+        assert!(outline.content.contains("struct"), "{}", outline.content);
+
+        let sym = ReadHand
+            .execute(
+                &json!({"path": "sample.rs", "symbol": "Engine::run", "hashes": true}),
+                &ctx,
+            )
+            .await;
+        assert!(!sym.is_error, "{}", sym.content);
+        assert!(sym.content.contains("self.x + 1"), "{}", sym.content);
+        assert!(
+            sym.content.contains(&format!(
+                "6:{}",
+                line_hash("    pub fn run(&self) -> u32 {")
+            )),
+            "{}",
+            sym.content
+        );
+        assert!(
+            ctx.ledger.lock().is_tracked(&src),
+            "symbol read must mint file into ledger"
+        );
+
+        let atlas = working_set_atlas(&dir, std::slice::from_ref(&src), 8, 8);
+        assert!(atlas.contains("sample.rs"), "{atlas}");
+        assert!(atlas.contains("Engine::run"), "{atlas}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

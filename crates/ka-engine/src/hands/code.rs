@@ -77,12 +77,10 @@ exactly one label from the provided list and nothing else.";
 /// posture the gate mirrors. Built once at registration; every
 /// invocation shares it (it holds no per-script state).
 pub struct CodeRouter {
-    /// Hands visible to scripts: the built-in session registry at
-    /// registration time (read, edit, write, bash, glob, grep, todo,
-    /// jobs, cron, monitor, …). Hands registered after it — MCP tools,
-    /// delegate, lsp_*, web — are model-facing only and resolve to
-    /// `unknown tool` here.
-    hands: Vec<Arc<dyn Hand>>,
+    /// Live session hands visible to scripts (synced with the engine's full
+    /// hand table — built-ins, LSP, MCP, web, debug, delegate — excluding
+    /// `"code"` itself so scripts never recurse).
+    hands: Arc<parking_lot::RwLock<Vec<Arc<dyn Hand>>>>,
     /// `[[rules]]`, first-match-wins (same evaluation the gate uses).
     rules: Vec<Rule>,
     /// Session permission mode, SHARED LIVE with the engine
@@ -100,6 +98,10 @@ pub struct CodeRouter {
     /// Session events: a gate ask the script cannot answer surfaces
     /// here as a note so the user still sees what was requested.
     events: tokio::sync::mpsc::Sender<Event>,
+    /// Optional interactive ask bridge: when set, an ask-gated call from
+    /// inside a running script suspends its promise while the surface
+    /// prompts the user (Allow once / Deny) instead of auto-denying.
+    ask_bridge: Option<tokio::sync::mpsc::Sender<crate::voice::CodeAskRequest>>,
     /// The fast-role completion handle (`[roles] fast`); `None` makes
     /// `ka.models.classify` reject until the user configures one.
     fast_role: Option<AuxRole>,
@@ -137,8 +139,12 @@ impl CodeRouter {
         events: tokio::sync::mpsc::Sender<Event>,
         fast_role: Option<AuxRole>,
     ) -> Self {
+        let filtered: Vec<Arc<dyn Hand>> = hands
+            .into_iter()
+            .filter(|h| h.def().name != "code")
+            .collect();
         Self {
-            hands,
+            hands: Arc::new(parking_lot::RwLock::new(filtered)),
             rules,
             mode,
             prompt_policy,
@@ -146,8 +152,107 @@ impl CodeRouter {
             hooks,
             features,
             events,
+            ask_bridge: None,
             fast_role,
         }
+    }
+
+    /// Attach the interactive ask bridge so ask-gated tool calls suspend
+    /// cleanly for user confirmation instead of auto-denying.
+    pub fn with_ask_bridge(
+        mut self,
+        tx: tokio::sync::mpsc::Sender<crate::voice::CodeAskRequest>,
+    ) -> Self {
+        self.ask_bridge = Some(tx);
+        self
+    }
+
+    /// Replace the visible hand table with the live session registry
+    /// (excluding `"code"` to prevent script self-recursion).
+    pub fn sync_hands(&self, hands: Vec<Arc<dyn Hand>>) {
+        let filtered: Vec<Arc<dyn Hand>> = hands
+            .into_iter()
+            .filter(|h| h.def().name != "code")
+            .collect();
+        *self.hands.write() = filtered;
+    }
+
+    /// List all currently enabled tool names visible to scripts.
+    pub fn tools_list(&self) -> Vec<String> {
+        let toggles = self.features.read();
+        let hands = self.hands.read();
+        let mut names: Vec<String> = hands
+            .iter()
+            .map(|h| h.def().name)
+            .filter(|name| toggles.hidden_reason(name).is_none() && toggles.tool_allowed(name))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// `ka.tools.callAll`: execute an array of `{"name": ..., "args": ...}`
+    /// calls. Read-only calls run concurrently via `join_all`; mutating calls
+    /// run sequentially in order so read-modify-write operations never race.
+    pub async fn tools_call_all(self: &Arc<Self>, calls_json: &str, hctx: &HandContext) -> String {
+        let parsed: Value = match serde_json::from_str(calls_json) {
+            Ok(v) => v,
+            Err(e) => return error_json(&format!("callAll: invalid JSON array: {e}")),
+        };
+        let Some(items) = parsed.as_array() else {
+            return error_json("callAll: argument must be a JSON array of {name, args} objects");
+        };
+        let mut specs: Vec<(String, Value, bool)> = Vec::with_capacity(items.len());
+        {
+            let hands = self.hands.read();
+            for item in items {
+                let name = item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let args = item
+                    .get("args")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+                let is_ro = hands
+                    .iter()
+                    .find(|h| h.def().name == name)
+                    .is_some_and(|h| h.def().read_only);
+                specs.push((name, args, is_ro));
+            }
+        }
+        let all_readonly = specs.iter().all(|(_, _, ro)| *ro);
+        let outputs: Vec<String> = if all_readonly {
+            let n = specs.len();
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, (name, args, _)) in specs.into_iter().enumerate() {
+                let router = self.clone();
+                let hctx = hctx.clone();
+                set.spawn(async move {
+                    let args_str = args.to_string();
+                    let out = router.tools_call(&name, &args_str, &hctx).await;
+                    (idx, out)
+                });
+            }
+            let mut ordered = vec![String::new(); n];
+            while let Some(joined) = set.join_next().await {
+                if let Ok((idx, out)) = joined {
+                    if let Some(slot) = ordered.get_mut(idx) {
+                        *slot = out;
+                    }
+                }
+            }
+            ordered
+        } else {
+            let mut out = Vec::with_capacity(specs.len());
+            for (name, args, _) in specs {
+                let args_str = args.to_string();
+                out.push(self.tools_call(&name, &args_str, hctx).await);
+            }
+            out
+        };
+        serde_json::to_string(&outputs).unwrap_or_else(|_| "[]".to_string())
     }
 
     /// `ka.tools.call`: run one routed call and render its outcome as
@@ -187,10 +292,16 @@ impl CodeRouter {
                  it is unavailable"
             ));
         }
-        let Some(hand) = self.hands.iter().find(|h| h.def().name == name).cloned() else {
+        let Some(hand) = self
+            .hands
+            .read()
+            .iter()
+            .find(|h| h.def().name == name)
+            .cloned()
+        else {
             return ToolOutput::err(format!(
-                "unknown tool {name} — scripts can call this session's built-in \
-                 hands by name (read, grep, glob, bash, edit, …)"
+                "unknown tool {name} — call ka.tools.list() to see all available session hands \
+                 (read, grep, glob, edit, bash, lsp_*, mcp_*, …)"
             ));
         };
         // pre_tool_use hooks — the same veto a model call gets. A block
@@ -270,9 +381,43 @@ impl CodeRouter {
             }
             Decision::Deny(reason) => ToolOutput::err(format!("denied: {reason}")),
             Decision::Ask { question } => {
-                // an ask is unanswerable mid-script: the user still sees
-                // what was requested (as a note), the script gets a
-                // denial that says how to unblock it
+                // Interactive ask-bubbling when wired to a live surface:
+                // suspend the script's promise while the user answers Allow/Deny.
+                if let Some(tx) = &self.ask_bridge {
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    if tx
+                        .send(crate::voice::CodeAskRequest {
+                            question: question.clone(),
+                            reply: reply_tx,
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        if let Ok(true) = reply_rx.await {
+                            let mut output = hand.execute(&args, hctx).await;
+                            if hooks_on {
+                                match self.hooks(HookEvent::PostToolUse, name, &args, hctx).await {
+                                    Err(reason) => {
+                                        output.is_error = true;
+                                        output
+                                            .content
+                                            .push_str(&format!("\n[post-tool hook: {reason}]"));
+                                    }
+                                    Ok(steer) => {
+                                        if let Some(feedback) = steer.and_then(|s| s.feedback) {
+                                            output.content.push_str(&format!(
+                                                "\n[hook feedback]\n{feedback}"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            return output;
+                        }
+                        return ToolOutput::err(format!("denied by user: {question}"));
+                    }
+                }
+                // Fallback (headless / tests without ask bridge): note + deny
                 self.events
                     .send(Event::Note {
                         message: format!(
@@ -328,15 +473,44 @@ impl CodeRouter {
         // readonly mode (which must not wave protected paths through
         // via symlinks or traversal).
         if clearance == Clearance::Write {
-            if let Some(reason) = super::protected::reason(&hctx.cwd, &primary) {
-                return self.ask(
-                    format!("PROTECTED — {reason}: `{primary}`. Proceed anyway?"),
-                    false,
-                );
+            for target in crate::voice::write_target_args(name, args) {
+                if let Some(reason) = super::protected::reason(&hctx.cwd, &target) {
+                    return self.ask(
+                        format!("PROTECTED — {reason}: `{target}`. Proceed anyway?"),
+                        false,
+                    );
+                }
             }
         }
         // configured rules: first match wins, before mode logic
-        if let Some(verdict) = evaluate_rules(&self.rules, name, &primary) {
+        let targets = crate::voice::write_target_args(name, args);
+        if targets.len() > 1 {
+            let mut saw_ask = false;
+            let mut all_allow = true;
+            for t in &targets {
+                match evaluate_rules(&self.rules, name, t) {
+                    Some(Verdict::Deny) => return Decision::Deny(format!("rule for {name}")),
+                    Some(Verdict::Ask) => {
+                        saw_ask = true;
+                        all_allow = false;
+                    }
+                    Some(Verdict::Allow) => {}
+                    None => all_allow = false,
+                }
+            }
+            if saw_ask {
+                return self.ask(
+                    format!(
+                        "rule requires confirmation for {name} `{}`",
+                        targets.join(", ")
+                    ),
+                    false,
+                );
+            }
+            if all_allow {
+                return Decision::Allow;
+            }
+        } else if let Some(verdict) = evaluate_rules(&self.rules, name, &primary) {
             return match verdict {
                 Verdict::Allow => Decision::Allow,
                 Verdict::Ask => self.ask(
@@ -361,12 +535,17 @@ impl CodeRouter {
                     let plans_dir = super::protected::canonicalize_deepest(
                         &crate::project_root(&hctx.cwd).join(".ka/plans"),
                     );
-                    let path = super::read::resolve_normalized(hctx, &primary);
-                    if path.starts_with(&plans_dir) {
+                    let targets = crate::voice::write_target_args(name, args);
+                    let bad = targets.iter().find(|t| {
+                        let path = super::read::resolve_normalized(hctx, t);
+                        !path.starts_with(&plans_dir)
+                    });
+                    if bad.is_none() && !targets.is_empty() {
                         Decision::Allow
                     } else {
+                        let offending = bad.cloned().unwrap_or_else(|| primary.clone());
                         Decision::Deny(format!(
-                            "plan mode is read-only except .ka/plans/ (got {primary:?}); \
+                            "plan mode is read-only except .ka/plans/ (got {offending:?}); \
                              use /build to switch to implementation"
                         ))
                     }
@@ -508,7 +687,7 @@ impl CodeHand {
 
     /// Run the script in a fresh runtime; only the final value (or one
     /// actionable error) survives.
-    async fn run_script(&self, script: &str, hctx: &HandContext) -> ToolOutput {
+    async fn run_script(&self, script: &str, script_args: Value, hctx: &HandContext) -> ToolOutput {
         let timeout_ms = self.limits.effective_timeout_ms();
         let memory_mb = self.limits.effective_memory_mb();
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -539,7 +718,17 @@ impl CodeHand {
         let run = async {
             let res = ctx
                 .async_with(async move |ctx| {
-                    run_locked(ctx, router, hctx, script, deadline, timeout_ms, memory_mb).await
+                    run_locked(
+                        ctx,
+                        router,
+                        hctx,
+                        script,
+                        &script_args,
+                        deadline,
+                        timeout_ms,
+                        memory_mb,
+                    )
+                    .await
                 })
                 .await;
             // leftover microtask jobs hold GC references (the async wrapper's
@@ -602,29 +791,34 @@ impl Hand for CodeHand {
     fn def(&self) -> HandDef {
         HandDef {
             name: "code".to_string(),
-            description: "Run a short JavaScript script that orchestrates ka tools and \
-                return ONLY its final value (fewer round-trips than one tool call per \
-                step). Arguments: {\"script\": \"…\"}. Inside the script: \
-                `ka.tools.call(name, argsJson)` awaits one ka tool call (same tools \
-                and permission gate as a direct call; gate refusals resolve to a \
-                `{\"error\": \"…\"}` string — JSON.parse it to branch) and \
+            description: "Run a short JavaScript script (or a trust-gated project macro from \
+                `.ka/scripts/<name>.js`) that orchestrates ka tools and returns ONLY its final \
+                value (fewer round-trips than one tool call per step). Pass `{\"script\": \"…\"}` \
+                or `{\"name\": \"macro\", \"args\": {...}}`. Inside the script: \
+                `ka.tools.call(name, args)` awaits any session tool (built-ins, LSP, MCP, web, …; \
+                accepts an object or JSON string; gate refusals resolve to `{\"error\": \"…\"}`), \
+                `ka.tools.callAll([{name, args}, …])` runs read-only calls concurrently, \
+                `ka.tools.list()` returns available tool names, `ka.args` holds macro args, and \
                 `ka.models.classify(text, labels)` awaits a fast-role classification \
-                `{label, confidence}` (rejects without [roles] fast). No fs/network \
-                access; every run starts fresh (no state between runs). The script's \
-                final `return` value is JSON-serialized back to you; keep scripts \
-                bounded — they abort at the configured timeout and memory cap, and \
-                results over 8 KiB are parked in a spill file."
+                `{label, confidence}`. No fs/network access; fresh runtime per run; results over \
+                8 KiB spill."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "script": {
                         "type": "string",
-                        "description": "JavaScript source; top-level await and return \
-                            are allowed (run inside an async wrapper)"
+                        "description": "Inline JavaScript source; top-level await and return are allowed"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Trust-gated project script macro stem loaded from `.ka/scripts/<name>.js`"
+                    },
+                    "args": {
+                        "type": "object",
+                        "description": "Optional arguments exposed to the script as frozen `ka.args`"
                     }
-                },
-                "required": ["script"]
+                }
             }),
             clearance: Clearance::Exec,
             read_only: false,
@@ -637,10 +831,21 @@ impl Hand for CodeHand {
         ctx: &'a HandContext,
     ) -> std::pin::Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
         Box::pin(async move {
+            let script_args = args
+                .get("args")
+                .cloned()
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            if let Some(name) = args.get("name").and_then(Value::as_str) {
+                let script = match load_project_script(&ctx.cwd, name) {
+                    Ok(s) => s,
+                    Err(e) => return ToolOutput::err(e),
+                };
+                return self.run_script(&script, script_args, ctx).await;
+            }
             let Some(script) = args.get("script").and_then(Value::as_str) else {
-                return ToolOutput::err("code: missing required 'script'");
+                return ToolOutput::err("code: missing required 'script' (or 'name')");
             };
-            self.run_script(script, ctx).await
+            self.run_script(script, script_args, ctx).await
         })
     }
 }
@@ -650,16 +855,18 @@ impl Hand for CodeHand {
 /// Every failure path returns the actionable message for the tool
 /// result (runtime line numbers shift down one — the wrapper owns
 /// source line 1).
+#[allow(clippy::too_many_arguments)]
 async fn run_locked<'js>(
     ctx: Ctx<'js>,
     router: Arc<CodeRouter>,
     hctx: HandContext,
     script: &str,
+    script_args: &Value,
     deadline: Instant,
     timeout_ms: u64,
     memory_mb: u32,
 ) -> Result<String, String> {
-    if let Err(e) = install_bindings(&ctx, &router, &hctx) {
+    if let Err(e) = install_bindings(&ctx, &router, &hctx, script_args) {
         return Err(format!("code: binding setup failed: {e}"));
     }
     let source = wrap_script(script);
@@ -697,6 +904,7 @@ fn install_bindings(
     ctx: &Ctx<'_>,
     router: &Arc<CodeRouter>,
     hctx: &HandContext,
+    script_args: &Value,
 ) -> rquickjs::Result<()> {
     let globals = ctx.globals();
     let call_router = router.clone();
@@ -712,6 +920,23 @@ fn install_bindings(
             }),
         )?,
     )?;
+    let all_router = router.clone();
+    let all_hctx = hctx.clone();
+    globals.set(
+        "__ka_tools_call_all",
+        Function::new(
+            ctx.clone(),
+            Async(move |calls_json: String| {
+                let router = all_router.clone();
+                let hctx = all_hctx.clone();
+                async move { router.tools_call_all(&calls_json, &hctx).await }
+            }),
+        )?,
+    )?;
+    let list_json = serde_json::to_string(&router.tools_list()).unwrap_or_else(|_| "[]".into());
+    globals.set("__ka_tools_list_json", list_json)?;
+    let args_json = serde_json::to_string(script_args).unwrap_or_else(|_| "{}".into());
+    globals.set("__ka_args_json", args_json)?;
     let classify_router = router.clone();
     globals.set(
         "__ka_classify",
@@ -726,7 +951,12 @@ fn install_bindings(
     ctx.eval::<(), _>(
         br#"
 globalThis.ka = {
-    tools: { call: (name, argsJson) => __ka_tools_call(name, argsJson) },
+    args: Object.freeze(JSON.parse(__ka_args_json)),
+    tools: {
+        call: (name, args) => __ka_tools_call(name, typeof args === "string" ? args : JSON.stringify(args ?? {})),
+        callAll: (calls) => __ka_tools_call_all(typeof calls === "string" ? calls : JSON.stringify(calls ?? [])).then((j) => JSON.parse(j)),
+        list: () => JSON.parse(__ka_tools_list_json),
+    },
     models: {
         classify: (text, labels) =>
             __ka_classify(text, labels).then((json) => JSON.parse(json)),
@@ -735,6 +965,29 @@ globalThis.ka = {
 "#,
     )?;
     Ok(())
+}
+
+/// Load a trust-gated project macro `.ka/scripts/<name>.js`. Rejects any
+/// non-stem name (no traversal) and refuses untrusted project directories.
+fn load_project_script(cwd: &std::path::Path, name: &str) -> Result<String, String> {
+    let ok = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !ok {
+        return Err(format!(
+            "code: script name {name:?} must be a bare stem of letters, digits, '-' or '_'"
+        ));
+    }
+    let root = crate::project_root(cwd);
+    if !crate::trust::project_trusted(&root) {
+        return Err(format!(
+            "code: refusing `.ka/scripts/{name}.js` in untrusted project {}",
+            root.display()
+        ));
+    }
+    let path = root.join(".ka").join("scripts").join(format!("{name}.js"));
+    std::fs::read_to_string(&path).map_err(|e| format!("code {}: {e}", path.display()))
 }
 
 /// The classify binding's future: resolves a `{"label": …,
@@ -1034,6 +1287,7 @@ mod tests {
         Code {
             timeout_ms,
             memory_mb,
+            interactive_asks: None,
         }
     }
 
@@ -1457,5 +1711,96 @@ mod tests {
             super::shift_line("at x (evalscript:1:1)"),
             "at x (evalscript:1:1)"
         );
+    }
+
+    #[tokio::test]
+    async fn code_v2_list_call_all_object_args_and_ask_bubbling() {
+        struct TaggedHand {
+            name: &'static str,
+            clearance: Clearance,
+        }
+        impl Hand for TaggedHand {
+            fn def(&self) -> HandDef {
+                HandDef {
+                    name: self.name.to_string(),
+                    description: "test".into(),
+                    parameters: json!({"type": "object"}),
+                    clearance: self.clearance,
+                    read_only: self.clearance == Clearance::Read,
+                }
+            }
+            fn execute<'a>(
+                &'a self,
+                args: &'a Value,
+                _ctx: &'a HandContext,
+            ) -> std::pin::Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
+                Box::pin(async move {
+                    let v = args.get("value").and_then(Value::as_str).unwrap_or("");
+                    ToolOutput::ok(format!("echo:{v}"))
+                })
+            }
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(16);
+        let mode_slot: crate::engine::ModeSlot = Arc::new(parking_lot::RwLock::new(Mode::Ask));
+        let router = Arc::new(
+            CodeRouter::new(
+                vec![
+                    Arc::new(TaggedHand {
+                        name: "echo_ro",
+                        clearance: Clearance::Read,
+                    }),
+                    Arc::new(TaggedHand {
+                        name: "mutate_w",
+                        clearance: Clearance::Write,
+                    }),
+                ],
+                Vec::new(),
+                mode_slot,
+                PromptPolicy::Ask,
+                Vec::new(),
+                Arc::new(Vec::new()),
+                crate::features::FeatureToggles::slot(Vec::new()),
+                events_tx,
+                None,
+            )
+            .with_ask_bridge(tx),
+        );
+        let hand = test_hand(router.clone(), code_limits(None, None));
+
+        // 1. ka.tools.list() + object args + ka.tools.callAll()
+        let out = run(
+            &hand,
+            r#"
+            const list = ka.tools.list();
+            const batch = await ka.tools.callAll([
+                { name: "echo_ro", args: { value: "a" } },
+                { name: "echo_ro", args: { value: "b" } },
+            ]);
+            const single = await ka.tools.call("echo_ro", { value: "c" });
+            return { list, batch, single };
+            "#,
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        let parsed: Value = serde_json::from_str(&out.content).unwrap();
+        assert_eq!(parsed["list"], json!(["echo_ro", "mutate_w"]));
+        assert_eq!(parsed["batch"], json!(["echo:a", "echo:b"]));
+        assert_eq!(parsed["single"], json!("echo:c"));
+
+        // 2. Ask-bubbling: approve once on the ask bridge channel
+        let approver = tokio::spawn(async move {
+            if let Some(req) = rx.recv().await {
+                let _ = req.reply.send(true);
+            }
+        });
+        let out = run(
+            &hand,
+            r#"return await ka.tools.call("mutate_w", { value: "ok" });"#,
+        )
+        .await;
+        approver.await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.content, "\"echo:ok\"");
     }
 }

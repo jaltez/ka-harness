@@ -20,6 +20,7 @@ pub mod palette;
 pub mod panels;
 pub mod plain;
 pub mod recap;
+pub mod review;
 pub mod roster;
 pub mod screen;
 pub mod theme;

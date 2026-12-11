@@ -3,6 +3,7 @@
 //! anthropic-messages), local-endpoint discovery, and token plumbing.
 
 pub mod auth;
+pub mod cassette;
 pub mod client;
 pub mod dialects;
 pub mod discovery;

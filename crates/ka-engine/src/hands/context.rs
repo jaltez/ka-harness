@@ -75,6 +75,15 @@ pub struct ContextState {
     /// Rows in `entries[..persisted_len]` are already in the strand; an
     /// unpersisted `user` row is the live prompt or an operator steer.
     pub persisted_len: usize,
+    /// Prompt-cache watermark: highest history index covered by the active
+    /// provider KV cache prefix (`None` when uncached or unknown). Editing
+    /// any index `<= cached_through` invalidates the cached prefix.
+    pub cached_through: Option<usize>,
+    /// Approximate tokens currently cached in the provider prefix.
+    pub cached_tokens: u64,
+    /// Optional model input price ($ per million tokens) for estimating
+    /// cache-bust re-prefill cost in `inspect` / `drop` / `replace`.
+    pub input_price_per_m: Option<f64>,
     /// Validated edits queued during the current step.
     pub pending: Vec<ContextOp>,
 }
@@ -125,6 +134,10 @@ impl Hand for ContextHand {
                         "minimum": 0,
                         "description": "Inclusive end index of a range to drop (action=drop)"
                     },
+                    "cache_safe": {
+                        "type": "boolean",
+                        "description": "When true (action=drop), automatically skip indices inside the cached prefix so the provider KV cache stays hot"
+                    },
                     "index": {
                         "type": "integer",
                         "minimum": 0,
@@ -155,7 +168,7 @@ impl Hand for ContextHand {
             };
             let mut state = self.slot.lock();
             match action {
-                "inspect" => ToolOutput::ok(render_inspect(&state.entries)),
+                "inspect" => ToolOutput::ok(render_inspect(&state)),
                 "drop" => exec_drop(&mut state, args),
                 "replace" => exec_replace(&mut state, args),
                 other => ToolOutput::err(format!(
@@ -171,7 +184,8 @@ impl Hand for ContextHand {
 /// where the tokens are.
 const INSPECT_MAX_ROWS: usize = 64;
 
-fn render_inspect(entries: &[ContextEntryView]) -> String {
+fn render_inspect(state: &ContextState) -> String {
+    let entries = &state.entries;
     if entries.is_empty() {
         return "context: no prior messages to edit yet".to_string();
     }
@@ -181,6 +195,23 @@ fn render_inspect(entries: &[ContextEntryView]) -> String {
         entries.len(),
         total
     );
+    if let Some(pin) = state.cached_through {
+        let cost_note = state
+            .input_price_per_m
+            .filter(|&p| p > 0.0 && state.cached_tokens > 0)
+            .map(|p| {
+                format!(
+                    " (~${:.3} re-prefill)",
+                    (state.cached_tokens as f64) * p / 1_000_000.0
+                )
+            })
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "Cache firewall: prefix cached through #{pin} (~{} tok){cost_note} — \
+             [C]=cached [.] =uncached; editing <=#{pin} busts KV cache (pass cache_safe:true on drop to preserve)\n",
+            state.cached_tokens
+        ));
+    }
     let shown: Vec<&ContextEntryView> = if entries.len() <= INSPECT_MAX_ROWS {
         entries.iter().collect()
     } else {
@@ -199,8 +230,13 @@ fn render_inspect(entries: &[ContextEntryView]) -> String {
         ranked
     };
     for e in shown {
+        let cache_flag = match state.cached_through {
+            Some(pin) if e.index <= pin => "[C] ",
+            Some(_) => "[.] ",
+            None => "",
+        };
         out.push_str(&format!(
-            "#{:<3} [{:<9}] ~{:>6} tok  {}\n",
+            "{cache_flag}#{:<3} [{:<9}] ~{:>6} tok  {}\n",
             e.index, e.role, e.tokens, e.summary
         ));
     }
@@ -277,6 +313,39 @@ fn exec_drop(state: &mut ContextState, args: &Value) -> ToolOutput {
             expanded.insert(i - 1);
         }
     }
+    let cache_safe = args
+        .get("cache_safe")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut skipped_cached = 0usize;
+    if cache_safe {
+        if let Some(pin) = state.cached_through {
+            let before = expanded.len();
+            expanded.retain(|&i| i > pin);
+            // Re-check pair integrity on the boundary: never orphan a tool
+            // result whose paired assistant call was inside the cached prefix.
+            let mut boundary_drop = Vec::new();
+            for &i in &expanded {
+                if state.entries[i].has_results
+                    && i > 0
+                    && state.entries[i - 1].has_calls
+                    && !expanded.contains(&(i - 1))
+                {
+                    boundary_drop.push(i);
+                }
+            }
+            for i in boundary_drop {
+                expanded.remove(&i);
+            }
+            skipped_cached = before.saturating_sub(expanded.len());
+            if expanded.is_empty() {
+                return ToolOutput::ok(format!(
+                    "cache_safe: skipped {skipped_cached} cached message(s) (prefix pinned through #{pin}); nothing dropped"
+                ));
+            }
+        }
+    }
+
     if expanded.len() >= n {
         return ToolOutput::err(
             "context drop: cannot drop every message; keep at least one message in context",
@@ -285,6 +354,9 @@ fn exec_drop(state: &mut ContextState, args: &Value) -> ToolOutput {
 
     let indices: Vec<usize> = expanded.into_iter().collect();
     let freed: u64 = indices.iter().map(|&i| state.entries[i].tokens).sum();
+    let busted_cache = state
+        .cached_through
+        .filter(|&pin| indices.iter().any(|&i| i <= pin));
     // the tool exists to save tokens: never echo an unbounded index list
     let mut shown = indices
         .iter()
@@ -296,10 +368,20 @@ fn exec_drop(state: &mut ContextState, args: &Value) -> ToolOutput {
         shown.push_str(&format!(" … and {} more", indices.len() - 16));
     }
     state.pending.push(ContextOp::Drop(indices));
-    ToolOutput::ok(format!(
+    let mut msg = format!(
         "scheduled drop of {} (~{freed} tokens freed after this step)",
         shown
-    ))
+    );
+    if skipped_cached > 0 {
+        msg.push_str(&format!(" (cache_safe skipped {skipped_cached} cached)"));
+    }
+    if let Some(pin) = busted_cache {
+        msg.push_str(&format!(
+            "\nnote: crossed cached prefix <=#{pin} (~{} cached tokens will re-prefill on next turn)",
+            state.cached_tokens
+        ));
+    }
+    ToolOutput::ok(msg)
 }
 
 fn exec_replace(state: &mut ContextState, args: &Value) -> ToolOutput {
@@ -331,13 +413,20 @@ fn exec_replace(state: &mut ContextState, args: &Value) -> ToolOutput {
     }
     let before = state.entries[index].tokens;
     let after = (replacement.chars().count() as u64 / 4).max(1);
+    let busted = state.cached_through.filter(|&pin| index <= pin);
     state.pending.push(ContextOp::Replace {
         index,
         replacement: replacement.to_string(),
     });
-    ToolOutput::ok(format!(
-        "scheduled replace of #{index} (~{before} → ~{after} tokens after this step)"
-    ))
+    let mut msg =
+        format!("scheduled replace of #{index} (~{before} → ~{after} tokens after this step)");
+    if let Some(pin) = busted {
+        msg.push_str(&format!(
+            "\nnote: crossed cached prefix <=#{pin} (~{} cached tokens will re-prefill on next turn)",
+            state.cached_tokens
+        ));
+    }
+    ToolOutput::ok(msg)
 }
 
 #[cfg(test)]
@@ -379,8 +468,7 @@ mod tests {
     fn drop_expands_tool_call_pair_automatically() {
         let mut state = ContextState {
             entries: sample_entries(),
-            persisted_len: 0,
-            pending: Vec::new(),
+            ..Default::default()
         };
         let out = exec_drop(&mut state, &json!({"indices": [2]}));
         assert!(!out.is_error, "{}", out.content);
@@ -392,8 +480,7 @@ mod tests {
     fn drop_refuses_emptying_whole_context() {
         let mut state = ContextState {
             entries: sample_entries(),
-            pending: Vec::new(),
-            persisted_len: 0,
+            ..Default::default()
         };
         let out = exec_drop(&mut state, &json!({"start": 0, "end": 2}));
         assert!(out.is_error);
@@ -404,8 +491,7 @@ mod tests {
     fn replace_validates_and_queues_op() {
         let mut state = ContextState {
             entries: sample_entries(),
-            pending: Vec::new(),
-            persisted_len: 0,
+            ..Default::default()
         };
         let out = exec_replace(
             &mut state,
@@ -423,7 +509,10 @@ mod tests {
 
     #[test]
     fn inspect_lists_entries_and_totals() {
-        let text = render_inspect(&sample_entries());
+        let text = render_inspect(&ContextState {
+            entries: sample_entries(),
+            ..Default::default()
+        });
         assert!(text.contains("3 messages, ~9130 tokens"));
         assert!(text.contains("#2"));
         assert!(text.contains("huge file output"));
@@ -448,8 +537,7 @@ mod tests {
             .collect();
         let mut state = ContextState {
             entries,
-            persisted_len: 0,
-            pending: Vec::new(),
+            ..Default::default()
         };
         let out = exec_drop(&mut state, &json!({"start": 0, "end": 38}));
         assert!(!out.is_error, "{}", out.content);
@@ -486,7 +574,7 @@ mod tests {
         let mut state = ContextState {
             entries,
             persisted_len: 3,
-            pending: Vec::new(),
+            ..Default::default()
         };
         let out = exec_drop(&mut state, &json!({"indices": [3]}));
         assert!(out.is_error, "{}", out.content);
@@ -512,7 +600,12 @@ mod tests {
                 summary: format!("row {index}"),
             })
             .collect();
-        let text = render_inspect(&entries);
+        let state = ContextState {
+            entries,
+            persisted_len: 100,
+            ..Default::default()
+        };
+        let text = render_inspect(&state);
         let rows = text.lines().filter(|l| l.starts_with('#')).count();
         assert_eq!(rows, INSPECT_MAX_ROWS, "the listing is bounded");
         assert!(
@@ -523,6 +616,44 @@ mod tests {
         assert!(
             !text.contains("#0 "),
             "the smallest rows are the ones left out"
+        );
+    }
+
+    #[test]
+    fn cache_firewall_inspect_and_cache_safe_drop() {
+        let mut state = ContextState {
+            entries: sample_entries(),
+            persisted_len: 3,
+            cached_through: Some(1),
+            cached_tokens: 40_000,
+            input_price_per_m: Some(3.0),
+            pending: Vec::new(),
+        };
+        let inspected = render_inspect(&state);
+        assert!(inspected.contains("Cache firewall: prefix cached through #1"));
+        assert!(inspected.contains("$0.120 re-prefill"));
+        assert!(inspected.contains("[C] #0"));
+        assert!(inspected.contains("[C] #1"));
+        assert!(inspected.contains("[.] #2"));
+
+        let out = exec_drop(
+            &mut state,
+            &json!({"start": 0, "end": 2, "cache_safe": true}),
+        );
+        assert!(!out.is_error);
+        assert!(
+            out.content.contains("cache_safe: skipped"),
+            "{}",
+            out.content
+        );
+        assert!(state.pending.is_empty());
+
+        let warn = exec_replace(&mut state, &json!({"index": 1, "replacement": "brief"}));
+        assert!(!warn.is_error);
+        assert!(
+            warn.content.contains("crossed cached prefix <=#1"),
+            "{}",
+            warn.content
         );
     }
 }

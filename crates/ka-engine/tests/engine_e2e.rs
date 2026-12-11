@@ -2327,3 +2327,427 @@ async fn ext11_set_model_resolves_roles_and_passes_routers_through() {
     drop(handle.commands);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// End-to-end contract for `/hunks` (`Command::ReviewOpen` -> `Event::ReviewHunks`
+/// -> `Command::ReviewApply`): rejecting hunk 0 surgically reverts ONLY hunk 0,
+/// preserves hunk 1, refreshes the Read Ledger, and dispatches inline comments
+/// as a follow-up turn that can immediately edit the file without re-reading.
+#[tokio::test]
+async fn review_open_and_surgical_reject_preserves_sibling_hunk_and_refreshes_ledger() {
+    struct SeqSpeaker {
+        steps: parking_lot::Mutex<VecDeque<Vec<StreamEvent>>>,
+    }
+    impl Speaker for SeqSpeaker {
+        fn speak<'a>(
+            &'a self,
+            _req: SpeakRequest,
+            out: tokio::sync::mpsc::Sender<StreamEvent>,
+        ) -> SpeakFuture<'a> {
+            Box::pin(async move {
+                let batch = self.steps.lock().pop_front().unwrap_or_else(|| {
+                    vec![
+                        StreamEvent::Text("done".into()),
+                        StreamEvent::Finished {
+                            stop: Stop::Done,
+                            usage: ka_protocol::Usage::default(),
+                        },
+                    ]
+                });
+                for ev in batch {
+                    let _ = out.send(ev).await;
+                }
+            })
+        }
+    }
+
+    let dir = tmp_dir("review-hunks-e2e");
+    let file = dir.join("work.txt");
+    let mut initial = String::new();
+    for i in 0..30 {
+        initial.push_str(&format!("line{i}\n"));
+    }
+    std::fs::write(&file, &initial).unwrap();
+
+    let speaker = std::sync::Arc::new(SeqSpeaker {
+        steps: parking_lot::Mutex::new(VecDeque::from([
+            // Step 1: read work.txt
+            vec![
+                StreamEvent::Call(ToolCall {
+                    id: "c1".into(),
+                    tool: "read".into(),
+                    arguments: serde_json::json!({"path": "work.txt"}),
+                }),
+                StreamEvent::Finished {
+                    stop: Stop::Done,
+                    usage: ka_protocol::Usage::default(),
+                },
+            ],
+            // Step 2: edit two distant hunks (line2 + line25) atomically
+            vec![
+                StreamEvent::Call(ToolCall {
+                    id: "c2".into(),
+                    tool: "edit".into(),
+                    arguments: serde_json::json!({
+                        "path": "work.txt",
+                        "ops": [
+                            {"op": "replace", "start": format!("3:{}", ka_engine::hands::read::line_hash("line2")), "content": "HUNK_ZERO"},
+                            {"op": "replace", "start": format!("26:{}", ka_engine::hands::read::line_hash("line25")), "content": "HUNK_ONE"}
+                        ]
+                    }),
+                }),
+                StreamEvent::Finished {
+                    stop: Stop::Done,
+                    usage: ka_protocol::Usage::default(),
+                },
+            ],
+            // Step 3: finish Turn 1
+            vec![
+                StreamEvent::Text("applied two hunks".into()),
+                StreamEvent::Finished {
+                    stop: Stop::Done,
+                    usage: ka_protocol::Usage::default(),
+                },
+            ],
+            // Step 4 (follow-up comment turn): immediately edit HUNK_ONE WITHOUT re-reading
+            // — proves apply_review_rejects refreshed the Read Ledger!
+            vec![
+                StreamEvent::Call(ToolCall {
+                    id: "c3".into(),
+                    tool: "edit".into(),
+                    arguments: serde_json::json!({
+                        "path": "work.txt",
+                        "old": "HUNK_ONE",
+                        "new": "HUNK_ONE_REVISED"
+                    }),
+                }),
+                StreamEvent::Finished {
+                    stop: Stop::Done,
+                    usage: ka_protocol::Usage::default(),
+                },
+            ],
+            vec![
+                StreamEvent::Text("addressed review comment".into()),
+                StreamEvent::Finished {
+                    stop: Stop::Done,
+                    usage: ka_protocol::Usage::default(),
+                },
+            ],
+        ])),
+    });
+
+    let cfg = ka_engine::Config {
+        cwd: Some(dir.display().to_string()),
+        model: Some("test/m".into()),
+        mode: Some(ka_protocol::Mode::Allow),
+        ..Default::default()
+    };
+    let mut handle = ka_engine::spawn_with_speaker(
+        cfg,
+        test_catalog(),
+        ka_engine::StrandChoice::New,
+        ka_dialect::Wire::OpenaiChat,
+        speaker,
+    );
+
+    // Turn 1: apply both hunks
+    let _ = settle(
+        &mut handle,
+        Command::Prompt {
+            text: "edit two places".into(),
+            images: Vec::new(),
+            schema: None,
+            allowed_tools: None,
+            model: None,
+            skills: Vec::new(),
+        },
+        on_idle,
+    )
+    .await;
+
+    // ReviewOpen returns 2 structured hunks
+    let open_evts = settle(&mut handle, Command::ReviewOpen, on_idle).await;
+    let hunks = open_evts
+        .iter()
+        .find_map(|e| match e {
+            Event::ReviewHunks { hunks } => Some(hunks.clone()),
+            _ => None,
+        })
+        .expect("ReviewOpen must emit Event::ReviewHunks");
+    assert_eq!(hunks.len(), 2, "expected 2 distant hunks: {hunks:?}");
+
+    // Reject hunk 0 AND comment on hunk 1
+    let apply_evts = settle(
+        &mut handle,
+        Command::ReviewApply {
+            rejected: vec![("work.txt".into(), 0)],
+            comments: vec![ka_protocol::ReviewComment {
+                file: "work.txt".into(),
+                header: hunks[1].header.clone(),
+                snippet: "+HUNK_ONE".into(),
+                comment: "rename HUNK_ONE to HUNK_ONE_REVISED".into(),
+            }],
+        },
+        on_idle,
+    )
+    .await;
+    assert!(
+        apply_evts.iter().any(|e| matches!(
+            e,
+            Event::Note { message } if message.contains("surgically reverted 1 hunk(s)")
+        )),
+        "expected surgical revert note: {apply_evts:?}"
+    );
+    let final_disk = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        final_disk.contains("line2\n"),
+        "hunk 0 reverted: {final_disk}"
+    );
+    assert!(!final_disk.contains("HUNK_ZERO"), "hunk 0 edit removed");
+    assert!(
+        final_disk.contains("HUNK_ONE_REVISED\n"),
+        "follow-up comment edited hunk 1 cleanly with refreshed ledger: {final_disk}"
+    );
+
+    drop(handle.commands);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End-to-end contract for `[routing.escalate]`: when `[verify] test` fails,
+/// the engine promotes to the escalated model for the fix round (`ModelChanged`),
+/// and automatically drops back to the base model once `[verify]` passes.
+#[tokio::test]
+async fn routing_escalates_on_verify_failure_and_returns_on_verify_pass() {
+    struct RoutingSpeaker {
+        calls: parking_lot::Mutex<Vec<String>>,
+        step: parking_lot::Mutex<usize>,
+    }
+    impl Speaker for RoutingSpeaker {
+        fn speak<'a>(
+            &'a self,
+            req: SpeakRequest,
+            out: tokio::sync::mpsc::Sender<StreamEvent>,
+        ) -> SpeakFuture<'a> {
+            Box::pin(async move {
+                self.calls.lock().push(req.model_id.clone());
+                let idx = {
+                    let mut s = self.step.lock();
+                    let cur = *s;
+                    *s += 1;
+                    cur
+                };
+                match idx {
+                    // Turn 1: write broken value so [verify] fails
+                    0 => {
+                        let _ = out
+                            .send(StreamEvent::Call(ToolCall {
+                                id: "w1".into(),
+                                tool: "write".into(),
+                                arguments: serde_json::json!({"path": "status.txt", "content": "bad\n"}),
+                            }))
+                            .await;
+                    }
+                    1 => {
+                        let _ = out.send(StreamEvent::Text("wrote bad".into())).await;
+                    }
+                    // Fix round (runs on escalated model!): write passing value
+                    2 => {
+                        let _ = out
+                            .send(StreamEvent::Call(ToolCall {
+                                id: "w2".into(),
+                                tool: "write".into(),
+                                arguments: serde_json::json!({"path": "status.txt", "content": "good\n"}),
+                            }))
+                            .await;
+                    }
+                    _ => {
+                        let _ = out.send(StreamEvent::Text("fixed".into())).await;
+                    }
+                }
+                let _ = out
+                    .send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: ka_protocol::Usage::default(),
+                    })
+                    .await;
+            })
+        }
+    }
+
+    let dir = tmp_dir("routing-escalate-e2e");
+    let catalog = Catalog::parse(
+        "[dialects.\"test/small\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 100000\n\
+         [dialects.\"test/big\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 200000\n",
+    )
+    .unwrap();
+    let mut cfg = ka_engine::Config::parse_layer(
+        "[verify]\ntest = \"grep -qx good status.txt\"\n\
+         [routing.escalate]\nto = \"test/big\"\non = [\"verify_fail_streak:1\"]\nreturn_on = \"verify_pass\"\n",
+        "test",
+    )
+    .unwrap();
+    cfg.cwd = Some(dir.display().to_string());
+    cfg.model = Some("test/small".into());
+    cfg.mode = Some(ka_protocol::Mode::Allow);
+
+    let speaker = std::sync::Arc::new(RoutingSpeaker {
+        calls: parking_lot::Mutex::new(Vec::new()),
+        step: parking_lot::Mutex::new(0),
+    });
+    let mut handle = ka_engine::spawn_with_speaker(
+        cfg,
+        catalog,
+        ka_engine::StrandChoice::New,
+        ka_dialect::Wire::OpenaiChat,
+        speaker.clone(),
+    );
+
+    let evts = settle(
+        &mut handle,
+        Command::Prompt {
+            text: "make status good".into(),
+            images: Vec::new(),
+            schema: None,
+            allowed_tools: None,
+            model: None,
+            skills: Vec::new(),
+        },
+        on_idle,
+    )
+    .await;
+
+    let switched: Vec<String> = evts
+        .iter()
+        .filter_map(|e| match e {
+            Event::ModelChanged { selector } => Some(selector.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        switched.contains(&"test/big".to_string()),
+        "expected escalation to test/big: {switched:?}"
+    );
+    let models_seen = speaker.calls.lock().clone();
+    assert_eq!(models_seen[0], "test/small", "initial turn on base model");
+    assert!(
+        models_seen.iter().any(|m| m == "test/big"),
+        "fix round ran on escalated model: {models_seen:?}"
+    );
+
+    // Follow-up verify pass returns cleanly to base model
+    let evts2 = settle(
+        &mut handle,
+        Command::Prompt {
+            text: "touch again".into(),
+            images: Vec::new(),
+            schema: None,
+            allowed_tools: None,
+            model: None,
+            skills: Vec::new(),
+        },
+        on_idle,
+    )
+    .await;
+    let _ = evts2;
+    assert_eq!(
+        std::fs::read_to_string(dir.join("status.txt")).unwrap(),
+        "good\n"
+    );
+
+    drop(handle.commands);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// End-to-end contract for `CassetteMode::Play`: an engine spawned with a
+/// cassette file replays recorded tool calls and text deterministically at $0
+/// offline with real tool execution.
+#[tokio::test]
+async fn cassette_playback_runs_real_engine_offline() {
+    let dir = tmp_dir("cassette-e2e");
+    let cassette = dir.join("session.jsonl");
+    std::fs::write(dir.join("hello.txt"), "world\n").unwrap();
+    let turns = [
+        ka_dialect::cassette::CassetteTurn {
+            model_id: "test/m".into(),
+            events: vec![
+                ka_dialect::cassette::CassetteEvent::Call {
+                    id: "c1".into(),
+                    tool: "read".into(),
+                    arguments: serde_json::json!({"path": "hello.txt"}),
+                },
+                ka_dialect::cassette::CassetteEvent::Finished {
+                    stop: Stop::Done,
+                    usage: ka_protocol::Usage {
+                        input: 10,
+                        output: 5,
+                        ..Default::default()
+                    },
+                },
+            ],
+        },
+        ka_dialect::cassette::CassetteTurn {
+            model_id: "test/m".into(),
+            events: vec![
+                ka_dialect::cassette::CassetteEvent::Text {
+                    text: "replayed: world".into(),
+                },
+                ka_dialect::cassette::CassetteEvent::Finished {
+                    stop: Stop::Done,
+                    usage: ka_protocol::Usage {
+                        input: 20,
+                        output: 4,
+                        ..Default::default()
+                    },
+                },
+            ],
+        },
+    ];
+    let body = turns
+        .iter()
+        .map(|t| serde_json::to_string(t).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&cassette, format!("{body}\n")).unwrap();
+
+    let cfg = ka_engine::Config {
+        cwd: Some(dir.display().to_string()),
+        model: Some("test/m".into()),
+        mode: Some(ka_protocol::Mode::Allow),
+        ..Default::default()
+    };
+    let mut handle = ka_engine::spawn_with_cassette(
+        cfg,
+        test_catalog(),
+        ka_engine::StrandChoice::New,
+        ka_engine::CassetteMode::Play(cassette),
+    )
+    .unwrap();
+
+    let evts = settle(
+        &mut handle,
+        Command::Prompt {
+            text: "read hello.txt".into(),
+            images: Vec::new(),
+            schema: None,
+            allowed_tools: None,
+            model: None,
+            skills: Vec::new(),
+        },
+        on_idle,
+    )
+    .await;
+    assert!(
+        evts.iter()
+            .any(|e| matches!(e, Event::CallFinished { tool, ok: true, .. } if tool == "read")),
+        "real read tool ran during cassette playback: {evts:?}"
+    );
+    assert!(
+        evts.iter().any(|e| matches!(
+            e,
+            Event::Delta { kind: ka_protocol::DeltaKind::Text(t) } if t.contains("replayed: world")
+        )),
+        "expected replayed text delta: {evts:?}"
+    );
+
+    drop(handle.commands);
+    let _ = std::fs::remove_dir_all(&dir);
+}

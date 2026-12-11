@@ -249,6 +249,64 @@ enum CliCommand {
         /// turn is aborted and the run exits with code 3
         #[arg(long, value_name = "SECS")]
         max_time: Option<u64>,
+        /// Record live model stream events (redacted) to a portable NDJSON cassette
+        #[arg(long, value_name = "FILE")]
+        record_cassette: Option<PathBuf>,
+        /// Replay recorded model stream events deterministically from a cassette ($0 offline)
+        #[arg(long, value_name = "FILE")]
+        play_cassette: Option<PathBuf>,
+    },
+    /// Speculative parallel racing across models or strategy variants with verification
+    Race {
+        /// Prompt sent to every contender
+        prompt: String,
+        /// Comma-separated model selectors to race (`vendor/model[@effort]`)
+        #[arg(long, value_delimiter = ',')]
+        models: Vec<String>,
+        /// Number of strategy variants when racing one model (default 2, max 6)
+        #[arg(long, default_value_t = 2)]
+        variants: usize,
+        /// Shell verification oracle (`exit 0` = PASS)
+        #[arg(long)]
+        verify: Option<String>,
+        /// Merge policy: `none` (default) or `best` (apply winning patch cleanly)
+        #[arg(long, default_value = "none", value_parser = ["none", "best"])]
+        merge: String,
+        /// Optional total USD budget split across contenders
+        #[arg(long, value_name = "USD")]
+        max_cost: Option<f64>,
+        /// Print structured JSON report
+        #[arg(long)]
+        json: bool,
+        /// Extra strict-TOML config layer (repeatable)
+        #[arg(long = "config", value_name = "FILE")]
+        configs: Vec<PathBuf>,
+    },
+    /// Time-travel replay a historical strand against another model/posture/cassette
+    Replay {
+        /// Strand path, id prefix, or session name
+        strand: String,
+        /// 1-based user turn to start replaying from (default 1)
+        #[arg(long, default_value_t = 1)]
+        from: usize,
+        /// Model selector override (`vendor/model[@effort]`)
+        #[arg(short, long)]
+        model: Option<String>,
+        /// Posture override (`standard` | `minimal`)
+        #[arg(long)]
+        posture: Option<String>,
+        /// Shell verification command run in the isolated tree after replay
+        #[arg(long)]
+        verify: Option<String>,
+        /// Offline cassette file for deterministic $0 playback
+        #[arg(long, value_name = "FILE")]
+        play_cassette: Option<PathBuf>,
+        /// Print structured JSON report
+        #[arg(long)]
+        json: bool,
+        /// Extra strict-TOML config layer (repeatable)
+        #[arg(long = "config", value_name = "FILE")]
+        configs: Vec<PathBuf>,
     },
     /// Serve the Agent Client Protocol on stdin/stdout
     Acp {
@@ -724,7 +782,9 @@ mod doctor;
 mod herdr;
 mod import;
 mod mcp_serve;
+mod race;
 mod recipes;
+mod replay;
 mod schedule;
 mod serve;
 mod session_import;
@@ -1705,6 +1765,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             max_cost,
             warn_cost,
             max_time,
+            record_cassette,
+            play_cassette,
         }) => {
             // --review wraps the prompt (or a default) as a read-only
             // review of the working tree — same preset as /review
@@ -1758,6 +1820,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 rpc,
                 restore,
                 prewalk,
+                record_cassette,
+                play_cassette,
             };
             run_headless(
                 prompt,
@@ -1894,6 +1958,81 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Some(CliCommand::Init { no_import }) => run_init(no_import),
         Some(CliCommand::Action { cmd }) => action::run(cmd),
         Some(CliCommand::Schedule { cmd }) => schedule::run(cmd),
+        Some(CliCommand::Race {
+            prompt,
+            models,
+            variants,
+            verify,
+            merge,
+            max_cost,
+            json,
+            configs,
+        }) => {
+            let merge_policy = if merge == "best" {
+                race::MergePolicy::Best
+            } else {
+                race::MergePolicy::None
+            };
+            let project_cwd = trust_for_cwd(false)
+                .then(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let base_cfg = load_config(
+                &configs,
+                None,
+                None,
+                project_cwd,
+                &FeatureFlags::default(),
+                false,
+                None,
+            )?;
+            let catalog = build_catalog(&[], true).await?;
+            race::run(race::RaceOpts {
+                prompt,
+                models,
+                variants,
+                verify,
+                merge: merge_policy,
+                max_cost,
+                json,
+                base_cfg,
+                catalog,
+            })
+            .await
+        }
+        Some(CliCommand::Replay {
+            strand,
+            from,
+            model,
+            posture,
+            verify,
+            play_cassette,
+            json,
+            configs,
+        }) => {
+            let project_cwd = trust_for_cwd(false)
+                .then(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let base_cfg = load_config(
+                &configs,
+                model.clone(),
+                None,
+                project_cwd,
+                &FeatureFlags::default(),
+                false,
+                None,
+            )?;
+            let catalog = build_catalog(&[], play_cassette.is_none()).await?;
+            replay::run(replay::ReplayOpts {
+                strand,
+                from_turn: from,
+                model,
+                posture,
+                verify,
+                play_cassette,
+                json,
+                base_cfg,
+                catalog,
+            })
+            .await
+        }
         Some(CliCommand::Recipe {
             name,
             vars,
@@ -2153,6 +2292,8 @@ struct RunOpts {
     rpc: bool,
     restore: bool,
     prewalk: bool,
+    record_cassette: Option<PathBuf>,
+    play_cassette: Option<PathBuf>,
 }
 
 /// Exit code for a cost/time cap breach (distinct from abort=2 and
@@ -2247,7 +2388,24 @@ async fn run_headless(
     } else {
         None
     };
-    let mut handle = spawn_full(cfg, catalog, choice);
+    let mut handle = match (&opts.play_cassette, &opts.record_cassette) {
+        (Some(_), Some(_)) => {
+            return Err("--play-cassette and --record-cassette are mutually exclusive".to_string());
+        }
+        (Some(path), None) => ka_engine::spawn_with_cassette(
+            cfg,
+            catalog,
+            choice,
+            ka_engine::CassetteMode::Play(path.clone()),
+        )?,
+        (None, Some(path)) => ka_engine::spawn_with_cassette(
+            cfg,
+            catalog,
+            choice,
+            ka_engine::CassetteMode::Record(path.clone()),
+        )?,
+        (None, None) => spawn_full(cfg, catalog, choice),
+    };
     if opts.rpc {
         // the stdin side of the protocol IS the prompt channel: reading
         // a prompt here would swallow the host's command lines

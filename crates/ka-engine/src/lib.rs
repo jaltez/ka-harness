@@ -8,8 +8,9 @@ pub mod child_policy;
 pub mod config;
 pub mod conventions;
 pub mod dap;
-mod diff;
+pub mod diff;
 mod engine;
+pub mod failure_digest;
 pub mod features;
 mod fshooks;
 pub mod hands;
@@ -24,8 +25,8 @@ pub mod wire;
 
 pub use config::{Config, ConfigError};
 pub use engine::{
-    EngineHandle, StrandChoice, effective_debug_cfg, effective_lsp_cfg, lsp_hands, read_waypoint,
-    spawn, spawn_full, spawn_with, spawn_with_speaker,
+    CassetteMode, EngineHandle, StrandChoice, effective_debug_cfg, effective_lsp_cfg, lsp_hands,
+    read_waypoint, spawn, spawn_full, spawn_with, spawn_with_cassette, spawn_with_speaker,
 };
 // Contract-test-only spawn (team_contracts.rs is the sole consumer):
 // hidden from production builds like `trust::test_support`. The

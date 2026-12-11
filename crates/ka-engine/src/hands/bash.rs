@@ -256,13 +256,18 @@ impl BashHand {
                         .ok()
                         .and_then(|t| t.trim().parse::<i32>().ok());
                     let is_error = code.map(|c| c != 0).unwrap_or(true);
+                    let digest = if is_error {
+                        crate::failure_digest::extract(command, &text).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     let capped = cap_output(ctx, &text);
                     let exit_note = match code {
                         Some(0) => String::new(),
                         Some(c) => format!("(exit {c})\n"),
                         None => "(no exit status)\n".to_string(),
                     };
-                    let header = format!("{exit_note}$ {command}\n");
+                    let header = format!("{exit_note}$ {command}\n{digest}");
                     if capped.spilled {
                         let pointer = capped.pointer.clone().unwrap_or_default();
                         ToolOutput {

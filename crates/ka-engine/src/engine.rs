@@ -135,6 +135,75 @@ pub fn spawn_full(
     spawn_speaked(config, catalog, strand, None, None)
 }
 
+/// Optional cassette mode for `spawn_with_cassette`.
+#[derive(Debug, Clone)]
+pub enum CassetteMode {
+    /// Record every live model response (redacted via `hands::secrets::redact`)
+    /// to this NDJSON cassette file.
+    Record(std::path::PathBuf),
+    /// Replay recorded responses deterministically from this NDJSON cassette
+    /// file at $0 API cost without touching the network.
+    Play(std::path::PathBuf),
+}
+
+enum SpeakerOverride {
+    One(
+        ka_dialect::Wire,
+        std::sync::Arc<dyn ka_dialect::speaker::Speaker>,
+    ),
+    Many(
+        Vec<(
+            ka_dialect::Wire,
+            std::sync::Arc<dyn ka_dialect::speaker::Speaker>,
+        )>,
+    ),
+}
+
+/// Spawn with full control plus optional cassette recording or playback.
+pub fn spawn_with_cassette(
+    config: Config,
+    catalog: ka_dialect::Catalog,
+    strand: StrandChoice,
+    cassette: CassetteMode,
+) -> Result<EngineHandle, String> {
+    let wires = [
+        ka_dialect::Wire::AnthropicMessages,
+        ka_dialect::Wire::OpenaiChat,
+        ka_dialect::Wire::OpenaiResponses,
+    ];
+    let overrides = match cassette {
+        CassetteMode::Record(path) => {
+            let redact: std::sync::Arc<dyn Fn(&str) -> String + Send + Sync> =
+                std::sync::Arc::new(crate::hands::secrets::redact);
+            wires
+                .into_iter()
+                .map(|w| {
+                    let inner = ka_dialect::speaker_for(w);
+                    let rec: std::sync::Arc<dyn ka_dialect::speaker::Speaker> =
+                        std::sync::Arc::new(ka_dialect::cassette::RecordingSpeaker::new(
+                            inner,
+                            path.clone(),
+                            redact.clone(),
+                        ));
+                    (w, rec)
+                })
+                .collect()
+        }
+        CassetteMode::Play(path) => {
+            let player: std::sync::Arc<dyn ka_dialect::speaker::Speaker> =
+                std::sync::Arc::new(ka_dialect::cassette::PlaybackSpeaker::from_file(&path)?);
+            wires.into_iter().map(|w| (w, player.clone())).collect()
+        }
+    };
+    Ok(spawn_speaked(
+        config,
+        catalog,
+        strand,
+        Some(SpeakerOverride::Many(overrides)),
+        None,
+    ))
+}
+
 /// Spawn with a scripted speaker for one wire (contract tests): the
 /// real turn machine runs against scripted model responses — no
 /// network, no provider. Everything else (gate, tools, verify loop,
@@ -146,7 +215,13 @@ pub fn spawn_with_speaker(
     wire: ka_dialect::Wire,
     speaker: std::sync::Arc<dyn ka_dialect::speaker::Speaker>,
 ) -> EngineHandle {
-    spawn_speaked(config, catalog, strand, Some((wire, speaker)), None)
+    spawn_speaked(
+        config,
+        catalog,
+        strand,
+        Some(SpeakerOverride::One(wire, speaker)),
+        None,
+    )
 }
 
 /// Contract-test spawn (EXT-12): [`spawn_with_speaker`] plus a factory
@@ -167,7 +242,7 @@ pub fn spawn_with_team_speakers(
         config,
         catalog,
         strand,
-        Some((wire, speaker)),
+        Some(SpeakerOverride::One(wire, speaker)),
         Some(member_speakers),
     )
 }
@@ -176,10 +251,7 @@ fn spawn_speaked(
     config: Config,
     catalog: ka_dialect::Catalog,
     strand: StrandChoice,
-    speaker: Option<(
-        ka_dialect::Wire,
-        std::sync::Arc<dyn ka_dialect::speaker::Speaker>,
-    )>,
+    speaker: Option<SpeakerOverride>,
     team_speakers: Option<crate::hands::teams::MemberSpeakers>,
 ) -> EngineHandle {
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
@@ -233,7 +305,7 @@ pub(crate) fn spawn_leaf(
             config,
             catalog,
             StrandChoice::New,
-            speaker,
+            speaker.map(|(w, s)| SpeakerOverride::One(w, s)),
             true,
             None,
             Some(session_env),
@@ -559,6 +631,16 @@ struct EngineState {
     verify_test: Option<String>,
     /// One automatic verify-fix round per user prompt (loop guard).
     verify_round_done: bool,
+    /// `[routing]` adaptive effort & stall-escalation configuration.
+    routing: crate::config::Routing,
+    /// Raw `[roles]` table for expanding `@role` routing escalation targets.
+    routing_roles: crate::config::Roles,
+    /// Pre-escalation model selector saved so `return_on` restores it.
+    routing_base_model: Option<String>,
+    /// Number of escalations used in this session.
+    routing_escalations: u32,
+    /// Consecutive `[verify]` test failures.
+    verify_fail_streak: u32,
     /// `[pokes] max`: auto-poke rounds allowed per user prompt.
     poke_max: u32,
     /// `[history]` persistence policy: strand writes honor it at attach.
@@ -696,6 +778,11 @@ impl From<Config> for EngineState {
             pokes_used: 0,
             poke_pending: None,
             verify_round_done: false,
+            routing: c.routing,
+            routing_roles: c.roles,
+            routing_base_model: None,
+            routing_escalations: 0,
+            verify_fail_streak: 0,
             shell_context: Vec::new(),
             autocompact_pct: c.context.autocompact_pct,
             autocompact_overflow_only,
@@ -780,6 +867,13 @@ struct Ctx {
     /// The effective `[roles]` table (EXT-11): `@<role>` selectors in
     /// `SetModel` resolve through it.
     roles_cfg: crate::config::Roles,
+    /// Snapshot of the parent's resolved config for TUI `/race` contenders so
+    /// races inherit user/project rules, roles, sandbox, and provider settings.
+    race_template: Config,
+    /// Shared `CodeRouter` handle so mid-session MCP connects/refreshes keep
+    /// the `code` hand's visible registry live-synced.
+    #[cfg(feature = "code")]
+    code_router: Option<std::sync::Arc<crate::hands::code::CodeRouter>>,
 }
 
 #[allow(clippy::too_many_arguments)] // one engine bootstrap, every arg a distinct concern
@@ -789,10 +883,7 @@ async fn run(
     mut config: Config,
     catalog: ka_dialect::Catalog,
     strand_choice: StrandChoice,
-    speaker: Option<(
-        ka_dialect::Wire,
-        std::sync::Arc<dyn ka_dialect::speaker::Speaker>,
-    )>,
+    speaker: Option<SpeakerOverride>,
     leaf: bool,
     team_speakers: Option<crate::hands::teams::MemberSpeakers>,
     // team members inherit the parent session's MCP child-env policy
@@ -923,8 +1014,16 @@ async fn run(
     // EngineState: provider + key gating happens once, at bootstrap
     let gen_image_cfg = config.effective_generate_image(&cwd);
     let mut voice = Voice::new_with_session_env(catalog, cwd.clone(), mode, max_steps, session_env);
-    if let Some((wire, speaker)) = speaker {
-        voice = voice.with_speaker(wire, speaker);
+    match speaker {
+        Some(SpeakerOverride::One(wire, s)) => {
+            voice = voice.with_speaker(wire, s);
+        }
+        Some(SpeakerOverride::Many(pairs)) => {
+            for (wire, s) in pairs {
+                voice = voice.with_speaker(wire, s);
+            }
+        }
+        None => {}
     }
     // [features] disable + allow: validated once, primed into the
     // shared toggle slot every layer of this feature reads (specs
@@ -1012,6 +1111,13 @@ async fn run(
     let lsp_cfg = effective_lsp_cfg(&config);
     let lsp = std::sync::Arc::new(crate::lsp::LspManager::new(&cwd, &lsp_cfg));
     voice.set_lsp(lsp.clone());
+    voice.configure_read(config.effective_read_line_hashes(), Some(lsp.clone()));
+    voice.set_cache_firewall(config.effective_cache_firewall());
+    voice.set_routing_effort(
+        config.routing.explore_effort,
+        config.routing.edit_effort,
+        config.routing.debug_effort,
+    );
     // the debug probe (Phase 8.2): a single `debug` hand over DAP,
     // Exec-tier control flow, Read-tier inspection — only under
     // [debug] enable = true (manager + hand start below, post-attach)
@@ -1110,6 +1216,9 @@ async fn run(
         sandbox_cfg,
         mcp_prompts: Vec::new(),
         roles_cfg: roles_table,
+        race_template: member_template.clone(),
+        #[cfg(feature = "code")]
+        code_router: None,
     };
     // Leaf team members never get scheduling/monitoring automation hands.
     if leaf {
@@ -1292,16 +1401,10 @@ async fn run(
             .fast
             .clone()
             .and_then(|selector| ctx.voice.aux_handle(&selector));
-        let router = std::sync::Arc::new(crate::hands::code::CodeRouter::new(
-            // the built-in session registry, sharing the live tables
-            // (jobs/cron/monitors/checkpoints) and the pathfinder slot —
-            // routed calls execute through hands that see the same
-            // session state the model's calls do
-            crate::hands::registry_with_pathfinder(
-                ctx.voice.pathfinder_slot(),
-                ctx.voice.todo_slot().clone(),
-                ctx.voice.tables().clone(),
-            ),
+        let mut router = crate::hands::code::CodeRouter::new(
+            // Full live session hand registry: built-ins (incl. configured
+            // `read`), LSP, debug, web, delegate, teams, and MCP tools.
+            ctx.voice.all_hands(),
             code_rules,
             ctx.state.mode_slot.clone(),
             code_prompt_policy,
@@ -1310,7 +1413,12 @@ async fn run(
             features.clone(),
             ctx.events.clone(),
             fast_role,
-        ));
+        );
+        if code_cfg.interactive_asks == Some(true) {
+            router = router.with_ask_bridge(ctx.voice.code_ask_sender());
+        }
+        let router = std::sync::Arc::new(router);
+        ctx.code_router = Some(router.clone());
         ctx.voice
             .push_hand(std::sync::Arc::new(crate::hands::code::CodeHand::new(
                 router, code_cfg,
@@ -1981,6 +2089,10 @@ fn rebuild_mcp_meta_hands(ctx: &mut Ctx) {
     // `tool_search` ranks whatever is connected right now (it runs on
     // every path that grows the shared set)
     *ctx.voice.tables().mcp_catalog.write() = ctx.mcp_shared.clone();
+    #[cfg(feature = "code")]
+    if let Some(router) = &ctx.code_router {
+        router.sync_hands(ctx.voice.all_hands());
+    }
 }
 
 /// Emit the inventory card from live state (bootstrap and after every
@@ -3551,7 +3663,118 @@ async fn handle_command(
             session_diff(&ctx.voice, &ctx.cwd, &ctx.strand, &ctx.events).await;
             ctx.events.send(Event::Idle).await.ok();
         }
-        // CTX-03: side question — fast role, tools off, the transcript
+        Command::ReviewOpen => {
+            let hunks = collect_review_hunks(&ctx.voice, &ctx.cwd, &ctx.strand);
+            if hunks.is_empty() {
+                ctx.events
+                    .send(Event::Note {
+                        message: "review: no pending session changes to review".to_string(),
+                    })
+                    .await
+                    .ok();
+            } else {
+                ctx.events.send(Event::ReviewHunks { hunks }).await.ok();
+            }
+            ctx.events.send(Event::Idle).await.ok();
+        }
+        Command::ReviewApply { rejected, comments } => {
+            let summary = apply_review_rejects(&ctx.voice, &ctx.cwd, &ctx.strand, &rejected);
+            if let Some(msg) = summary {
+                ctx.events.send(Event::Note { message: msg }).await.ok();
+            }
+            if !comments.is_empty() {
+                let mut prompt = String::from(
+                    "Address these inline review comments on your recent changes:\n\n",
+                );
+                for (i, c) in comments.iter().enumerate() {
+                    prompt.push_str(&format!(
+                        "{}. `{}` ({}):\n```diff\n{}\n```\nComment: {}\n\n",
+                        i + 1,
+                        c.file,
+                        c.header,
+                        c.snippet,
+                        c.comment
+                    ));
+                }
+                ctx.state.verify_round_done = false;
+                dispatch_turn(
+                    commands,
+                    &ctx.events,
+                    &mut ctx.state,
+                    &mut ctx.voice,
+                    prompt,
+                    None,
+                    Vec::new(),
+                    &mut ctx.strand,
+                    &ctx.cwd,
+                    None,
+                )
+                .await;
+            }
+            ctx.events.send(Event::Idle).await.ok();
+        }
+        Command::Bisect { command } => {
+            let cmd = command.trim().to_string();
+            if cmd.is_empty() {
+                ctx.events
+                    .send(Event::Note {
+                        message: "bisect: usage: /bisect <test-command>".to_string(),
+                    })
+                    .await
+                    .ok();
+            } else if let Some(slot) = ctx.voice.git_snapshot_sink() {
+                let ran = tokio::task::spawn_blocking(move || slot.bisect(&cmd)).await;
+                let msg = match ran {
+                    Ok(Ok(crate::hands::git_snapshots::BisectOutcome::FirstFailure {
+                        last_good_turn,
+                        first_bad_turn,
+                        last_good_commit,
+                        first_bad_commit,
+                        diff_stat,
+                        probes,
+                    })) => format!(
+                        "bisect ({probes} probes): first failure at turn #{first_bad_turn} ({}) \
+                         after last good turn #{last_good_turn} ({})\n{}",
+                        &first_bad_commit[..first_bad_commit.len().min(8)],
+                        &last_good_commit[..last_good_commit.len().min(8)],
+                        diff_stat.trim()
+                    ),
+                    Ok(Ok(crate::hands::git_snapshots::BisectOutcome::AlreadyFailing {
+                        turn_index,
+                        commit,
+                        probes,
+                    })) => format!(
+                        "bisect ({probes} probes): already failing at earliest snapshot turn #{turn_index} ({})",
+                        &commit[..commit.len().min(8)]
+                    ),
+                    Ok(Ok(crate::hands::git_snapshots::BisectOutcome::NeverFailed {
+                        checked,
+                        probes,
+                    })) => format!(
+                        "bisect ({probes} probes): command passed on both earliest and latest of {checked} snapshots"
+                    ),
+                    Ok(Err(e)) => format!("bisect: {e}"),
+                    Err(e) => format!("bisect: task failed: {e}"),
+                };
+                ctx.events.send(Event::Note { message: msg }).await.ok();
+            } else {
+                ctx.events
+                    .send(Event::Note {
+                        message: "bisect: requires `[snapshots] mode = \"git\"`".to_string(),
+                    })
+                    .await
+                    .ok();
+            }
+            ctx.events.send(Event::Idle).await.ok();
+        }
+        Command::Race {
+            prompt,
+            models,
+            verify,
+        } => {
+            run_tui_race(ctx, prompt, models, verify).await;
+            ctx.events.send(Event::Idle).await.ok();
+        }
         // and context untouched (role_complete builds a fresh
         // single-message request); the answer arrives as a Note.
         Command::SideQuestion { text } => {
@@ -4716,6 +4939,100 @@ async fn session_diff(
     events.send(Event::Note { message }).await.ok();
 }
 
+/// Collect structured Myers hunks for `/review` across all session-modified
+/// files (snapshot originals vs current disk).
+fn collect_review_hunks(
+    voice: &Voice,
+    cwd: &std::path::Path,
+    strand: &ka_strand::StrandFile,
+) -> Vec<ka_protocol::ReviewHunk> {
+    let sid = strand_id(strand);
+    let originals = voice.snapshot_sink().lock().session_originals(&sid);
+    let mut out = Vec::new();
+    for (path, blob) in originals {
+        let original = match &blob {
+            Some(b) => std::fs::read_to_string(b).unwrap_or_default(),
+            None => String::new(),
+        };
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        let rel = path
+            .strip_prefix(cwd)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        for h in crate::diff::extract_hunks(&rel, &original, &current, 3) {
+            out.push(ka_protocol::ReviewHunk {
+                file: h.file,
+                hunk_index: h.hunk_index,
+                header: h.header,
+                lines: h.lines,
+            });
+        }
+    }
+    out
+}
+
+/// Surgically revert only the rejected `(file, hunk_index)` hunks, preserving
+/// accepted hunks and any concurrent user edits elsewhere in each file.
+fn apply_review_rejects(
+    voice: &Voice,
+    cwd: &std::path::Path,
+    strand: &ka_strand::StrandFile,
+    rejected: &[(String, usize)],
+) -> Option<String> {
+    if rejected.is_empty() {
+        return None;
+    }
+    let sid = strand_id(strand);
+    let originals = voice.snapshot_sink().lock().session_originals(&sid);
+    let mut by_file: std::collections::BTreeMap<&str, Vec<usize>> = Default::default();
+    for (file, idx) in rejected {
+        by_file.entry(file.as_str()).or_default().push(*idx);
+    }
+    let mut reverted_hunks = 0usize;
+    let mut touched_files = 0usize;
+    let mut errors = Vec::new();
+    for (path, blob) in originals {
+        let rel = path
+            .strip_prefix(cwd)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let Some(indices) = by_file.get(rel.as_str()) else {
+            continue;
+        };
+        let original = match &blob {
+            Some(b) => std::fs::read_to_string(b).unwrap_or_default(),
+            None => String::new(),
+        };
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        match crate::diff::reverse_apply_hunks(&original, &current, indices, 3) {
+            Ok(updated) => {
+                if blob.is_none() && updated.is_empty() {
+                    let _ = std::fs::remove_file(&path);
+                } else if let Err(e) = std::fs::write(&path, &updated) {
+                    errors.push(format!("{rel}: {e}"));
+                    continue;
+                }
+                voice.refresh_ledger(&path);
+                reverted_hunks += indices.len();
+                touched_files += 1;
+            }
+            Err(e) => errors.push(format!("{rel}: {e}")),
+        }
+    }
+    if errors.is_empty() {
+        Some(format!(
+            "review: surgically reverted {reverted_hunks} hunk(s) across {touched_files} file(s)"
+        ))
+    } else {
+        Some(format!(
+            "review: reverted {reverted_hunks} hunk(s) across {touched_files} file(s); errors: {}",
+            errors.join("; ")
+        ))
+    }
+}
+
 /// CTX-08: the prewalk — one cheap bounded repository pass (depth 2,
 /// .gitignore-respected, 200 entries max) turned by the fast role into
 /// a ≤5-bullet orientation brief that rides the context as a leading
@@ -4867,6 +5184,10 @@ fn prewalk_scan(cwd: &std::path::Path) -> String {
     }
     if let Some(head) = manifest {
         out.push_str(&format!("\nmanifest head:\n{head}\n"));
+    }
+    let atlas = crate::hands::read::working_set_atlas(cwd, &files, 16, 8);
+    if !atlas.is_empty() {
+        out.push_str(&format!("\nsymbol atlas:\n{atlas}\n"));
     }
     out
 }
@@ -5516,6 +5837,13 @@ async fn dispatch_turn(
         });
         events.send(Event::ModelChanged { selector }).await.ok();
     }
+    // [routing.escalate] doom_loop trigger: if the loop guard tripped this
+    // turn, promote to the escalation model so the next turn/retry gets
+    // unstuck.
+    if voice.take_doom_loop_hit() && state.routing.doom_loop_enabled() {
+        voice.set_routing_debug_phase(true);
+        maybe_escalate(state, strand, events, "doom_loop").await;
+    }
     // [verify] test loop (aider's auto-test): after a turn that edited
     // files, run the configured test command; a failure feeds the
     // output back to the model for ONE automatic fix round — further
@@ -5584,14 +5912,33 @@ async fn dispatch_turn(
                             .ok();
                     }
                     None => {
+                        state.verify_fail_streak = 0;
+                        voice.set_routing_debug_phase(false);
                         events
                             .send(Event::Note {
                                 message: format!("[verify] `{test}` passed"),
                             })
                             .await
                             .ok();
+                        if state.routing.effective_return_on() == "verify_pass" {
+                            maybe_return_from_escalation(state, strand, events, "verify_pass")
+                                .await;
+                        }
                     }
                     Some(failure) => {
+                        state.verify_fail_streak += 1;
+                        voice.set_routing_debug_phase(true);
+                        if let Some(threshold) = state.routing.verify_fail_threshold() {
+                            if state.verify_fail_streak >= threshold {
+                                maybe_escalate(
+                                    state,
+                                    strand,
+                                    events,
+                                    &format!("verify_fail_streak:{}", state.verify_fail_streak),
+                                )
+                                .await;
+                            }
+                        }
                         events
                             .send(Event::Note {
                                 message: format!(
@@ -5600,8 +5947,10 @@ async fn dispatch_turn(
                             })
                             .await
                             .ok();
+                        let digest = crate::failure_digest::extract_unconditional(&test, &failure)
+                            .unwrap_or_default();
                         let fix = format!(
-                            "[verify] `{test}` failed after your edits. Fix the failures without expanding scope; if a failure predates your change, say so and stop.\n\n{failure}"
+                            "[verify] `{test}` failed after your edits. Fix the failures without expanding scope; if a failure predates your change, say so and stop.\n\n{digest}{failure}"
                         );
                         Box::pin(dispatch_turn(
                             commands,
@@ -5630,7 +5979,398 @@ async fn dispatch_turn(
     if let Some(loop_mode) = &mut state.loop_mode {
         loop_mode.last_settle = std::time::Instant::now();
     }
+    if state.routing.effective_return_on() == "turn_end" {
+        voice.set_routing_debug_phase(false);
+        maybe_return_from_escalation(state, strand, events, "turn_end").await;
+    }
     settle_steers(state);
+}
+
+/// `[routing.escalate]`: switch the active model to the configured escalation
+/// target when not already escalated and under `max_escalations`. Saves the
+/// base model so `return_on` restores it automatically.
+async fn maybe_escalate(
+    state: &mut EngineState,
+    strand: &mut ka_strand::StrandFile,
+    events: &mpsc::Sender<Event>,
+    reason: &str,
+) {
+    if state.routing_base_model.is_some() {
+        return; // already escalated
+    }
+    let max = state.routing.effective_max_escalations();
+    if max == 0 || state.routing_escalations >= max {
+        return;
+    }
+    let Some(raw_to) = state.routing.escalate.to.clone() else {
+        return;
+    };
+    let target = expand_role_selector(&state.routing_roles, &raw_to);
+    if state.model.as_deref() == Some(target.as_str()) {
+        return;
+    }
+    state.routing_base_model = state.model.clone();
+    state.routing_escalations += 1;
+    state.model = Some(target.clone());
+    let _ = strand.append(ka_strand::Record::Change {
+        id: ka_strand::new_record_id(),
+        model: Some(target.clone()),
+        effort: None,
+        mode: None,
+        features: None,
+        sandbox: None,
+    });
+    events
+        .send(Event::ModelChanged {
+            selector: target.clone(),
+        })
+        .await
+        .ok();
+    events
+        .send(Event::Note {
+            message: format!(
+                "routing: escalated to {target} ({reason}; {}/{max})",
+                state.routing_escalations
+            ),
+        })
+        .await
+        .ok();
+}
+
+/// Drop back from an active `[routing.escalate]` promotion to the saved base
+/// model.
+async fn maybe_return_from_escalation(
+    state: &mut EngineState,
+    strand: &mut ka_strand::StrandFile,
+    events: &mpsc::Sender<Event>,
+    reason: &str,
+) {
+    let Some(base) = state.routing_base_model.take() else {
+        return;
+    };
+    state.model = Some(base.clone());
+    let _ = strand.append(ka_strand::Record::Change {
+        id: ka_strand::new_record_id(),
+        model: Some(base.clone()),
+        effort: None,
+        mode: None,
+        features: None,
+        sandbox: None,
+    });
+    events
+        .send(Event::ModelChanged {
+            selector: base.clone(),
+        })
+        .await
+        .ok();
+    events
+        .send(Event::Note {
+            message: format!("routing: returned to {base} ({reason})"),
+        })
+        .await
+        .ok();
+}
+
+/// Run an in-session speculative parallel race (`/race`) across `models` (or 2
+/// strategy variants of the active model), grade each contender in its own
+/// isolated temp snapshot workspace with optional `verify`, report the ranked
+/// scoreboard as transcript notes, and apply the winning patch cleanly onto
+/// `ctx.cwd` (never corrupting the tree on conflict).
+async fn run_tui_race(ctx: &mut Ctx, prompt: String, models: Vec<String>, verify: Option<String>) {
+    if prompt.trim().is_empty() {
+        ctx.events
+            .send(Event::Note {
+                message: "race: usage: /race [--models m1,m2] [--verify \"cmd\"] <prompt>"
+                    .to_string(),
+            })
+            .await
+            .ok();
+        return;
+    }
+    let active_model = ctx.state.model.clone();
+    let specs: Vec<(String, Option<String>, String)> = if models.len() >= 2 {
+        models
+            .into_iter()
+            .enumerate()
+            .map(|(i, m)| (format!("r{}", i + 1), Some(m), prompt.clone()))
+            .collect()
+    } else {
+        let m = models.into_iter().next().or(active_model);
+        vec![
+            (
+                "v1".to_string(),
+                m.clone(),
+                format!("{prompt}\n\n[Strategy hint: prefer the smallest, most surgical change.]"),
+            ),
+            (
+                "v2".to_string(),
+                m,
+                format!(
+                    "{prompt}\n\n[Strategy hint: prioritize clean structure and edge-case safety.]"
+                ),
+            ),
+        ]
+    };
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let race_root =
+        std::env::temp_dir().join(format!("ka-tui-race-{}-{stamp}", std::process::id()));
+    if let Err(e) = std::fs::create_dir_all(&race_root) {
+        ctx.events
+            .send(Event::Note {
+                message: format!("race: failed to create temp dir: {e}"),
+            })
+            .await
+            .ok();
+        return;
+    }
+    let snaps = std::sync::Arc::new(crate::hands::git_snapshots::GitSnapshots::open(&ctx.cwd));
+    let base_sha = if snaps.is_enabled() {
+        snaps.set_strand(format!("tui-race-{stamp}"));
+        snaps.checkpoint("tui-race-base", 0).ok()
+    } else {
+        None
+    };
+
+    ctx.events
+        .send(Event::Note {
+            message: format!(
+                "race · launching {} contenders in isolated workspaces…",
+                specs.len()
+            ),
+        })
+        .await
+        .ok();
+
+    let base_catalog = ctx.voice.catalog().clone();
+    let base_cfg = ctx.race_template.clone();
+    let mut set = tokio::task::JoinSet::new();
+    for (label, model_opt, racer_prompt) in specs {
+        let work_dir = race_root.join(&label);
+        let snaps = snaps.clone();
+        let base_sha = base_sha.clone();
+        let cwd = ctx.cwd.clone();
+        let verify_cmd = verify.clone();
+        let events = ctx.events.clone();
+        let catalog = base_catalog.clone();
+        let mut cfg = base_cfg.clone();
+        set.spawn(async move {
+            let prep = tokio::task::spawn_blocking({
+                let work_dir = work_dir.clone();
+                let snaps = snaps.clone();
+                let base_sha = base_sha.clone();
+                let cwd = cwd.clone();
+                move || -> Result<(), String> {
+                    if let Some(sha) = base_sha {
+                        snaps.export_snapshot_tree(&sha, &work_dir)?;
+                    } else {
+                        let _ = std::process::Command::new("git")
+                            .args([
+                                "clone",
+                                "--quiet",
+                                "--no-hardlinks",
+                                &cwd.to_string_lossy(),
+                                &work_dir.to_string_lossy(),
+                            ])
+                            .output();
+                        let _ = std::fs::create_dir_all(&work_dir);
+                    }
+                    for args in [
+                        &["init", "-q"][..],
+                        &["add", "-A"][..],
+                        &["commit", "-q", "-m", "race-base"][..],
+                    ] {
+                        let _ = std::process::Command::new("git")
+                            .args(args)
+                            .env("GIT_AUTHOR_NAME", "ka")
+                            .env("GIT_AUTHOR_EMAIL", "ka@localhost")
+                            .env("GIT_COMMITTER_NAME", "ka")
+                            .env("GIT_COMMITTER_EMAIL", "ka@localhost")
+                            .current_dir(&work_dir)
+                            .output();
+                    }
+                    Ok(())
+                }
+            })
+            .await;
+            let started = std::time::Instant::now();
+            if !matches!(prep, Ok(Ok(()))) {
+                return (
+                    label,
+                    model_opt.unwrap_or_else(|| "(canned)".into()),
+                    Some(false),
+                    0usize,
+                    0.0f64,
+                    started.elapsed().as_secs_f64(),
+                    String::new(),
+                );
+            }
+            cfg.cwd = Some(work_dir.display().to_string());
+            cfg.mode = Some(Mode::Allow);
+            cfg.history.persistence = Some(crate::config::HistoryPersistence::None);
+            if let Some(m) = &model_opt {
+                cfg.model = Some(m.clone());
+            }
+            let model_name = cfg.model.clone().unwrap_or_else(|| "(canned)".into());
+            let mut handle = spawn_full(cfg, catalog, StrandChoice::New);
+            let _ = handle
+                .commands
+                .send(Command::Prompt {
+                    text: racer_prompt,
+                    model: model_opt,
+                    allowed_tools: None,
+                    skills: Vec::new(),
+                    images: Vec::new(),
+                    schema: None,
+                })
+                .await;
+            let mut cost = 0.0f64;
+            while let Some(ev) = handle.events.recv().await {
+                match ev {
+                    Event::TurnFinished { usage, .. } => cost += usage.cost,
+                    Event::Ask { id, .. } => {
+                        let _ = handle
+                            .commands
+                            .send(Command::Answer {
+                                question: id,
+                                choice: 2,
+                            })
+                            .await;
+                    }
+                    Event::Idle => break,
+                    _ => {}
+                }
+            }
+            drop(handle.commands);
+
+            let passed = match verify_cmd {
+                Some(cmd) => Some(
+                    tokio::process::Command::new("sh")
+                        .args(["-c", &cmd])
+                        .current_dir(&work_dir)
+                        .kill_on_drop(true)
+                        .status()
+                        .await
+                        .is_ok_and(|s| s.success()),
+                ),
+                None => None,
+            };
+            let _ = std::process::Command::new("git")
+                .args(["add", "-N", "."])
+                .current_dir(&work_dir)
+                .output();
+            let patch = std::process::Command::new("git")
+                .args(["diff", "--binary"])
+                .current_dir(&work_dir)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let churn = patch
+                .lines()
+                .filter(|l| {
+                    (l.starts_with('+') && !l.starts_with("+++"))
+                        || (l.starts_with('-') && !l.starts_with("---"))
+                })
+                .count();
+            let elapsed = started.elapsed().as_secs_f64();
+            let status = match passed {
+                Some(true) => "PASS",
+                Some(false) => "FAIL",
+                None => "DONE",
+            };
+            events
+                .send(Event::Note {
+                    message: format!(
+                        "race · {label} ({model_name}) {status} · {churn} lines · ${cost:.4} · {elapsed:.1}s"
+                    ),
+                })
+                .await
+                .ok();
+            (label, model_name, passed, churn, cost, elapsed, patch)
+        });
+    }
+
+    let mut results = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok(r) = joined {
+            results.push(r);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&race_root);
+
+    results.sort_by(|a, b| {
+        let rank = |p: Option<bool>| match p {
+            Some(true) => 0u8,
+            None => 1u8,
+            Some(false) => 2u8,
+        };
+        rank(a.2)
+            .cmp(&rank(b.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.partial_cmp(&b.4).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    if let Some((label, model_name, passed, churn, cost, _, patch)) =
+        results.into_iter().find(|r| r.2 != Some(false))
+    {
+        if !patch.trim().is_empty() {
+            let pf = std::env::temp_dir().join(format!(
+                "ka-tui-race-win-{}-{stamp}.patch",
+                std::process::id()
+            ));
+            let _ = std::fs::write(&pf, &patch);
+            let check = std::process::Command::new("git")
+                .args(["apply", "--check", &pf.to_string_lossy()])
+                .current_dir(&ctx.cwd)
+                .output();
+            if check.is_ok_and(|o| o.status.success()) {
+                let _ = std::process::Command::new("git")
+                    .args(["apply", &pf.to_string_lossy()])
+                    .current_dir(&ctx.cwd)
+                    .output();
+                let _ = std::fs::remove_file(&pf);
+                ctx.events
+                    .send(Event::Note {
+                        message: format!(
+                            "race · winner {label} ({model_name}, {} {churn} lines, ${cost:.4}) applied cleanly — use /hunks to review",
+                            if passed == Some(true) { "PASS," } else { "" }
+                        ),
+                    })
+                    .await
+                    .ok();
+            } else {
+                ctx.events
+                    .send(Event::Note {
+                        message: format!(
+                            "race · winner {label} ({model_name}) patch conflicted; saved at {}",
+                            pf.display()
+                        ),
+                    })
+                    .await
+                    .ok();
+            }
+        } else {
+            ctx.events
+                .send(Event::Note {
+                    message: format!("race · winner {label} ({model_name}) made no file changes"),
+                })
+                .await
+                .ok();
+        }
+    } else {
+        ctx.events
+            .send(Event::Note {
+                message: "race · no contender passed verification; working tree untouched"
+                    .to_string(),
+            })
+            .await
+            .ok();
+    }
 }
 
 /// Settle steers that no tool-batch boundary consumed. A live steer can

@@ -429,6 +429,10 @@ pub struct Code {
     /// QuickJS heap cap for one script run, megabytes (default 16).
     /// Exceeding it surfaces as an out-of-memory error to the model.
     pub memory_mb: Option<u32>,
+    /// Opt-in interactive ask-bubbling: when true, ask-tier calls inside a
+    /// running `code` script suspend and prompt the user (Allow once / Deny)
+    /// instead of failing closed with a denial string. Default false.
+    pub interactive_asks: Option<bool>,
 }
 
 /// Default wall-clock budget for one `code` script run (milliseconds).
@@ -603,6 +607,10 @@ pub struct McpTools {
 pub struct ReadTools {
     /// Image size cap in MB for the read hand (None = 5; 0 = unlimited).
     pub max_image_mb: Option<u32>,
+    /// Emit 2-char content hashes (`42:a7\t...`) on text reads so the
+    /// `edit` hand can anchor line ranges without re-emitting verbatim
+    /// context (None = true).
+    pub line_hashes: Option<bool>,
 }
 
 /// Web tool tuning (`[tools.web]`).
@@ -922,6 +930,67 @@ pub struct Debug {
 /// loop. Lint commands run per edited file; the test command runs once
 /// after a turn that edited files — a non-zero exit feeds the output
 /// back to the model for one automatic fix round before surfacing.
+/// Adaptive effort & stall-escalation routing (`[routing]`).
+/// Pure data-over-code: lets sessions run local/cheap models by default and
+/// automatically escalate to a stronger model on doom-loops or repeated verify
+/// failures, returning automatically once tests pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct Routing {
+    /// Reasoning effort for read-only / research turns (`Mode::Readonly`).
+    pub explore_effort: Option<Effort>,
+    /// Reasoning effort for standard implementation turns.
+    pub edit_effort: Option<Effort>,
+    /// Reasoning effort for verify-fix / retry / escalated debugging turns.
+    pub debug_effort: Option<Effort>,
+    /// Automatic stall escalation policy (`[routing.escalate]`).
+    pub escalate: RoutingEscalate,
+}
+
+/// Automatic escalation policy (`[routing.escalate]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct RoutingEscalate {
+    /// Model selector (`vendor/model[@effort]`) or `@role` to escalate to.
+    pub to: Option<String>,
+    /// Trigger list: `"doom_loop"` and/or `"verify_fail_streak:<N>"` (N >= 1).
+    pub on: Vec<String>,
+    /// When to drop back to the base model: `"verify_pass"` (default),
+    /// `"turn_end"`, or `"never"`.
+    pub return_on: Option<String>,
+    /// Maximum escalations per session (default 3; 0 disables escalation).
+    pub max_escalations: Option<u32>,
+}
+
+/// Allowed values for `[routing.escalate] return_on`.
+pub const ROUTING_RETURN_MODES: [&str; 3] = ["verify_pass", "turn_end", "never"];
+
+impl Routing {
+    /// Whether `doom_loop` is enabled as an escalation trigger.
+    pub fn doom_loop_enabled(&self) -> bool {
+        self.escalate.on.iter().any(|t| t == "doom_loop")
+    }
+
+    /// Verify failure streak threshold (`verify_fail_streak:<N>`), if configured.
+    pub fn verify_fail_threshold(&self) -> Option<u32> {
+        self.escalate.on.iter().find_map(|t| {
+            t.strip_prefix("verify_fail_streak:")
+                .and_then(|n| n.parse::<u32>().ok())
+                .filter(|&n| n >= 1)
+        })
+    }
+
+    /// Return policy: `"verify_pass"` (default), `"turn_end"`, or `"never"`.
+    pub fn effective_return_on(&self) -> &str {
+        self.escalate.return_on.as_deref().unwrap_or("verify_pass")
+    }
+
+    /// Max escalations allowed per session (default 3).
+    pub fn effective_max_escalations(&self) -> u32 {
+        self.escalate.max_escalations.unwrap_or(3)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct Verify {
@@ -1011,6 +1080,12 @@ pub struct Context {
     /// rollback if the provider rejects the edited history).
     /// Default false (`true` in the `minimal` posture).
     pub model_edit: Option<bool>,
+    /// Prompt-cache firewall: keep the system prompt byte-stable across
+    /// turns by moving volatile workspace state (dirty files, branch) to
+    /// an ephemeral trailing turn envelope, and track the cached prefix
+    /// watermark in `context(action="inspect")` and `model_meter`.
+    /// Default true.
+    pub cache_firewall: Option<bool>,
 }
 
 /// The cache-warming modes [`Context::cache_warming`] accepts.
@@ -1203,6 +1278,9 @@ pub struct Config {
     /// Post-edit verification ([verify]).
     #[serde(default)]
     pub verify: Verify,
+    /// Adaptive effort shaping & stall-escalation routing ([routing]).
+    #[serde(default)]
+    pub routing: Routing,
     /// Runtime feature toggles ([features]).
     #[serde(default)]
     pub features: Features,
@@ -1392,6 +1470,28 @@ impl Config {
                 ));
             }
         }
+        // [routing.escalate]: validate trigger names and return_on strictly
+        for trigger in &self.routing.escalate.on {
+            let ok = trigger == "doom_loop"
+                || trigger
+                    .strip_prefix("verify_fail_streak:")
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| n >= 1);
+            if !ok {
+                return Err(format!(
+                    "[routing.escalate] on: unknown trigger {trigger:?} \
+                     (expected \"doom_loop\" or \"verify_fail_streak:<N>\" with N >= 1)"
+                ));
+            }
+        }
+        if let Some(ret) = &self.routing.escalate.return_on {
+            if !ROUTING_RETURN_MODES.contains(&ret.as_str()) {
+                return Err(format!(
+                    "[routing.escalate] return_on: unknown value {ret:?} (expected one of: {})",
+                    ROUTING_RETURN_MODES.join(", ")
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1414,6 +1514,30 @@ impl Config {
         }
         if other.context.cache_warming.is_some() {
             self.context.cache_warming = other.context.cache_warming;
+        }
+        if other.context.cache_firewall.is_some() {
+            self.context.cache_firewall = other.context.cache_firewall;
+        }
+        if other.routing.explore_effort.is_some() {
+            self.routing.explore_effort = other.routing.explore_effort;
+        }
+        if other.routing.edit_effort.is_some() {
+            self.routing.edit_effort = other.routing.edit_effort;
+        }
+        if other.routing.debug_effort.is_some() {
+            self.routing.debug_effort = other.routing.debug_effort;
+        }
+        if other.routing.escalate.to.is_some() {
+            self.routing.escalate.to = other.routing.escalate.to;
+        }
+        if !other.routing.escalate.on.is_empty() {
+            self.routing.escalate.on = other.routing.escalate.on;
+        }
+        if other.routing.escalate.return_on.is_some() {
+            self.routing.escalate.return_on = other.routing.escalate.return_on;
+        }
+        if other.routing.escalate.max_escalations.is_some() {
+            self.routing.escalate.max_escalations = other.routing.escalate.max_escalations;
         }
         if other.roles.default.is_some() {
             self.roles.default = other.roles.default;
@@ -1485,6 +1609,9 @@ impl Config {
         if other.tools.read.max_image_mb.is_some() {
             self.tools.read.max_image_mb = other.tools.read.max_image_mb;
         }
+        if other.tools.read.line_hashes.is_some() {
+            self.tools.read.line_hashes = other.tools.read.line_hashes;
+        }
         if !other.fallback.models.is_empty() {
             // try-order is priority order: the more specific layer first
             let mut merged = other.fallback.models.clone();
@@ -1541,6 +1668,9 @@ impl Config {
         }
         if other.code.memory_mb.is_some() {
             self.code.memory_mb = other.code.memory_mb;
+        }
+        if other.code.interactive_asks.is_some() {
+            self.code.interactive_asks = other.code.interactive_asks;
         }
         if other.lsp.enable.is_some() {
             self.lsp.enable = other.lsp.enable;
@@ -1737,6 +1867,7 @@ impl Config {
         Code {
             timeout_ms: Some(self.code.effective_timeout_ms()),
             memory_mb: Some(self.code.effective_memory_mb()),
+            interactive_asks: self.code.interactive_asks,
         }
     }
 
@@ -1872,9 +2003,21 @@ impl Config {
         self.context.cache_warming.as_deref().unwrap_or("off")
     }
 
+    /// Whether the prompt-cache firewall is active (`[context] cache_firewall`;
+    /// default true).
+    pub fn effective_cache_firewall(&self) -> bool {
+        self.context.cache_firewall.unwrap_or(true)
+    }
+
     /// Effective read-hand image cap in MB (default 5, 0 = unlimited).
     pub fn effective_max_image_mb(&self) -> u32 {
         self.tools.read.max_image_mb.unwrap_or(DEFAULT_MAX_IMAGE_MB)
+    }
+
+    /// Whether the `read` hand emits `line:hash\t` prefixes by default
+    /// (`[tools.read] line_hashes`; default true).
+    pub fn effective_read_line_hashes(&self) -> bool {
+        self.tools.read.line_hashes.unwrap_or(true)
     }
 
     /// Effective MCP tool discovery mode (`[tools.mcp] discovery`):
@@ -2972,7 +3115,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.overlay(
             Config::parse_layer(
-                "project_doc_fallback_filenames = [\"CONTEXT.md\"]\n\n[guards]\nspend_usd = 2.5\ncontext_pct = 80\n\n[[search]]\nprovider = \"tavily\"\napi_key_env = \"TAVILY_KEY\"\n\n[tools.web]\nallow_private_hosts = true\n\n[tools.mcp]\ndiscovery = \"lazy\"\n\n[tui]\nheader_glyph = \"*\"\nbell = false\nnotify = \"notify-send ka done\"\nherdr = true\n\n[verify]\ntest = \"cargo test\"\n\n[[verify.lints]]\npattern = \"*.rs\"\ncommand = \"rustfmt --check {file}\"\n\n[features]\ndisable = [\"agents\", \"mcp:github\"]\nallow = [\"read\", \"grep\"]\n\n[prompt]\nidentity_file = \"/tmp/IDENTITY.md\"\nidentity_inline = \"You are Ka, personal agent.\"\n\n[lsp]\nwrite_through = true\n\n[debug]\nenable = true\n\n[debug.adapters]\ncodelldb = \"/opt/codelldb/adapter\"\n\n[history]\npersistence = \"none\"\nmax_bytes = 65536\n\n[[model_pins]]\npath = \"projects/ka/*\"\nmodel = \"openai/gpt-5.1@high\"\n",
+                "project_doc_fallback_filenames = [\"CONTEXT.md\"]\n\n[guards]\nspend_usd = 2.5\ncontext_pct = 80\n\n[[search]]\nprovider = \"tavily\"\napi_key_env = \"TAVILY_KEY\"\n\n[tools.read]\nline_hashes = false\n\n[tools.web]\nallow_private_hosts = true\n\n[tools.mcp]\ndiscovery = \"lazy\"\n\n[context]\ncache_firewall = false\n\n[code]\ninteractive_asks = true\n\n[routing]\nexplore_effort = \"low\"\nedit_effort = \"medium\"\ndebug_effort = \"high\"\n\n[routing.escalate]\nto = \"openai/gpt-5.1@high\"\non = [\"doom_loop\", \"verify_fail_streak:2\"]\nreturn_on = \"verify_pass\"\nmax_escalations = 2\n\n[tui]\nheader_glyph = \"*\"\nbell = false\nnotify = \"notify-send ka done\"\nherdr = true\n\n[verify]\ntest = \"cargo test\"\n\n[[verify.lints]]\npattern = \"*.rs\"\ncommand = \"rustfmt --check {file}\"\n\n[features]\ndisable = [\"agents\", \"mcp:github\"]\nallow = [\"read\", \"grep\"]\n\n[prompt]\nidentity_file = \"/tmp/IDENTITY.md\"\nidentity_inline = \"You are Ka, personal agent.\"\n\n[lsp]\nwrite_through = true\n\n[debug]\nenable = true\n\n[debug.adapters]\ncodelldb = \"/opt/codelldb/adapter\"\n\n[history]\npersistence = \"none\"\nmax_bytes = 65536\n\n[[model_pins]]\npath = \"projects/ka/*\"\nmodel = \"openai/gpt-5.1@high\"\n",
                 "project",
             )
                 .unwrap(),
@@ -3039,6 +3182,34 @@ mod tests {
             cfg.effective_history_persistence(),
             HistoryPersistence::None,
             "[history] persistence survives the overlay"
+        );
+        assert!(
+            !cfg.effective_read_line_hashes(),
+            "[tools.read] line_hashes survives the overlay"
+        );
+        assert!(
+            !cfg.effective_cache_firewall(),
+            "[context] cache_firewall survives the overlay"
+        );
+        assert_eq!(
+            cfg.code.interactive_asks,
+            Some(true),
+            "[code] interactive_asks survives the overlay"
+        );
+        assert_eq!(
+            cfg.routing.explore_effort,
+            Some(Effort::Low),
+            "[routing] explore_effort survives the overlay"
+        );
+        assert_eq!(
+            cfg.routing.escalate.to.as_deref(),
+            Some("openai/gpt-5.1@high"),
+            "[routing.escalate] to survives the overlay"
+        );
+        assert_eq!(
+            cfg.routing.verify_fail_threshold(),
+            Some(2),
+            "[routing.escalate] on survives the overlay"
         );
         assert_eq!(
             cfg.effective_history_max_bytes(),
@@ -3799,5 +3970,53 @@ mod tui_config_tests {
 
         // Unknown posture is a hard TOML error
         assert!(Config::parse_layer("posture = \"vibes\"\n", "u").is_err());
+    }
+
+    #[test]
+    fn routing_and_new_knobs_parse_validate_and_overlay() {
+        let mut cfg = Config::default();
+        assert!(cfg.effective_read_line_hashes());
+        assert!(cfg.effective_cache_firewall());
+
+        let layer = Config::parse_layer(
+            r#"
+[tools.read]
+line_hashes = false
+
+[context]
+cache_firewall = false
+
+[routing]
+explore_effort = "low"
+edit_effort = "medium"
+debug_effort = "high"
+
+[routing.escalate]
+to = "anthropic/claude-sonnet@high"
+on = ["doom_loop", "verify_fail_streak:2"]
+return_on = "verify_pass"
+max_escalations = 4
+"#,
+            "project",
+        )
+        .unwrap();
+        cfg.overlay(layer);
+        assert!(!cfg.effective_read_line_hashes());
+        assert!(!cfg.effective_cache_firewall());
+        assert_eq!(cfg.routing.explore_effort, Some(Effort::Low));
+        assert_eq!(cfg.routing.edit_effort, Some(Effort::Medium));
+        assert_eq!(cfg.routing.debug_effort, Some(Effort::High));
+        assert!(cfg.routing.doom_loop_enabled());
+        assert_eq!(cfg.routing.verify_fail_threshold(), Some(2));
+        assert_eq!(cfg.routing.effective_return_on(), "verify_pass");
+        assert_eq!(cfg.routing.effective_max_escalations(), 4);
+
+        // Unknown trigger or return_on is a hard config error
+        assert!(Config::parse_layer("[routing.escalate]\non = [\"magic\"]\n", "u").is_err());
+        assert!(
+            Config::parse_layer("[routing.escalate]\non = [\"verify_fail_streak:0\"]\n", "u")
+                .is_err()
+        );
+        assert!(Config::parse_layer("[routing.escalate]\nreturn_on = \"later\"\n", "u").is_err());
     }
 }
