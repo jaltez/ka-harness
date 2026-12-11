@@ -47,23 +47,15 @@ pub fn project_root(cwd: &Path) -> PathBuf {
     project_root_in(cwd, |p| p.join(".git").exists(), home.as_deref())
 }
 
-/// Canonical-form directory equality with a literal fallback (paths that
-/// no longer exist compare literally). `$HOME` may be spelled through a
-/// symlink while the walk carries the physical path (or vice versa); a
-/// raw comparison would let the walk slip past the bound and adopt a
-/// stray `.git` above home, re-anchoring generated writes there.
-fn same_dir(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
 /// [`project_root`] with injectable marker probe and home (tests).
 fn project_root_in(cwd: &Path, is_repo: impl Fn(&Path) -> bool, home: Option<&Path>) -> PathBuf {
+    // Pre-canonicalize `home` once instead of on every ancestor step.
+    // If `cwd` itself is already canonical (`canonicalize(cwd) == cwd`),
+    // then every ancestor of `cwd` is also canonical — avoiding O(depth)
+    // `canonicalize` syscalls during the walk.
+    let canon_home = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    let cwd_is_canonical =
+        home.is_some() && std::fs::canonicalize(cwd).ok().is_some_and(|c| c == cwd);
     let mut cur = cwd.to_path_buf();
     loop {
         if is_repo(&cur) {
@@ -73,8 +65,16 @@ fn project_root_in(cwd: &Path, is_repo: impl Fn(&Path) -> bool, home: Option<&Pa
         // every session under $HOME), the filesystem root, and the
         // relative-path degenerate `""`. Unmarked walks fall back to
         // the launch dir itself.
-        if cur == Path::new("/") || cur == Path::new("") || home.is_some_and(|h| same_dir(h, &cur))
-        {
+        let at_home = match (home, canon_home.as_deref()) {
+            (Some(h), Some(ch)) => {
+                cur == h
+                    || cur == ch
+                    || (!cwd_is_canonical
+                        && std::fs::canonicalize(&cur).ok().is_some_and(|c| c == ch))
+            }
+            _ => false,
+        };
+        if cur == Path::new("/") || cur == Path::new("") || at_home {
             return cwd.to_path_buf();
         }
         match cur.parent() {

@@ -2,7 +2,8 @@
 //! variables with secret-ish names are replaced before anything reaches
 //! the model. Best-effort, conservative (name-gated, length-gated).
 
-use std::sync::LazyLock;
+use std::borrow::Cow;
+use std::sync::{LazyLock, OnceLock};
 
 static SECRETS: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
     let mut found = Vec::new();
@@ -30,49 +31,107 @@ static SECRETS: LazyLock<Vec<(String, String)>> = LazyLock::new(|| {
             found.push((name, value));
         }
     }
+    // Pre-sort longest-first once so `redact()` never clones or re-sorts.
+    found.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
     found
 });
 
-static PATTERNS: LazyLock<Vec<(&'static str, regex::Regex)>> = LazyLock::new(|| {
-    [
-        (
-            "[redacted:private-key]",
-            r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
-        ),
-        ("[redacted:anthropic-key]", r"\bsk-ant-[A-Za-z0-9_-]{16,}"),
-        ("[redacted:api-key]", r"\bsk-[A-Za-z0-9_-]{20,}"),
-        ("[redacted:github-token]", r"github_pat_[A-Za-z0-9_]{20,}"),
-        ("[redacted:github-token]", r"ghp_[A-Za-z0-9]{20,}"),
-        ("[redacted:aws-key]", r"AKIA[0-9A-Z]{16}"),
-        ("://[redacted:credentials]@", r"://[^:@/\s]+:[^@/\s]+@"),
-    ]
-    .into_iter()
-    .filter_map(|(replacement, pat)| regex::Regex::new(pat).ok().map(|re| (replacement, re)))
-    .collect()
-});
+struct LazyPattern {
+    /// Mandatory ASCII literal substring present in every match of `pat`.
+    /// When absent from the text, the regex engine is never touched or
+    /// even compiled (saves startup CPU and regex DFA heap on clean runs).
+    needle: &'static str,
+    replacement: &'static str,
+    pat: &'static str,
+    compiled: OnceLock<Option<regex::Regex>>,
+}
+
+impl LazyPattern {
+    const fn new(needle: &'static str, replacement: &'static str, pat: &'static str) -> Self {
+        Self {
+            needle,
+            replacement,
+            pat,
+            compiled: OnceLock::new(),
+        }
+    }
+
+    fn regex(&self) -> Option<&regex::Regex> {
+        self.compiled
+            .get_or_init(|| regex::Regex::new(self.pat).ok())
+            .as_ref()
+    }
+}
+
+static PATTERNS: [LazyPattern; 7] = [
+    LazyPattern::new(
+        "PRIVATE KEY-----",
+        "[redacted:private-key]",
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----",
+    ),
+    LazyPattern::new(
+        "sk-ant-",
+        "[redacted:anthropic-key]",
+        r"\bsk-ant-[A-Za-z0-9_-]{16,}",
+    ),
+    LazyPattern::new("sk-", "[redacted:api-key]", r"\bsk-[A-Za-z0-9_-]{20,}"),
+    LazyPattern::new(
+        "github_pat_",
+        "[redacted:github-token]",
+        r"github_pat_[A-Za-z0-9_]{20,}",
+    ),
+    LazyPattern::new("ghp_", "[redacted:github-token]", r"ghp_[A-Za-z0-9]{20,}"),
+    LazyPattern::new("AKIA", "[redacted:aws-key]", r"AKIA[0-9A-Z]{16}"),
+    LazyPattern::new(
+        "://",
+        "://[redacted:credentials]@",
+        r"://[^:@/\s]+:[^@/\s]+@",
+    ),
+];
 
 /// Redact known secret values inside `text`, replacing each occurrence
 /// with `[redacted:NAME]` and well-known secret formats with typed
 /// placeholders. Values are matched longest-first so overlapping
 /// prefixes don't leave fragments.
 pub fn redact(text: &str) -> String {
-    redact_from(text, &SECRETS)
+    redact_presorted(text, &SECRETS)
 }
 
 /// Redaction core against explicit pairs plus well-known secret
 /// patterns (testable without env mutation).
 pub fn redact_from(text: &str, pairs: &[(String, String)]) -> String {
-    let mut out = text.to_string();
+    // Fast path: avoid cloning & sorting `pairs` if none of the values appear.
+    let any_hit = pairs
+        .iter()
+        .any(|(_, value)| !value.is_empty() && text.contains(value.as_str()));
+    if !any_hit {
+        return redact_patterns(Cow::Borrowed(text)).into_owned();
+    }
     let mut sorted = pairs.to_vec();
     sorted.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
-    for (name, value) in sorted {
-        if !value.is_empty() && out.contains(&value) {
-            out = out.replace(&value, &format!("[redacted:{name}]"));
+    redact_presorted(text, &sorted)
+}
+
+fn redact_presorted(text: &str, sorted_pairs: &[(String, String)]) -> String {
+    let mut out = Cow::Borrowed(text);
+    for (name, value) in sorted_pairs {
+        if !value.is_empty() && out.contains(value.as_str()) {
+            let replaced = out.replace(value.as_str(), &format!("[redacted:{name}]"));
+            out = Cow::Owned(replaced);
         }
     }
-    for (replacement, re) in PATTERNS.iter() {
-        if re.is_match(&out) {
-            out = re.replace_all(&out, *replacement).into_owned();
+    redact_patterns(out).into_owned()
+}
+
+fn redact_patterns<'a>(mut out: Cow<'a, str>) -> Cow<'a, str> {
+    for pat in &PATTERNS {
+        if out.contains(pat.needle) {
+            if let Some(re) = pat.regex() {
+                if re.is_match(&out) {
+                    let replaced = re.replace_all(&out, pat.replacement).into_owned();
+                    out = Cow::Owned(replaced);
+                }
+            }
         }
     }
     out

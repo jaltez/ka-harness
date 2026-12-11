@@ -51,8 +51,14 @@ struct AdapterSeed {
 /// The effective adapter table: embedded seed with the config overlay
 /// merged on top (overlay wins).
 pub fn adapters(overlay: Option<&BTreeMap<String, String>>) -> BTreeMap<String, String> {
-    let seed: BTreeMap<String, AdapterSeed> = toml::from_str(ADAPTERS_TOML).unwrap_or_default();
-    let mut out: BTreeMap<String, String> = seed.into_iter().map(|(k, v)| (k, v.command)).collect();
+    static SEED: std::sync::OnceLock<BTreeMap<String, String>> = std::sync::OnceLock::new();
+    let mut out = SEED
+        .get_or_init(|| {
+            let seed: BTreeMap<String, AdapterSeed> =
+                toml::from_str(ADAPTERS_TOML).unwrap_or_default();
+            seed.into_iter().map(|(k, v)| (k, v.command)).collect()
+        })
+        .clone();
     if let Some(ov) = overlay {
         for (k, v) in ov {
             out.insert(k.clone(), v.clone());

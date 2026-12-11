@@ -20,6 +20,9 @@ keyring = { workspace = true }
 [dev-dependencies]
 parking_lot = { workspace = true }
 
+[build-dependencies]
+toml = { workspace = true }
+
 [features]
 default = []
 # Passport tier: the global TokenSource registry + its consult inside the

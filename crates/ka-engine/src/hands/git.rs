@@ -12,9 +12,87 @@ pub struct RepoSnapshot {
     pub dirty: Vec<String>,
 }
 
+/// Fast filesystem check: true when `$GIT_DIR` is set or any ancestor of
+/// `cwd` contains a `.git` entry (directory or worktree/submodule file).
+/// Lets non-repo directories skip spawning `git` subprocesses altogether.
+pub fn has_git_context(cwd: &std::path::Path) -> bool {
+    if std::env::var_os("GIT_DIR").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    cwd.ancestors().any(|dir| dir.join(".git").exists())
+}
+
+/// Locate the `.git` directory for `cwd` (handling worktree/submodule
+/// `.git` files containing `gitdir: <path>`). Returns `None` when `$GIT_DIR`
+/// is set (defer to the `git` binary) or no `.git` ancestor exists.
+fn find_git_dir(cwd: &std::path::Path) -> Option<std::path::PathBuf> {
+    if std::env::var_os("GIT_DIR").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    for dir in cwd.ancestors() {
+        let dot_git = dir.join(".git");
+        let Ok(meta) = std::fs::metadata(&dot_git) else {
+            continue;
+        };
+        if meta.is_dir() {
+            return Some(dot_git);
+        }
+        if meta.is_file() {
+            let text = std::fs::read_to_string(&dot_git).ok()?;
+            let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+            let p = std::path::Path::new(raw);
+            return Some(if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                dir.join(p)
+            });
+        }
+    }
+    None
+}
+
+/// Fast-path branch read straight from `.git/HEAD` without spawning `git`.
+/// Returns `None` on unborn branches, packed-only refs, or unusual setups so
+/// the caller falls back to `git rev-parse --abbrev-ref HEAD` for 100% parity.
+fn fast_head_branch(cwd: &std::path::Path) -> Option<String> {
+    let git_dir = find_git_dir(cwd)?;
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let line = head.trim();
+    if let Some(ref_path) = line.strip_prefix("ref:") {
+        let ref_path = ref_path.trim();
+        let branch = ref_path.strip_prefix("refs/heads/")?;
+        // Verify the ref resolves (unborn branch has no ref file and
+        // `git rev-parse --abbrev-ref HEAD` fails on it).
+        if git_dir.join(ref_path).is_file() {
+            return Some(branch.to_string());
+        }
+        // Worktrees keep shared refs under `commondir`.
+        if let Ok(common) = std::fs::read_to_string(git_dir.join("commondir")) {
+            let common_rel = common.trim();
+            let common_dir = if std::path::Path::new(common_rel).is_absolute() {
+                std::path::PathBuf::from(common_rel)
+            } else {
+                git_dir.join(common_rel)
+            };
+            if common_dir.join(ref_path).is_file() {
+                return Some(branch.to_string());
+            }
+        }
+        return None;
+    }
+    // Detached HEAD: 40-char SHA-1 or 64-char SHA-256 hex digest.
+    if (line.len() == 40 || line.len() == 64) && line.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Some("HEAD".to_string());
+    }
+    None
+}
+
 impl RepoSnapshot {
     /// Capture the snapshot for `cwd`. Non-repo → default (empty).
     pub fn capture(cwd: &std::path::Path) -> Self {
+        if !has_git_context(cwd) {
+            return Self::default();
+        }
         let branch = Self::branch(cwd);
         let dirty = git_output(cwd, &["status", "--porcelain"])
             .map(|s| {
@@ -33,6 +111,12 @@ impl RepoSnapshot {
     /// The current branch name (`HEAD` when detached, empty when not a
     /// repo). No status walk, for callers that need the branch alone.
     pub fn branch(cwd: &std::path::Path) -> String {
+        if !has_git_context(cwd) {
+            return String::new();
+        }
+        if let Some(branch) = fast_head_branch(cwd) {
+            return branch;
+        }
         git_output(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())

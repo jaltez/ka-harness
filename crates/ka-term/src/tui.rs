@@ -748,6 +748,9 @@ pub struct ProviderInfo {
 pub struct Transcript {
     lines: Vec<Line>,
     rendered: Vec<Vec<ratatui::text::Line<'static>>>,
+    /// Cumulative end-row offset for each entry (`row_ends[i] == sum(rendered[0..=i].len())`).
+    /// Keeps `total_rows()` O(1) and `row(i)` / `row_ref_at_full(i)` O(log N).
+    row_ends: Vec<usize>,
     width: u16,
     /// Thinking blocks expanded? Collapsed entries render their first
     /// line plus a count marker; Alt+T toggles.
@@ -769,12 +772,35 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    fn recompute_offsets_from(&mut self, from: usize) {
+        self.row_ends.truncate(from);
+        let mut acc = self.row_ends.last().copied().unwrap_or(0);
+        for rows in self.rendered.iter().skip(from) {
+            acc += rows.len();
+            self.row_ends.push(acc);
+        }
+    }
+
+    #[inline]
+    fn entry_start_row(&self, entry: usize) -> usize {
+        if entry == 0 {
+            0
+        } else {
+            self.row_ends
+                .get(entry - 1)
+                .copied()
+                .unwrap_or_else(|| self.row_ends.last().copied().unwrap_or(0))
+        }
+    }
+
     /// Append an entry; renders it at the current width.
     pub fn push(&mut self, line: Line) {
         let w = self.width;
         let idx = self.rendered.len();
-        self.rendered
-            .push(render_line(&line, w, self.thought_open(idx)));
+        let rows = render_line(&line, w, self.thought_open(idx));
+        let prev = self.row_ends.last().copied().unwrap_or(0);
+        self.row_ends.push(prev + rows.len());
+        self.rendered.push(rows);
         self.lines.push(line);
         self.renders += 1;
     }
@@ -810,6 +836,7 @@ impl Transcript {
             let open = self.thought_open(entry);
             if let Some(slot) = self.rendered.get_mut(entry) {
                 *slot = render_line(&line, w, open);
+                self.recompute_offsets_from(entry);
             }
         }
     }
@@ -836,6 +863,8 @@ impl Transcript {
         self.streamed_open.push(idx);
         let w = self.width;
         let tail = thought_rows_tail(&text, w as usize, None);
+        let prev = self.row_ends.last().copied().unwrap_or(0);
+        self.row_ends.push(prev + tail.len());
         self.lines.push(Line::Thought(text));
         self.rendered.push(tail);
         self.renders += 1;
@@ -855,6 +884,7 @@ impl Transcript {
             if let Some(slot) = self.rendered.get_mut(idx) {
                 *slot = render_line(&line, w, open);
                 self.renders += 1;
+                self.recompute_offsets_from(idx);
             }
         }
     }
@@ -867,22 +897,20 @@ impl Transcript {
         if self.streamed_open.is_empty() {
             return;
         }
-        let mut starts = Vec::with_capacity(self.lines.len());
-        let mut at = 0usize;
-        for rows in &self.rendered {
-            starts.push(at);
-            at += rows.len();
-        }
+        // Snapshot the end-row of each tracked entry before collapsing mutates offsets.
+        let mut to_close = Vec::new();
         let mut keep = Vec::new();
         for idx in std::mem::take(&mut self.streamed_open) {
-            if let Some(&s) = starts.get(idx) {
-                let end = s + self.rendered[idx].len();
+            if let Some(&end) = self.row_ends.get(idx) {
                 if end > first_visible_row {
                     keep.push(idx);
                 } else {
-                    self.close_streamed(idx);
+                    to_close.push(idx);
                 }
             } // an index past a rewind is dropped
+        }
+        for idx in to_close {
+            self.close_streamed(idx);
         }
         self.streamed_open = keep;
     }
@@ -923,32 +951,27 @@ impl Transcript {
 
     /// Click mapping over full-view rows ([`row_ref_at`]'s engine).
     fn row_ref_at_full(&self, row: usize) -> Option<RowRef> {
-        let mut acc = 0usize;
-        for (i, (line, rows)) in self.lines.iter().zip(&self.rendered).enumerate() {
-            let next = acc + rows.len();
-            if row < next {
-                return Some(match line {
-                    Line::Summary {
-                        detail: Some(_), ..
-                    } => RowRef::Summary(i),
-                    Line::User(_) => RowRef::User(i),
-                    Line::ToolBlock(calls) => {
-                        let mut off = row - acc;
-                        for (j, call) in calls.iter().enumerate() {
-                            let h = tool_card_height(call, self.width);
-                            if off < h {
-                                return Some(RowRef::ToolCall(i, j));
-                            }
-                            off -= h;
-                        }
-                        RowRef::Entry(i)
+        let i = self.row_ends.partition_point(|&end| end <= row);
+        let line = self.lines.get(i)?;
+        let acc = self.entry_start_row(i);
+        Some(match line {
+            Line::Summary {
+                detail: Some(_), ..
+            } => RowRef::Summary(i),
+            Line::User(_) => RowRef::User(i),
+            Line::ToolBlock(calls) => {
+                let mut off = row - acc;
+                for (j, call) in calls.iter().enumerate() {
+                    let h = tool_card_height(call, self.width);
+                    if off < h {
+                        return Some(RowRef::ToolCall(i, j));
                     }
-                    _ => RowRef::Entry(i),
-                });
+                    off -= h;
+                }
+                RowRef::Entry(i)
             }
-            acc = next;
-        }
-        None
+            _ => RowRef::Entry(i),
+        })
     }
 
     /// Plain text of one rendered row (the drag-selection copy source):
@@ -989,6 +1012,7 @@ impl Transcript {
         if let Some(slot) = self.rendered.get_mut(entry) {
             *slot = render_line(&line, self.width, false);
             self.renders += 1;
+            self.recompute_offsets_from(entry);
         }
     }
 
@@ -1009,6 +1033,7 @@ impl Transcript {
         if let Some(slot) = self.rendered.get_mut(entry) {
             *slot = render_line(&line, self.width, false);
             self.renders += 1;
+            self.recompute_offsets_from(entry);
         }
     }
 
@@ -1036,6 +1061,7 @@ impl Transcript {
                 let line = self.lines[idx].clone();
                 *slot = render_line(&line, self.width, false);
                 self.renders += 1;
+                self.recompute_offsets_from(idx);
             }
         } else {
             self.push_separated(Line::ToolBlock(vec![call]));
@@ -1058,6 +1084,7 @@ impl Transcript {
             .enumerate()
             .map(|(i, l)| render_line(l, w, self.thought_open(i)))
             .collect();
+        self.recompute_offsets_from(0);
         self.renders += self.lines.len();
     }
 
@@ -1065,6 +1092,7 @@ impl Transcript {
     pub fn clear(&mut self) {
         self.lines.clear();
         self.rendered.clear();
+        self.row_ends.clear();
         // per-entry thought bookkeeping is index-based: stale entries
         // would otherwise land on recycled indices after the rebuild
         self.thought_overrides.clear();
@@ -1095,6 +1123,7 @@ impl Transcript {
         };
         self.lines.truncate(cut);
         self.rendered.truncate(cut);
+        self.row_ends.truncate(cut);
         // stale index-based overrides would attach to whatever entry
         // lands on the recycled indices after the rewind
         self.thought_overrides.retain(|&i| i < cut);
@@ -1112,6 +1141,7 @@ impl Transcript {
         }
         self.lines.truncate(idx);
         self.rendered.truncate(idx);
+        self.row_ends.truncate(idx);
         // stale index-based overrides would attach to whatever entry
         // lands on the recycled indices after the rewind
         self.thought_overrides.retain(|&i| i < idx);
@@ -1133,7 +1163,7 @@ impl Transcript {
         if self.focus {
             return self.focus_total();
         }
-        self.rendered.iter().map(Vec::len).sum()
+        self.row_ends.last().copied().unwrap_or(0)
     }
 
     /// `/focus` view state: on = finished turns render as one digest
@@ -1203,7 +1233,7 @@ impl Transcript {
 
     /// Full-view row where entry `entry` starts.
     fn full_row_of_entry(&self, entry: usize) -> usize {
-        self.rendered.iter().take(entry).map(Vec::len).sum()
+        self.entry_start_row(entry)
     }
 
     /// Focus-view row of a full-view row: None when the row belongs to
@@ -1264,14 +1294,11 @@ impl Transcript {
             }
             return Some((at, self.rendered.get(entry).map(Vec::len).unwrap_or(0)));
         }
-        let mut at = 0usize;
-        for (i, rows) in self.rendered.iter().enumerate() {
-            if i == entry {
-                return Some((at, rows.len()));
-            }
-            at += rows.len();
+        if entry < self.rendered.len() {
+            Some((self.entry_start_row(entry), self.rendered[entry].len()))
+        } else {
+            None
         }
-        None
     }
 
     /// Rendered row index where each user entry starts, in transcript
@@ -1338,14 +1365,10 @@ impl Transcript {
             }
             return None;
         }
-        let mut i = i;
-        for entry in &self.rendered {
-            if i < entry.len() {
-                return entry.get(i).map(std::borrow::Cow::Borrowed);
-            }
-            i -= entry.len();
-        }
-        None
+        let idx = self.row_ends.partition_point(|&end| end <= i);
+        let rows = self.rendered.get(idx)?;
+        let start = self.entry_start_row(idx);
+        rows.get(i - start).map(std::borrow::Cow::Borrowed)
     }
 
     /// Append an entry, preceded by [`separate_before`] air when the
@@ -5684,6 +5707,7 @@ type TuiTerminal = ratatui::Terminal<ThemeBackend>;
 /// symbols are the cell's own.
 struct ThemeBackend {
     inner: ratatui::backend::CrosstermBackend<std::io::BufWriter<std::io::Stdout>>,
+    scratch: Vec<(u16, u16, ratatui::buffer::Cell)>,
 }
 
 impl ratatui::backend::Backend for ThemeBackend {
@@ -5703,24 +5727,24 @@ impl ratatui::backend::Backend for ThemeBackend {
                     .unwrap_or(color),
             )
         };
-        let tinted: Vec<(u16, u16, ratatui::buffer::Cell)> = content
-            .map(|(x, y, cell)| {
-                let style = cell.style();
-                if style.fg.is_none() && style.bg.is_none() && style.underline_color.is_none() {
-                    (x, y, cell.clone())
-                } else {
-                    let mut owned = cell.clone();
-                    owned.set_style(ratatui::style::Style {
-                        fg: style.fg.map(fit),
-                        bg: style.bg.map(fit),
-                        underline_color: style.underline_color.map(fit),
-                        ..style
-                    });
-                    (x, y, owned)
-                }
-            })
-            .collect();
-        self.inner.draw(tinted.iter().map(|(x, y, c)| (*x, *y, c)))
+        self.scratch.clear();
+        for (x, y, cell) in content {
+            let style = cell.style();
+            if style.fg.is_none() && style.bg.is_none() && style.underline_color.is_none() {
+                self.scratch.push((x, y, cell.clone()));
+            } else {
+                let mut owned = cell.clone();
+                owned.set_style(ratatui::style::Style {
+                    fg: style.fg.map(fit),
+                    bg: style.bg.map(fit),
+                    underline_color: style.underline_color.map(fit),
+                    ..style
+                });
+                self.scratch.push((x, y, owned));
+            }
+        }
+        self.inner
+            .draw(self.scratch.iter().map(|(x, y, c)| (*x, *y, c)))
     }
 
     fn hide_cursor(&mut self) -> std::io::Result<()> {
@@ -5858,7 +5882,11 @@ pub async fn run(
     // write() (see TuiTerminal).
     let _ = ratatui::init();
     let mut terminal = match ratatui::Terminal::new(ThemeBackend {
-        inner: ratatui::backend::CrosstermBackend::new(std::io::BufWriter::new(std::io::stdout())),
+        inner: ratatui::backend::CrosstermBackend::new(std::io::BufWriter::with_capacity(
+            64 * 1024,
+            std::io::stdout(),
+        )),
+        scratch: Vec::new(),
     }) {
         Ok(t) => t,
         Err(e) => {
@@ -12242,32 +12270,46 @@ const WALK_CAP: usize = 500;
 /// every non-dotfile, skipping [`WALK_SKIP_DIRS`] and dotfile
 /// directories. Sorted for determinism; capped at `cap` entries.
 pub fn walk_files(root: &std::path::Path, cap: usize) -> Vec<(String, bool)> {
-    let mut out: Vec<(String, bool)> = Vec::new();
-    walk_into(root, "", &mut out);
+    let mut out: Vec<(String, bool)> = Vec::with_capacity(cap.min(WALK_CAP));
+    walk_into(root, "", cap, &mut out);
     out.sort();
     out.truncate(cap);
     out
 }
 
-fn walk_into(dir: &std::path::Path, prefix: &str, out: &mut Vec<(String, bool)>) {
+fn walk_into(dir: &std::path::Path, prefix: &str, cap: usize, out: &mut Vec<(String, bool)>) {
+    if out.len() >= cap {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let mut children: Vec<(String, bool)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir && WALK_SKIP_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        children.push((name, is_dir));
+    }
+    // Sort per directory so DFS visits in deterministic lexicographic order
+    // and can stop as soon as `cap` entries are collected instead of walking
+    // tens of thousands of files in large repositories.
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, is_dir) in children {
+        if out.len() >= cap {
+            break;
+        }
+        let rel = format!("{prefix}{name}");
         if is_dir {
-            if WALK_SKIP_DIRS.contains(&name.as_str()) {
-                continue;
-            }
-            let rel = format!("{prefix}{name}");
             out.push((rel.clone(), true));
-            walk_into(&dir.join(&name), &format!("{rel}/"), out);
+            walk_into(&dir.join(&name), &format!("{rel}/"), cap, out);
         } else {
-            out.push((format!("{prefix}{name}"), false));
+            out.push((rel, false));
         }
     }
 }

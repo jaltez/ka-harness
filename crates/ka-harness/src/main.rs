@@ -888,6 +888,18 @@ fn ka_data_dir_strands() -> PathBuf {
 }
 
 fn main() -> ExitCode {
+    // Fast-path `ka --version` / `ka -V`: skip constructing the clap command
+    // tree and touching its cold pages when the user only asked for the stamp.
+    {
+        let mut args = std::env::args_os();
+        let _ = args.next();
+        if let Some(arg) = args.next() {
+            if args.next().is_none() && (arg == "--version" || arg == "-V") {
+                println!("ka {}", env!("KA_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+        }
+    }
     let cli = Cli::parse();
     if cli.safe_mode {
         ka_engine::conventions::set_bare_mode(true);

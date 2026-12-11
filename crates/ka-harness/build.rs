@@ -19,6 +19,13 @@ fn main() {
         "cargo:rerun-if-changed={}",
         root.join(".git/HEAD").display()
     );
+    // Release builds set `panic = "abort"` (no stack unwinding), so the
+    // binary-search `.eh_frame_hdr` index (~124 KB) is unused dead weight.
+    if std::env::var("PROFILE").as_deref() == Ok("release")
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+    {
+        println!("cargo:rustc-link-arg-bin=ka=-Wl,--no-eh-frame-hdr");
+    }
 }
 
 /// The workspace root: two levels above this crate's manifest dir.

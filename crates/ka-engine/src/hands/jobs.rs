@@ -142,28 +142,36 @@ impl JobTable {
         let mut t = self.inner.lock();
         let mut adopted: Vec<JobEntry> = Vec::new();
         let mut next_id = 0u64;
-        for line in std::fs::read_to_string(&path).unwrap_or_default().lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let entry = JobEntry {
-                id: v["id"].as_u64().unwrap_or(0),
-                cmd: v["cmd"].as_str().unwrap_or_default().to_string(),
-                started_epoch_ms: v["started_ms"].as_u64().unwrap_or(0),
-                spill: PathBuf::from(v["spill"].as_str().unwrap_or_default()),
-                pid: v["pid"].as_u64().map(|p| p as u32),
-                start_ticks: v["start_ticks"].as_u64(),
-            };
-            next_id = next_id.max(entry.id);
-            // adopt only survivors; dead entries silently compact away
-            if derived_state(&entry.spill, entry.pid, entry.start_ticks) == JobState::Running {
-                adopted.push(entry);
+        let existing = std::fs::read_to_string(&path).ok();
+        let had_entries = existing.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if let Some(text) = existing {
+            for line in text.lines() {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                    continue;
+                };
+                let entry = JobEntry {
+                    id: v["id"].as_u64().unwrap_or(0),
+                    cmd: v["cmd"].as_str().unwrap_or_default().to_string(),
+                    started_epoch_ms: v["started_ms"].as_u64().unwrap_or(0),
+                    spill: PathBuf::from(v["spill"].as_str().unwrap_or_default()),
+                    pid: v["pid"].as_u64().map(|p| p as u32),
+                    start_ticks: v["start_ticks"].as_u64(),
+                };
+                next_id = next_id.max(entry.id);
+                // adopt only survivors; dead entries silently compact away
+                if derived_state(&entry.spill, entry.pid, entry.start_ticks) == JobState::Running {
+                    adopted.push(entry);
+                }
             }
         }
         t.next_id = next_id;
         t.jobs = adopted;
-        let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
-        self.persist_locked(&t, &path);
+        // Avoid creating/rewriting an empty `jobs.jsonl` on every cold start
+        // when there were no persisted jobs to compact.
+        if had_entries {
+            let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")));
+            self.persist_locked(&t, &path);
+        }
         *self.path.lock() = Some(path);
     }
 
@@ -204,6 +212,9 @@ impl JobTable {
                 "start_ticks": e.start_ticks,
             });
             use std::io::Write;
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)

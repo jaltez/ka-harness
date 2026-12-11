@@ -32,10 +32,13 @@ struct Profile {
     max_lines: usize,
 }
 
-fn load_profiles() -> Vec<Profile> {
-    toml::from_str::<ProfileFile>(PROFILES_TOML)
-        .map(|f| f.profiles)
-        .unwrap_or_default()
+fn load_profiles() -> &'static [Profile] {
+    static PROFILES: std::sync::OnceLock<Vec<Profile>> = std::sync::OnceLock::new();
+    PROFILES.get_or_init(|| {
+        toml::from_str::<ProfileFile>(PROFILES_TOML)
+            .map(|f| f.profiles)
+            .unwrap_or_default()
+    })
 }
 
 /// Extract a compact `<failure-digest>` card from a failed command's output.

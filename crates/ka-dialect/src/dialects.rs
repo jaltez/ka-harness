@@ -277,6 +277,104 @@ pub struct Catalog {
     pub dialects: BTreeMap<String, Dialect>,
 }
 
+mod embedded_data {
+    include!(concat!(env!("OUT_DIR"), "/embedded_catalog.rs"));
+
+    pub fn str_at(id: u16) -> &'static str {
+        let i = id as usize;
+        let start = STR_OFFSETS[i] as usize;
+        let end = STR_OFFSETS[i + 1] as usize;
+        &STR_POOL[start..end]
+    }
+
+    pub fn opt_str_at(id: u16) -> Option<String> {
+        (id != NONE_STR).then(|| str_at(id).to_string())
+    }
+
+    pub fn build_catalog() -> super::Catalog {
+        let mut dialects = std::collections::BTreeMap::new();
+        for row in PACKED_DIALECTS {
+            let wire = match row.bits & 0b11 {
+                0 => super::Wire::AnthropicMessages,
+                1 => super::Wire::OpenaiResponses,
+                _ => super::Wire::OpenaiChat,
+            };
+            let cache = match (row.bits >> 2) & 0b11 {
+                1 => super::Cache::Control,
+                2 => super::Cache::Key,
+                _ => super::Cache::Off,
+            };
+            let discovery = match (row.bits >> 4) & 0b11 {
+                1 => Some(super::Discovery::Ollama),
+                2 => Some(super::Discovery::LmStudio),
+                3 => Some(super::Discovery::Vllm),
+                _ => None,
+            };
+            let priced = (row.bits & (1 << 6)) != 0;
+            let replay_reasoning = (row.bits & (1 << 7)) != 0;
+            let structured = (row.bits & (1 << 8)) != 0;
+            let tools = (row.bits & (1 << 9)) != 0;
+            let server_search = (row.bits & (1 << 10)) != 0;
+
+            let es = row.efforts_start as usize;
+            let efforts: Vec<String> = EFFORT_IDS[es..es + row.efforts_len as usize]
+                .iter()
+                .map(|&sid| str_at(sid).to_string())
+                .collect();
+
+            let is = row.input_start as usize;
+            let input: Vec<super::Modality> = INPUT_MODS[is..is + row.input_len as usize]
+                .iter()
+                .map(|&m| match m {
+                    1 => super::Modality::Image,
+                    _ => super::Modality::Text,
+                })
+                .collect();
+
+            let bs = row.budgets_start as usize;
+            let mut effort_budgets = std::collections::BTreeMap::new();
+            for &(sid, budget) in &BUDGETS[bs..bs + row.budgets_len as usize] {
+                effort_budgets.insert(str_at(sid).to_string(), budget);
+            }
+
+            dialects.insert(
+                str_at(row.id).to_string(),
+                super::Dialect {
+                    wire,
+                    base_url: opt_str_at(row.base_url),
+                    api_key_env: opt_str_at(row.api_key_env),
+                    auth: opt_str_at(row.auth),
+                    doc_url: opt_str_at(row.doc_url),
+                    wire_model: opt_str_at(row.wire_model),
+                    discovery,
+                    context: row.context,
+                    max_output: row.max_output,
+                    efforts,
+                    input,
+                    cache,
+                    ratio: f32::from_bits(row.ratio_bits),
+                    first_byte_timeout_ms: row.first_byte_timeout_ms,
+                    effort_budgets,
+                    price: super::Price {
+                        input_per_mtok: f64::from_bits(row.input_mtok_bits),
+                        output_per_mtok: f64::from_bits(row.output_mtok_bits),
+                    },
+                    priced,
+                    flags: super::Flags {
+                        reasoning_field: opt_str_at(row.reasoning_field),
+                        replay_reasoning,
+                        max_tokens_field: opt_str_at(row.max_tokens_field),
+                        structured,
+                        tools,
+                        server_search,
+                    },
+                },
+            );
+        }
+        super::Catalog { dialects }
+    }
+}
+
 impl Catalog {
     /// Parse a catalog from TOML text (strict: unknown keys error).
     pub fn parse(text: &str) -> Result<Self, toml::de::Error> {
@@ -294,14 +392,11 @@ impl Catalog {
     /// the curated `dialects.toml` rows overlaid on top — curated wins
     /// per selector, so a hand-curated row can enrich a models.dev
     /// entry (efforts, flags) without the generator clobbering it.
+    ///
+    /// Pre-parsed at build time into a compact packed table so startup
+    /// never parses 215 KB of TOML at runtime.
     pub fn embedded() -> Self {
-        let mut catalog = Self::parse(MODELS_DEV)
-            .unwrap_or_else(|e| panic!("models.dev overlay catalog is invalid: {e}"));
-        match Self::parse(EMBEDDED) {
-            Ok(curated) => catalog.overlay(curated),
-            Err(e) => panic!("embedded dialect catalog is invalid: {e}"),
-        }
-        catalog
+        embedded_data::build_catalog()
     }
 
     /// Leaf-merge partial user overlay TOMLs onto the embedded catalog.
@@ -336,16 +431,10 @@ impl Catalog {
         fn parse_table(text: &str, what: &str) -> Result<toml::Table, String> {
             toml::from_str(text).map_err(|e| format!("{what} is invalid: {e}"))
         }
-        let mut base = parse_table(MODELS_DEV, "models.dev overlay catalog")?;
-        let curated = parse_table(EMBEDDED, "embedded dialect catalog")?;
-        // curated rows win per selector (same semantics as `embedded`)
-        if let (Some(b), Some(c)) = (base.get_mut("dialects"), curated.get("dialects")) {
-            if let (Some(bd), Some(cd)) = (b.as_table_mut(), c.as_table()) {
-                for (k, v) in cd {
-                    bd.insert(k.clone(), v.clone());
-                }
-            }
-        }
+        // Compose only the runtime + user overlay layers in TOML form,
+        // then leaf-merge ONLY those touched selectors onto the
+        // build-time pre-parsed embedded catalog.
+        let mut patches = toml::Value::Table(toml::Table::new());
         // runtime catalog: embedded < catalog.json < --dialects
         if let Some(json) = runtime {
             let rows = json
@@ -355,9 +444,7 @@ impl Catalog {
                     "runtime catalog is invalid: missing a `dialects` object".to_string()
                 })?;
             let as_toml = json_to_toml(&serde_json::Value::Object(rows.clone()));
-            if let Some(bd) = base.get_mut("dialects") {
-                merge_tables(bd, &as_toml);
-            }
+            merge_tables(&mut patches, &as_toml);
         }
         for overlay_text in overlay_texts {
             let overlay = parse_table(overlay_text, "user catalog overlay")?;
@@ -384,13 +471,34 @@ impl Catalog {
                 .ok_or_else(|| {
                     "user catalog overlay is invalid: `dialects` must be a table".to_string()
                 })?;
-            if let Some(bd) = base.get_mut("dialects") {
-                merge_tables(bd, &toml::Value::Table(od.clone()));
-            }
+            merge_tables(&mut patches, &toml::Value::Table(od.clone()));
         }
-        // straight from the merged table: printing it back to TOML and
-        // parsing that again would re-read the 200 KB table for nothing
-        Self::from_table(base).map_err(|e| e.to_string())
+
+        let mut catalog = Self::embedded();
+        let Some(patch_rows) = patches.as_table() else {
+            return Ok(catalog);
+        };
+        for (selector, patch_val) in patch_rows {
+            let merged_val = if let Some(existing) = catalog.dialects.get(selector) {
+                let mut base_val =
+                    toml::Value::try_from(existing).map_err(|e| format!("{selector}: {e}"))?;
+                // Match TOML-level merge semantics: an untouched default
+                // `[flags]` block should not prevent an overlay's `[flags]`
+                // table from defaulting `structured = true`.
+                if existing.flags == Flags::default() {
+                    if let Some(t) = base_val.as_table_mut() {
+                        t.remove("flags");
+                    }
+                }
+                merge_tables(&mut base_val, patch_val);
+                base_val
+            } else {
+                patch_val.clone()
+            };
+            let dialect: Dialect = merged_val.try_into().map_err(|e| e.to_string())?;
+            catalog.dialects.insert(selector.clone(), dialect);
+        }
+        Ok(catalog)
     }
 
     /// Overlay another catalog on top (user wins per key).
@@ -769,6 +877,14 @@ mod tests {
             .get("opencode-go/cat-jam-free")
             .expect("opencode-go/cat-jam-free row");
         assert!(!free.priced);
+    }
+
+    #[test]
+    fn packed_embedded_matches_parsed_toml() {
+        let mut expected = Catalog::parse(MODELS_DEV).unwrap();
+        expected.overlay(Catalog::parse(EMBEDDED).unwrap());
+        let actual = Catalog::embedded();
+        assert_eq!(actual, expected);
     }
 
     #[test]

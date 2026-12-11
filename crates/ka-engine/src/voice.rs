@@ -3274,22 +3274,22 @@ impl Voice {
         let specs: Vec<ToolSpec> = self
             .hands
             .iter()
-            .filter(|h| {
-                let name = h.def().name;
-                (name != "context" || self.model_edit) && features.tool_visible(&name)
-            })
-            .filter(|h| {
-                self.turn_tools
-                    .as_ref()
-                    .is_none_or(|tools| tools.iter().any(|t| t == &h.def().name))
-            })
-            .map(|h| {
+            .filter_map(|h| {
                 let def = h.def();
-                ToolSpec {
-                    name: def.name.to_string(),
-                    description: def.description.clone(),
-                    parameters: def.parameters.clone(),
+                if (def.name == "context" && !self.model_edit)
+                    || !features.tool_visible(&def.name)
+                    || !self
+                        .turn_tools
+                        .as_ref()
+                        .is_none_or(|tools| tools.iter().any(|t| t == &def.name))
+                {
+                    return None;
                 }
+                Some(ToolSpec {
+                    name: def.name,
+                    description: def.description,
+                    parameters: def.parameters,
+                })
             })
             .collect();
         // keep the `tool_search` hand catalog in lockstep with the
@@ -3450,13 +3450,15 @@ impl Voice {
 
         // Minimal system context: identity + read-only git awareness.
         // The snapshot shells out to git (blocking, slow on big repos):
-        // keep it off the async runtime so turn start cannot stall
-        // event pumping.
-        let cwd = self.hand_ctx.cwd.clone();
-        let snap =
+        // skip spawning a blocking thread completely when cwd isn't in a repo.
+        let snap = if crate::hands::git::has_git_context(&self.hand_ctx.cwd) {
+            let cwd = self.hand_ctx.cwd.clone();
             tokio::task::spawn_blocking(move || crate::hands::git::RepoSnapshot::capture(&cwd))
                 .await
-                .unwrap_or_else(|_| crate::hands::git::RepoSnapshot::default());
+                .unwrap_or_else(|_| crate::hands::git::RepoSnapshot::default())
+        } else {
+            crate::hands::git::RepoSnapshot::default()
+        };
         let mut system = String::new();
         // AGENTS.md hierarchy (root→cwd), with configured fallback
         // filenames (AGENTS.override.md > AGENTS.md > CLAUDE.md >

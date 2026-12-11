@@ -108,6 +108,9 @@ pub fn save_trust_at(file: &Path, dirs: &[PathBuf]) {
 /// Whether `cwd` is in `dirs` (canonicalized on both sides, falling back
 /// to the literal path when canonicalization fails).
 pub fn trusted_in(cwd: &Path, dirs: &[PathBuf]) -> bool {
+    if dirs.is_empty() {
+        return false;
+    }
     let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     dirs.contains(&canonical)
 }
@@ -118,7 +121,11 @@ pub fn trusted_in(cwd: &Path, dirs: &[PathBuf]) -> bool {
 /// launched from any directory inside the same project, and the store
 /// entry matches regardless of where the trust prompt fired.
 pub fn project_trusted(cwd: &Path) -> bool {
-    trusted_in(&crate::project_root(cwd), &load_trust())
+    let dirs = load_trust();
+    if dirs.is_empty() {
+        return false;
+    }
+    trusted_in(&crate::project_root(cwd), &dirs)
 }
 
 /// Record `cwd` as trusted in the store (canonicalized, deduplicated).
