@@ -673,6 +673,12 @@ fn config_schema_carries_every_documented_key() {
         "snapshots",
         "model_meter",
         "model_edit",
+        // calibrated decision-model layer ([classifier])
+        "classifier",
+        "soft_deny_threshold",
+        "hard_deny_threshold",
+        "domains",
+        "timeout_ms",
     ] {
         assert!(
             schema.contains(&format!("\"{key}\"")),

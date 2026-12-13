@@ -5,6 +5,7 @@ pub mod agents;
 mod canned;
 pub mod checkpoint;
 pub mod child_policy;
+pub mod classifier;
 pub mod config;
 pub mod contract;
 pub mod conventions;

@@ -1541,6 +1541,61 @@ are file-edited only"
         "telemetry.include_content" => {
             cfg.telemetry.include_content = Some(parse_bool(key, value)?);
         }
+        "classifier.model" => {
+            cfg.classifier.model = match value {
+                "off" | "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
+        "classifier.soft_deny_threshold" => {
+            let v: f64 = parse_value(key, value)?;
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(format!(
+                    "-- {key}: expected float in 0.0..=1.0, got {value:?}"
+                ));
+            }
+            let hard = cfg.classifier.effective_hard_deny_threshold();
+            if hard < v {
+                return Err(format!(
+                    "-- {key}: soft_deny_threshold ({v}) exceeds hard_deny_threshold ({hard})"
+                ));
+            }
+            cfg.classifier.soft_deny_threshold = Some(v);
+        }
+        "classifier.hard_deny_threshold" => {
+            let v: f64 = parse_value(key, value)?;
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(format!(
+                    "-- {key}: expected float in 0.0..=1.0, got {value:?}"
+                ));
+            }
+            let soft = cfg.classifier.effective_soft_deny_threshold();
+            if v < soft {
+                return Err(format!(
+                    "-- {key}: hard_deny_threshold ({v}) must be >= soft_deny_threshold ({soft})"
+                ));
+            }
+            cfg.classifier.hard_deny_threshold = Some(v);
+        }
+        "classifier.domains" => {
+            let domains = list(value);
+            for d in &domains {
+                if !ka_engine::config::CLASSIFIER_DOMAINS.contains(&d.as_str()) {
+                    return Err(format!(
+                        "-- {key}: unknown domain {d:?} (expected one of: {})",
+                        ka_engine::config::CLASSIFIER_DOMAINS.join(", ")
+                    ));
+                }
+            }
+            cfg.classifier.domains = domains;
+        }
+        "classifier.timeout_ms" => {
+            let ms: u64 = parse_value(key, value)?;
+            if ms == 0 {
+                return Err(format!("-- {key}: must be >= 1"));
+            }
+            cfg.classifier.timeout_ms = Some(ms);
+        }
         other => {
             // known_config_key is the gatekeeper: reaching here with an
             // unlisted key means the table and the const drifted
@@ -1606,6 +1661,11 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "telemetry.file",
     "telemetry.service_name",
     "telemetry.include_content",
+    "classifier.model",
+    "classifier.soft_deny_threshold",
+    "classifier.hard_deny_threshold",
+    "classifier.domains",
+    "classifier.timeout_ms",
 ];
 
 /// Whether a key spelling is settable at all (set table / env layer).
@@ -1763,6 +1823,15 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
             .unwrap_or_else(|| "(unset)".into())),
         "telemetry.service_name" => Ok(cfg.telemetry.effective_service_name().to_string()),
         "telemetry.include_content" => Ok(cfg.telemetry.effective_include_content().to_string()),
+        "classifier.model" => Ok(s(&cfg.classifier.model)),
+        "classifier.soft_deny_threshold" => {
+            Ok(cfg.classifier.effective_soft_deny_threshold().to_string())
+        }
+        "classifier.hard_deny_threshold" => {
+            Ok(cfg.classifier.effective_hard_deny_threshold().to_string())
+        }
+        "classifier.domains" => Ok(cfg.classifier.domains.join(",")),
+        "classifier.timeout_ms" => Ok(cfg.classifier.effective_timeout_ms().to_string()),
         other => Err(format!(
             "unknown key {other:?} — the settable table matches `ka config set`; \
 list-of-table keys are file-edited only"
@@ -5680,6 +5749,34 @@ mod config_surface_tests {
             "true"
         );
         assert!(apply_config_key(&mut cfg, "telemetry.otlp_endpoint", "ftp://bad").is_err());
+
+        assert!(known_config_key("classifier.model"));
+        assert!(known_config_key("classifier.soft_deny_threshold"));
+        assert!(known_config_key("classifier.hard_deny_threshold"));
+        assert!(known_config_key("classifier.domains"));
+        assert!(known_config_key("classifier.timeout_ms"));
+        apply_config_key(&mut cfg, "classifier.model", "@fast").unwrap();
+        apply_config_key(&mut cfg, "classifier.soft_deny_threshold", "0.4").unwrap();
+        apply_config_key(&mut cfg, "classifier.hard_deny_threshold", "0.8").unwrap();
+        apply_config_key(&mut cfg, "classifier.domains", "clearance,injection").unwrap();
+        apply_config_key(&mut cfg, "classifier.timeout_ms", "3000").unwrap();
+        assert_eq!(config_get(&cfg, "classifier.model").unwrap(), "@fast");
+        assert_eq!(
+            config_get(&cfg, "classifier.soft_deny_threshold").unwrap(),
+            "0.4"
+        );
+        assert_eq!(
+            config_get(&cfg, "classifier.hard_deny_threshold").unwrap(),
+            "0.8"
+        );
+        assert_eq!(
+            config_get(&cfg, "classifier.domains").unwrap(),
+            "clearance,injection"
+        );
+        assert_eq!(config_get(&cfg, "classifier.timeout_ms").unwrap(), "3000");
+        assert!(apply_config_key(&mut cfg, "classifier.domains", "bogus").is_err());
+        assert!(apply_config_key(&mut cfg, "classifier.hard_deny_threshold", "0.2").is_err());
+        assert!(apply_config_key(&mut cfg, "classifier.timeout_ms", "0").is_err());
     }
 
     /// `--profile` names name a file: charset is enforced.

@@ -103,9 +103,12 @@ pub struct CodeRouter {
     /// inside a running script suspends its promise while the surface
     /// prompts the user (Allow once / Deny) instead of auto-denying.
     ask_bridge: Option<tokio::sync::mpsc::Sender<crate::voice::CodeAskRequest>>,
-    /// The fast-role completion handle (`[roles] fast`); `None` makes
-    /// `ka.models.classify` reject until the user configures one.
+    /// The fast-role / classifier completion handle (`[classifier] model` or
+    /// `[roles] fast`); `None` makes `ka.models.classify` reject until configured.
     fast_role: Option<AuxRole>,
+    /// Bounded timeout for `ka.models.classify` (defaults to `CLASSIFY_TIMEOUT`,
+    /// overridden by `[classifier] timeout_ms` when configured).
+    classify_timeout: Duration,
     /// The session's tool-call policy hooks (`pre_tool_use` /
     /// `post_tool_use`): the same veto and feedback a model-issued
     /// call gets.
@@ -162,9 +165,17 @@ impl CodeRouter {
             events,
             ask_bridge: None,
             fast_role,
+            classify_timeout: CLASSIFY_TIMEOUT,
             egress_tainted: Arc::new(AtomicBool::new(false)),
             contract: Arc::new(parking_lot::RwLock::new(None)),
         }
+    }
+
+    /// Override the per-call timeout for `ka.models.classify` (wired from
+    /// `[classifier] timeout_ms`).
+    pub(crate) fn with_classify_timeout(mut self, timeout: Duration) -> Self {
+        self.classify_timeout = timeout;
+        self
     }
 
     /// Attach the interactive ask bridge so ask-gated tool calls suspend
@@ -722,8 +733,8 @@ impl CodeRouter {
     async fn classify(&self, text: &str, labels: &[String]) -> Result<(String, f64), String> {
         let Some(aux) = &self.fast_role else {
             return Err(
-                "ka.models.classify: no fast role configured — set [roles] fast \
-                 in ka.toml to enable it"
+                "ka.models.classify: no fast role configured — set [classifier] model or \
+                 [roles] fast in ka.toml to enable it"
                     .to_string(),
             );
         };
@@ -737,7 +748,7 @@ impl CodeRouter {
              nothing else."
         );
         let Some(reply) = aux
-            .complete_as("classify", CLASSIFY_SYSTEM, &prompt, CLASSIFY_TIMEOUT)
+            .complete_as("classify", CLASSIFY_SYSTEM, &prompt, self.classify_timeout)
             .await
         else {
             return Err(
@@ -745,6 +756,9 @@ impl CodeRouter {
             );
         };
         let reply = reply.trim();
+        if let Some(calibrated) = crate::classifier::parse_label_response(reply, labels) {
+            return Ok(calibrated);
+        }
         if let Some(label) = labels.iter().find(|l| l.trim().eq_ignore_ascii_case(reply)) {
             return Ok((label.clone(), 1.0));
         }
@@ -1786,6 +1800,26 @@ mod tests {
         )
         .await;
         assert!(out.content.contains("labels must not be empty"));
+
+        // calibrated JSON responses preserve exact model confidence
+        let (router, _rx) = test_router(
+            Vec::new(),
+            Vec::new(),
+            Mode::Allow,
+            Vec::new(),
+            Some(fast_role(r#"{"label": "c", "confidence": 0.87}"#)),
+        );
+        let hand = test_hand(router, code_limits(None, None));
+        let out = run(
+            &hand,
+            "return await ka.models.classify(\"some text\", [\"a\", \"b\", \"c\"]);",
+        )
+        .await;
+        assert!(
+            out.content.contains("\"label\":\"c\"") && out.content.contains("\"confidence\":0.87"),
+            "got: {}",
+            out.content
+        );
     }
 
     #[tokio::test]

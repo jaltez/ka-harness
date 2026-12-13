@@ -1210,6 +1210,73 @@ pub struct SnapshotsConfig {
     pub mode: Option<SnapshotMode>,
 }
 
+/// Default probability threshold at or above which `[classifier]` escalates
+/// a reviewable call to human `ask` (`soft_deny`).
+pub const DEFAULT_CLASSIFIER_SOFT_DENY_THRESHOLD: f64 = 0.45;
+/// Default probability threshold at or above which `[classifier]` blocks a
+/// reviewable call (`hard_deny`).
+pub const DEFAULT_CLASSIFIER_HARD_DENY_THRESHOLD: f64 = 0.85;
+/// Default bounded latency cap per `[classifier]` invocation in milliseconds.
+pub const DEFAULT_CLASSIFIER_TIMEOUT_MS: u64 = 5_000;
+/// Supported opt-in domains under `[classifier] domains`.
+pub const CLASSIFIER_DOMAINS: [&str; 3] = ["clearance", "injection", "skill_route"];
+
+/// Calibrated decision-model layer (`[classifier]`): supports `allow` /
+/// `soft_deny` (ask user with reason) / `hard_deny` (block) thresholds across
+/// opt-in domains (`"clearance"`, `"injection"`, `"skill_route"`).
+///
+/// Deterministic hardstops, protected paths, and explicit `[[rules]]` always
+/// run first and cannot be overridden by the classifier. On timeout or parse
+/// error, the layer fails closed to `soft_deny` (human ask), never `allow`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct ClassifierConfig {
+    /// Model selector (`vendor/model[@effort]`) or `@<role>` alias (defaults
+    /// to `@fast` / `[roles] fast`).
+    pub model: Option<String>,
+    /// Risk threshold in `0.0..=1.0` at or above which calls escalate to
+    /// `soft_deny` / ask (default `0.45`).
+    pub soft_deny_threshold: Option<f64>,
+    /// Risk threshold in `0.0..=1.0` at or above which calls block with
+    /// `hard_deny` (default `0.85`; must be `>= soft_deny_threshold`).
+    pub hard_deny_threshold: Option<f64>,
+    /// Opt-in active domains (`"clearance"`, `"injection"`, `"skill_route"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+    /// Bounded latency cap per classification call in milliseconds (default
+    /// `5000`; timeout fails closed to `soft_deny`).
+    pub timeout_ms: Option<u64>,
+}
+
+impl ClassifierConfig {
+    /// Effective `soft_deny` threshold (default `0.45`).
+    pub fn effective_soft_deny_threshold(&self) -> f64 {
+        self.soft_deny_threshold
+            .unwrap_or(DEFAULT_CLASSIFIER_SOFT_DENY_THRESHOLD)
+    }
+
+    /// Effective `hard_deny` threshold (default `0.85`).
+    pub fn effective_hard_deny_threshold(&self) -> f64 {
+        self.hard_deny_threshold
+            .unwrap_or(DEFAULT_CLASSIFIER_HARD_DENY_THRESHOLD)
+    }
+
+    /// Effective bounded timeout in milliseconds (default `5000`).
+    pub fn effective_timeout_ms(&self) -> u64 {
+        self.timeout_ms.unwrap_or(DEFAULT_CLASSIFIER_TIMEOUT_MS)
+    }
+
+    /// Effective bounded timeout as a [`std::time::Duration`].
+    pub fn effective_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.effective_timeout_ms())
+    }
+
+    /// Whether `domain` is enabled in `[classifier] domains`.
+    pub fn domain_enabled(&self, domain: &str) -> bool {
+        self.domains.iter().any(|d| d == domain)
+    }
+}
+
 /// Default OpenTelemetry `service.name` resource attribute (`[telemetry]`).
 pub const DEFAULT_TELEMETRY_SERVICE_NAME: &str = "ka-harness";
 
@@ -1444,6 +1511,9 @@ pub struct Config {
     /// Opt-in OpenTelemetry `gen_ai` trace exporter (`[telemetry]`).
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    /// Calibrated decision-model layer (`[classifier]`).
+    #[serde(default)]
+    pub classifier: ClassifierConfig,
 }
 
 impl Config {
@@ -1659,6 +1729,40 @@ impl Config {
             if value.contains('\r') || value.contains('\n') {
                 return Err(format!(
                     "[telemetry] otlp_headers: header {name:?} value must not contain newlines"
+                ));
+            }
+        }
+        // [classifier]: validate calibrated thresholds, ordering, timeout, and domains strictly
+        if let Some(soft) = self.classifier.soft_deny_threshold {
+            if !soft.is_finite() || !(0.0..=1.0).contains(&soft) {
+                return Err(format!(
+                    "[classifier] soft_deny_threshold must be within 0.0..=1.0, got {soft}"
+                ));
+            }
+        }
+        if let Some(hard) = self.classifier.hard_deny_threshold {
+            if !hard.is_finite() || !(0.0..=1.0).contains(&hard) {
+                return Err(format!(
+                    "[classifier] hard_deny_threshold must be within 0.0..=1.0, got {hard}"
+                ));
+            }
+        }
+        let eff_soft = self.classifier.effective_soft_deny_threshold();
+        let eff_hard = self.classifier.effective_hard_deny_threshold();
+        if eff_hard < eff_soft {
+            return Err(format!(
+                "[classifier] hard_deny_threshold ({eff_hard}) must be >= \
+                 soft_deny_threshold ({eff_soft})"
+            ));
+        }
+        if self.classifier.timeout_ms.is_some_and(|t| t == 0) {
+            return Err("[classifier] timeout_ms must be >= 1".to_string());
+        }
+        for domain in &self.classifier.domains {
+            if !CLASSIFIER_DOMAINS.contains(&domain.as_str()) {
+                return Err(format!(
+                    "[classifier] domains: unknown domain {domain:?} (expected one of: {})",
+                    CLASSIFIER_DOMAINS.join(", ")
                 ));
             }
         }
@@ -2046,6 +2150,21 @@ impl Config {
         }
         if other.spec.contract.is_some() {
             self.spec.contract = other.spec.contract;
+        }
+        if other.classifier.model.is_some() {
+            self.classifier.model = other.classifier.model;
+        }
+        if other.classifier.soft_deny_threshold.is_some() {
+            self.classifier.soft_deny_threshold = other.classifier.soft_deny_threshold;
+        }
+        if other.classifier.hard_deny_threshold.is_some() {
+            self.classifier.hard_deny_threshold = other.classifier.hard_deny_threshold;
+        }
+        if !other.classifier.domains.is_empty() {
+            Self::merge_dedupe(&mut self.classifier.domains, &other.classifier.domains);
+        }
+        if other.classifier.timeout_ms.is_some() {
+            self.classifier.timeout_ms = other.classifier.timeout_ms;
         }
     }
 
@@ -4497,5 +4616,138 @@ include_content = true
             Config::parse_layer("[spec]\nunknown_key = true\n", "bad").is_err(),
             "strict TOML must reject unknown keys under [spec]"
         );
+    }
+
+    #[test]
+    fn classifier_config_parses_validates_overlays_and_appears_in_schema() {
+        let empty = Config::parse_layer("", "empty").unwrap();
+        assert_eq!(empty.classifier.model, None);
+        assert!(
+            (empty.classifier.effective_soft_deny_threshold()
+                - DEFAULT_CLASSIFIER_SOFT_DENY_THRESHOLD)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (empty.classifier.effective_hard_deny_threshold()
+                - DEFAULT_CLASSIFIER_HARD_DENY_THRESHOLD)
+                .abs()
+                < 1e-9
+        );
+        assert_eq!(
+            empty.classifier.effective_timeout_ms(),
+            DEFAULT_CLASSIFIER_TIMEOUT_MS
+        );
+        assert!(empty.classifier.domains.is_empty());
+
+        let user = Config::parse_layer(
+            r#"
+[classifier]
+model = "@fast"
+soft_deny_threshold = 0.40
+hard_deny_threshold = 0.80
+domains = ["clearance", "injection"]
+timeout_ms = 3000
+"#,
+            "user",
+        )
+        .unwrap();
+        assert_eq!(user.classifier.model.as_deref(), Some("@fast"));
+        assert!((user.classifier.effective_soft_deny_threshold() - 0.40).abs() < 1e-9);
+        assert!((user.classifier.effective_hard_deny_threshold() - 0.80).abs() < 1e-9);
+        assert_eq!(user.classifier.effective_timeout_ms(), 3000);
+        assert!(user.classifier.domain_enabled("clearance"));
+        assert!(user.classifier.domain_enabled("injection"));
+        assert!(!user.classifier.domain_enabled("skill_route"));
+
+        // Equal thresholds and 0.0 / 1.0 boundaries are valid
+        let boundary = Config::parse_layer(
+            "[classifier]\nsoft_deny_threshold = 0.5\nhard_deny_threshold = 0.5\n",
+            "b",
+        )
+        .unwrap();
+        assert!((boundary.classifier.effective_soft_deny_threshold() - 0.5).abs() < 1e-9);
+        assert!(
+            Config::parse_layer(
+                "[classifier]\nsoft_deny_threshold = 0.0\nhard_deny_threshold = 1.0\n",
+                "b2"
+            )
+            .is_ok()
+        );
+
+        // Overlay merges fields and deduplicates domains
+        let mut merged = user;
+        merged.overlay(
+            Config::parse_layer(
+                r#"
+[classifier]
+model = "ollama/llama3.2"
+domains = ["injection", "skill_route"]
+timeout_ms = 2500
+"#,
+                "project",
+            )
+            .unwrap(),
+        );
+        assert_eq!(merged.classifier.model.as_deref(), Some("ollama/llama3.2"));
+        assert!((merged.classifier.effective_soft_deny_threshold() - 0.40).abs() < 1e-9);
+        assert!((merged.classifier.effective_hard_deny_threshold() - 0.80).abs() < 1e-9);
+        assert_eq!(merged.classifier.effective_timeout_ms(), 2500);
+        assert_eq!(
+            merged.classifier.domains,
+            vec!["clearance", "injection", "skill_route"]
+        );
+
+        // Rejects hard_deny_threshold < soft_deny_threshold (explicit & implicit default)
+        let err = Config::parse_layer(
+            "[classifier]\nsoft_deny_threshold = 0.8\nhard_deny_threshold = 0.5\n",
+            "u",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("hard_deny_threshold"), "{err}");
+        assert!(
+            Config::parse_layer("[classifier]\nsoft_deny_threshold = 0.9\n", "u").is_err(),
+            "soft > default hard (0.85) must be rejected"
+        );
+        assert!(
+            Config::parse_layer("[classifier]\nhard_deny_threshold = 0.3\n", "u").is_err(),
+            "hard < default soft (0.45) must be rejected"
+        );
+
+        // Rejects out-of-range thresholds, non-finite values, zero timeout, unknown domains, unknown keys
+        assert!(Config::parse_layer("[classifier]\nsoft_deny_threshold = 1.1\n", "u").is_err());
+        assert!(Config::parse_layer("[classifier]\nsoft_deny_threshold = -0.1\n", "u").is_err());
+        assert!(Config::parse_layer("[classifier]\nhard_deny_threshold = 1.01\n", "u").is_err());
+        assert!(Config::parse_layer("[classifier]\nhard_deny_threshold = -0.5\n", "u").is_err());
+        assert!(Config::parse_layer("[classifier]\nsoft_deny_threshold = nan\n", "u").is_err());
+        assert!(Config::parse_layer("[classifier]\nhard_deny_threshold = inf\n", "u").is_err());
+        assert!(Config::parse_layer("[classifier]\ntimeout_ms = 0\n", "u").is_err());
+
+        let dom_err =
+            Config::parse_layer("[classifier]\ndomains = [\"clearance\", \"bogus\"]\n", "u")
+                .unwrap_err()
+                .to_string();
+        assert!(dom_err.contains("bogus"), "{dom_err}");
+
+        let key_err = Config::parse_layer("[classifier]\nthreshold = 0.5\n", "u")
+            .unwrap_err()
+            .to_string();
+        assert!(key_err.contains("threshold"), "{key_err}");
+
+        // Schema carries [classifier] and all its fields
+        let schema = Config::schema_json().unwrap();
+        for key in [
+            "classifier",
+            "soft_deny_threshold",
+            "hard_deny_threshold",
+            "domains",
+            "timeout_ms",
+        ] {
+            assert!(
+                schema.contains(&format!("\"{key}\"")),
+                "config schema missing {key:?}"
+            );
+        }
     }
 }

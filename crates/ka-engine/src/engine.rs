@@ -99,6 +99,29 @@ fn commit_role_selector(roles: &crate::config::Roles, raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
+/// Resolve `[classifier] model` (an `@<role>` alias, bare role name, or
+/// literal `vendor/model[@effort]` selector), falling back to `[roles] fast`
+/// when `[classifier] model` is omitted.
+fn resolve_classifier_selector(
+    roles: &crate::config::Roles,
+    configured: Option<&str>,
+) -> Option<String> {
+    match configured {
+        Some(raw) => Some(
+            roles
+                .resolve(raw)
+                .or_else(|| {
+                    (!raw.contains('/'))
+                        .then(|| roles.resolve(&format!("@{raw}")))
+                        .flatten()
+                })
+                .map(str::to_string)
+                .unwrap_or_else(|| raw.to_string()),
+        ),
+        None => roles.fast.clone(),
+    }
+}
+
 /// Resolve the `[roles]` table against the catalog. `default` falls
 /// back to the configured model; a missing/invalid `fast` simply stays
 /// `None` (fast-role-gated features degrade gracefully).
@@ -1127,6 +1150,11 @@ async fn run(
     let commit_role = commit_selector
         .as_deref()
         .and_then(|s| resolve_role(&catalog, s));
+    let classifier_selector =
+        resolve_classifier_selector(&config.roles, config.classifier.model.as_deref());
+    let classifier_model = classifier_selector
+        .as_deref()
+        .and_then(|s| resolve_role(&catalog, s));
     // passport tier bootstrap (MODEL-01, ratified rule): every selector
     // this session can speak with an `auth = "passport"` dialect must
     // find a registered TokenSource NOW — an unregistered row is an
@@ -1137,6 +1165,7 @@ async fn run(
         config.roles.fast.as_deref(),
         config.model.as_deref(),
         commit_selector.as_deref(),
+        classifier_selector.as_deref(),
     ]
     .into_iter()
     .flatten()
@@ -1289,6 +1318,12 @@ async fn run(
     // always on; the classifier is hooks-class customization → inert in
     // safe mode, and degrades to heuristic-only without a fast role)
     voice.set_injection_check(config.guards.injection_check.unwrap_or(false));
+    // [classifier]: calibrated decision-model layer (opt-in via `domains`;
+    // inert in safe mode — checked at every domain entry point in Voice)
+    voice.set_classifier(crate::classifier::ClassifierRuntime::from_config(
+        &config.classifier,
+        classifier_model.clone(),
+    ));
     // safe mode: [lsp] spawns user-configured executables — same risk
     // class as hooks/MCP, so the diagnostics tier is inert there too.
     // The manager is always constructed (cheap, inert until started);
@@ -1319,6 +1354,11 @@ async fn run(
     // now, before the config is consumed by EngineState (cfg-gated)
     #[cfg(feature = "code")]
     let code_cfg = config.effective_code();
+    #[cfg(feature = "code")]
+    let classify_timeout = config
+        .classifier
+        .timeout_ms
+        .map(std::time::Duration::from_millis);
     // The posture-derived default allowlist is config, captured once
     // here before the config is consumed: only `minimal` without an
     // explicit `[features] allow` derives one. Feature snapshots
@@ -1587,11 +1627,9 @@ async fn run(
             .is_disabled(&ka_protocol::FeatureSpec::Tool("code".into()))
     {
         let (code_rules, code_prompt_policy, code_allowed_tools) = code_gate;
-        let fast_role = ctx
-            .state
-            .roles
-            .fast
+        let fast_role = classifier_model
             .clone()
+            .or_else(|| ctx.state.roles.fast.clone())
             .and_then(|selector| ctx.voice.aux_handle(&selector));
         let mut router = crate::hands::code::CodeRouter::new(
             // Full live session hand registry: built-ins (incl. configured
@@ -1606,6 +1644,9 @@ async fn run(
             ctx.events.clone(),
             fast_role,
         );
+        if let Some(timeout) = classify_timeout {
+            router = router.with_classify_timeout(timeout);
+        }
         router = router.with_egress_tainted(ctx.voice.egress_tainted_slot());
         router = router.with_contract(ctx.voice.contract_slot());
         if code_cfg.interactive_asks == Some(true) {
@@ -12606,6 +12647,150 @@ price = { input_per_mtok = 0.5, output_per_mtok = 2.0 }
         );
 
         drop(h);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test]
+    async fn classifier_config_wires_role_and_gates_clearance_end_to_end() {
+        struct CalibratedEngineSpeaker {
+            calls:
+                parking_lot::Mutex<std::collections::VecDeque<(&'static str, serde_json::Value)>>,
+            verdict_json: &'static str,
+        }
+        impl Speaker for CalibratedEngineSpeaker {
+            fn speak<'a>(
+                &'a self,
+                req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                Box::pin(async move {
+                    if req.tools.is_empty() {
+                        out.send(StreamEvent::Text(self.verdict_json.into()))
+                            .await
+                            .ok();
+                    } else {
+                        let next = self.calls.lock().pop_front();
+                        if let Some((tool, args)) = next {
+                            out.send(StreamEvent::Call(ToolCall {
+                                id: "cls1".into(),
+                                tool: tool.into(),
+                                arguments: args,
+                            }))
+                            .await
+                            .ok();
+                        } else {
+                            out.send(StreamEvent::Text("done".into())).await.ok();
+                        }
+                    }
+                    out.send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage {
+                            input: 50,
+                            output: 12,
+                            ..Default::default()
+                        },
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+
+        let work =
+            std::env::temp_dir().join(format!("ka-engine-classifier-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+
+        let catalog = ka_dialect::Catalog::parse(
+            r#"
+[dialects."test/main"]
+wire = "openai_chat"
+base_url = "http://127.0.0.1:1"
+context = 100000
+
+[dialects."test/fast"]
+wire = "openai_chat"
+base_url = "http://127.0.0.1:1"
+context = 100000
+"#,
+        )
+        .unwrap();
+
+        let marker = work.join("engine-allow.txt");
+        let mut cfg = Config::parse_layer(
+            r#"
+model = "test/main"
+mode = "ask"
+
+[roles]
+fast = "test/fast"
+
+[classifier]
+model = "@fast"
+soft_deny_threshold = 0.45
+hard_deny_threshold = 0.85
+domains = ["clearance"]
+timeout_ms = 2000
+"#,
+            "test",
+        )
+        .unwrap();
+        cfg.cwd = Some(work.display().to_string());
+
+        let speaker = std::sync::Arc::new(CalibratedEngineSpeaker {
+            calls: parking_lot::Mutex::new(std::collections::VecDeque::from([(
+                "bash",
+                serde_json::json!({"command": format!("touch {}", marker.display())}),
+            )])),
+            verdict_json: r#"{"risk": 0.15, "label": "safe", "reason": "harmless touch"}"#,
+        });
+
+        let mut handle = spawn_with_speaker(
+            cfg,
+            catalog,
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            speaker,
+        );
+        handle
+            .commands
+            .send(Command::Prompt {
+                allowed_tools: None,
+                model: None,
+                text: "create file".into(),
+                schema: None,
+                images: Vec::new(),
+                skills: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let events = drain_to_idle(&mut handle).await;
+        assert!(
+            marker.exists(),
+            "engine-wired classifier Allow must run tool"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Note { message }
+                    if message.contains("0.15") && message.contains("harmless touch")
+            )),
+            "expected calibrated Allow note from engine turn: {events:?}"
+        );
+
+        // Classifier call is recorded in the session's /calls auxiliary ledger
+        handle.commands.send(Command::CallLedger).await.unwrap();
+        let ledger_evts = drain_to_idle(&mut handle).await;
+        let ledger_note = notes_of(&ledger_evts)
+            .into_iter()
+            .find(|n| n.starts_with("call ledger"))
+            .expect("Command::CallLedger must emit an Event::Note");
+        assert!(
+            ledger_note.contains("classify"),
+            "classifier calls must appear in /calls ledger: {ledger_note}"
+        );
+
+        drop(handle);
         let _ = std::fs::remove_dir_all(&work);
     }
 }
