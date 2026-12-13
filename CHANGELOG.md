@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.14.0 — 2026-12-13
+
+### Features
+- **MCP 2026-07-28 stateless transport + SEP-2322 MRTR** and **ACP v2 external-agent delegate** (`external_agent` hand): talk to MCP servers in stateless mode with multi-round tool results, and delegate turns to external ACP coding agents through the same sandbox wrap as bash.
+- **`ka board` supervision cockpit**: daemon-free multi-session board with live presence markers, one-keystroke session open, and real strand-id migration from engine events.
+- **Two-phase tool-intent WAL + crash-safe restore**: every admitted call records a fsynced `x.ka.tool_intent` before execution; `ka --restore` replays idempotent intents automatically and pauses with a tool-naming warning for non-idempotent ones — the turn's user prompt is persisted before the first tool runs, so real mid-tool crashes restore correctly.
+- **Calibrated decision-model layer** (`[classifier]`, `soft_deny` / `hard_deny`): typed risk classification for web and clearance decisions with fail-closed behavior when the classifier model is unavailable.
+- **Per-model tool-dialect adaptation** with repair telemetry, `strict_tools` support (schemas are normalized to OpenAI strict form per tool; unnormalizable ones ride strict-less instead of sending invalid requests).
+- **Deterministic verification freshness & done-claim honesty guard**: contract `verify` overrides drive verify-run classification, `code`/`external_agent` mutations invalidate freshness, and an unwinnable `require_fresh_pass` warns once instead of burning retries.
+- **`max_active_tokens` cap and `/calls` auxiliary call ledger**; local-model small-context survival posture (`posture = "local"`).
+- **Spec-contract gate** (`[spec]`, `/contract`, `--contract`): task contracts with segment-aware `allowed_paths` globs (`*` stays within one path segment, `**` spans).
+- **Zero-SDK OpenTelemetry gen_ai JSON trace exporter** (OTLP over HTTP, `include_content` redacted at assembly), structured **Change Receipts** (`ka receipt`, `/receipt` off the TUI loop), **harness-tax auditor** (`ka audit`, `/tax`), and the side-by-side **`/diff` dock** with diff-budget guardrails.
+- **Structural code map hand** (`code_map`, `ka map`), **bidirectional session hopping** (pi/opencode/claude/codex import/export + OSC 7577 resume), **declarative skill evals with `skills.lock` integrity pinning** (symlinks hashed, lockfile written atomically), the **harness-tax auditor**, a **batch config-isolated rule test runner** (`ka rules test`), and data-driven shell output compaction.
+- **`ka doctor --decay`** with local `metrics.jsonl` (5 MiB rotation) and ratchet metadata.
+
+### Reliability & Security
+- Sandbox hardening: sensitive reads now cover bare `/proc` and the credential parent directories (`~/.aws`, `~/.kube`, `~/.docker`, `~/.cargo`, `~/.gnupg` plus env overrides); `NO_PROXY` drops its loopback exemption while control-plane ports are registered; `protect_git_internals` is enforced on every backend — Seatbelt deny rules (including cwd-derived roots under ancestor allowlists), Firejail read-only marks, Landlock fails closed on workspaces with `.git`, bwrap creates a missing `.git/hooks`; taint-aware egress survives code-routed bash (`secret_redacted` reaches the router); `external_agent` cannot bypass `[sandbox]`.
+- Config: `Config::overlay_checked` re-validates merged layers everywhere, so cross-layer threshold inversions (e.g. `hard_deny_threshold < soft_deny_threshold`) fail loudly at startup instead of silently disabling `SoftDeny`; the rules test runner honors hook `timeout_secs` (kill on expiry, concurrent pipe drain) and consults protected-path read rules.
+- WAL/strands: `delegate` intents are no longer marked idempotent (mutating subagents pause for confirmation after a crash); digest re-emission keeps replayed history aligned; pi imports keep non-message nodes so `parentId` chains survive; opencode string tool results map to proper `StoredResult`s and unreadable transcripts error instead of yielding empty strands.
+- TUI: OSC 7577 session ids are allowlisted and shell-quoted (no injection from untrusted strand headers); `/receipt` no longer blocks the UI loop and targets the active session.
+- Secrets: OTel `gen_ai` content is redacted at assembly (secrets split across SSE deltas no longer leak), `CallOutput` excerpts are redacted, and the telemetry file is created `0600`.
+- `ka mcp call` reports unanswered MRTR elicitations as errors; JSON-RPC `"error": null` success responses are accepted from external ACP agents; the unified-patch parser tracks hunk line counts so literal `---`/`+++` lines inside a hunk can neither split files nor hide them from the protected-path/contract gates.
+
 ## 0.13.0 — 2026-12-09
 
 ### Features
