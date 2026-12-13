@@ -559,6 +559,10 @@ impl VirtualModel {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct Tools {
+    /// Maximum number of concurrent tool executions per turn step
+    /// (`None` = unbounded in `standard`/`minimal`, defaults to `1` in
+    /// `local` posture; `0` = explicit unbounded override).
+    pub max_parallel: Option<usize>,
     /// Bash tool settings.
     pub bash: BashTools,
     /// Read tool settings.
@@ -1363,6 +1367,16 @@ pub enum Posture {
     /// tiers stay hidden even when enabled (LSP, debug, web): name their
     /// hands in `[features] allow` to use them under `minimal`.
     Minimal,
+    /// Small-context survival posture tuned for 8B–32B open-weight local
+    /// models (Ollama, llama.cpp, LM Studio, vLLM): ultra-lean core hands
+    /// (`LOCAL_CORE_HANDS`; `mcp` hands join when discovery is explicitly
+    /// `eager` or `lazy`), ultra-compact system prompt (<800 tokens),
+    /// serial tool execution (`max_parallel = 1`), bash output filtering,
+    /// prompt-cache firewall, tighter 75% auto-compaction threshold,
+    /// model-facing resource meter, zero auto-pokes, and CLI-mode MCP
+    /// discovery. Any explicitly set config field still overrides the
+    /// posture default.
+    Local,
 }
 
 /// Default positive hand allowlist under `posture = "minimal"` when
@@ -1373,6 +1387,15 @@ pub const MINIMAL_CORE_HANDS: [&str; 8] = [
     "read", "edit", "write", "bash", "glob", "grep", "jobs", "context",
 ];
 
+/// Default positive hand allowlist under `posture = "local"` when
+/// `[features] allow` is left empty: the six essential coding hands only,
+/// keeping schemas lean so 8B–32B local models do not waste context or
+/// misfire on complex meta-tools.
+pub const LOCAL_CORE_HANDS: [&str; 6] = ["read", "edit", "write", "bash", "glob", "grep"];
+
+/// Default `[context] autocompact_pct` threshold under `posture = "local"`.
+pub const LOCAL_AUTOCOMPACT_PCT: u64 = 75;
+
 /// Engine configuration. All fields optional at the data level; resolution
 /// order is applied by [`Config::overlay`] consumers.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1380,7 +1403,7 @@ pub const MINIMAL_CORE_HANDS: [&str; 8] = [
 pub struct Config {
     /// Default model selector (`vendor/model[@effort]`).
     pub model: Option<String>,
-    /// Harness scaffolding posture (`standard` | `minimal`).
+    /// Harness scaffolding posture (`standard` | `minimal` | `local`).
     pub posture: Option<Posture>,
     /// Default reasoning effort.
     pub effort: Option<Effort>,
@@ -1877,6 +1900,9 @@ impl Config {
             merged.extend(lower);
             self.mcp = merged;
         }
+        if other.tools.max_parallel.is_some() {
+            self.tools.max_parallel = other.tools.max_parallel;
+        }
         if other.tools.bash.background_after_ms.is_some() {
             self.tools.bash.background_after_ms = other.tools.bash.background_after_ms;
         }
@@ -2276,7 +2302,7 @@ impl Config {
         self.snapshots.mode.unwrap_or_default()
     }
 
-    /// Effective harness posture (`standard` unless set to `minimal`).
+    /// Effective harness posture (`standard` unless set to `minimal` or `local`).
     pub fn effective_posture(&self) -> Posture {
         self.posture.unwrap_or_default()
     }
@@ -2287,15 +2313,16 @@ impl Config {
     }
 
     /// Whether the model-facing resource meter is enabled (`true` in
-    /// `minimal` posture, `false` in `standard`, unless overridden).
+    /// `minimal` and `local` postures, `false` in `standard`, unless overridden).
     pub fn effective_model_meter(&self) -> bool {
-        self.context
-            .model_meter
-            .unwrap_or(self.effective_posture() == Posture::Minimal)
+        self.context.model_meter.unwrap_or(matches!(
+            self.effective_posture(),
+            Posture::Minimal | Posture::Local
+        ))
     }
 
     /// Whether the model-facing `context` hand is enabled (`true` in
-    /// `minimal` posture, `false` in `standard`, unless overridden).
+    /// `minimal` posture, `false` in `standard` and `local`, unless overridden).
     pub fn effective_model_edit(&self) -> bool {
         self.context
             .model_edit
@@ -2307,6 +2334,40 @@ impl Config {
     /// `minimal` posture when `autocompact_pct` is unset).
     pub fn effective_autocompact_overflow_only(&self) -> bool {
         self.effective_posture() == Posture::Minimal && self.context.autocompact_pct.is_none()
+    }
+
+    /// Effective auto-compact percentage threshold (`[context] autocompact_pct`).
+    /// An explicit config value always wins; otherwise `local` posture defaults
+    /// to `Some(75)` (small local models degrade rapidly near window fill),
+    /// while `standard` and `minimal` return `None`.
+    pub fn effective_autocompact_pct(&self) -> Option<u64> {
+        self.context
+            .autocompact_pct
+            .or(match self.effective_posture() {
+                Posture::Local => Some(LOCAL_AUTOCOMPACT_PCT),
+                Posture::Standard | Posture::Minimal => None,
+            })
+    }
+
+    /// Whether the ultra-compact system prompt (<800 tokens) is active
+    /// (`true` in `local` posture, `false` in `standard`/`minimal`).
+    pub fn effective_compact_prompt(&self) -> bool {
+        self.effective_posture() == Posture::Local
+    }
+
+    /// Effective max concurrent tool executions per turn step (`None` =
+    /// unbounded, `Some(1)` = serial). Defaults to `Some(1)` in `local`
+    /// posture and `None` in `standard`/`minimal`. Setting `[tools]
+    /// max_parallel = 0` explicitly selects unbounded under any posture.
+    pub fn effective_max_parallel_tools(&self) -> Option<usize> {
+        match self.tools.max_parallel {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None => match self.effective_posture() {
+                Posture::Local => Some(1),
+                Posture::Standard | Posture::Minimal => None,
+            },
+        }
     }
 
     /// The hand allowlist `posture = "minimal"` derives when
@@ -2321,23 +2382,36 @@ impl Config {
             .collect()
     }
 
+    /// The hand allowlist `posture = "local"` derives when
+    /// `[features] allow` is empty: the six ultra-lean core hands, plus
+    /// `mcp` when discovery is explicitly `eager`/`lazy`.
+    pub fn local_core_allow(mcp_hands: bool) -> Vec<String> {
+        LOCAL_CORE_HANDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .chain(mcp_hands.then(|| "mcp".to_string()))
+            .collect()
+    }
+
     /// Effective positive hand allowlist: an explicit `[features] allow`
     /// wins and REPLACES the posture's core list (it is not additive; an
-    /// empty list counts as unset); otherwise `minimal` posture narrows
-    /// to [`Config::minimal_core_allow`], and `standard` keeps all
-    /// registered hands.
+    /// empty list counts as unset); otherwise `minimal` narrows to
+    /// [`Config::minimal_core_allow`], `local` narrows to
+    /// [`Config::local_core_allow`], and `standard` keeps all registered
+    /// hands.
     pub fn effective_features_allow(&self) -> Vec<String> {
         if !self.features.allow.is_empty() {
             return self.features.allow.clone();
         }
-        if self.effective_posture() == Posture::Minimal {
-            let mcp_hands = matches!(
-                self.tools.mcp.discovery,
-                Some(McpDiscovery::Eager | McpDiscovery::Lazy)
-            );
-            return Self::minimal_core_allow(mcp_hands);
+        let mcp_hands = matches!(
+            self.tools.mcp.discovery,
+            Some(McpDiscovery::Eager | McpDiscovery::Lazy)
+        );
+        match self.effective_posture() {
+            Posture::Standard => Vec::new(),
+            Posture::Minimal => Self::minimal_core_allow(mcp_hands),
+            Posture::Local => Self::local_core_allow(mcp_hands),
         }
-        Vec::new()
     }
 
     /// MODEL-05: the cache-warming mode, "off" unless set to "idle"
@@ -2370,14 +2444,14 @@ impl Config {
     }
 
     /// Effective MCP tool discovery mode (`[tools.mcp] discovery`):
-    /// defaults to `eager` in `standard` posture and `cli` in `minimal`.
+    /// defaults to `eager` in `standard` posture and `cli` in `minimal`/`local`.
     pub fn effective_mcp_discovery(&self) -> McpDiscovery {
         self.tools
             .mcp
             .discovery
             .unwrap_or(match self.effective_posture() {
                 Posture::Standard => McpDiscovery::Eager,
-                Posture::Minimal => McpDiscovery::Cli,
+                Posture::Minimal | Posture::Local => McpDiscovery::Cli,
             })
     }
 
@@ -2443,7 +2517,7 @@ impl Config {
     pub fn effective_pokes_max(&self) -> u32 {
         self.pokes.max.unwrap_or(match self.effective_posture() {
             Posture::Standard => 3,
-            Posture::Minimal => 0,
+            Posture::Minimal | Posture::Local => 0,
         })
     }
 
@@ -4466,6 +4540,104 @@ mod tui_config_tests {
 
         // Unknown posture is a hard TOML error
         assert!(Config::parse_layer("posture = \"vibes\"\n", "u").is_err());
+    }
+
+    #[test]
+    fn posture_local_sets_small_context_defaults_and_allows_overrides() {
+        let std_cfg = Config::default();
+        assert!(!std_cfg.effective_compact_prompt());
+        assert_eq!(std_cfg.effective_max_parallel_tools(), None);
+        assert_eq!(std_cfg.effective_autocompact_pct(), None);
+
+        let local = Config::parse_layer("posture = \"local\"\n", "user").unwrap();
+        assert_eq!(local.effective_posture(), Posture::Local);
+        assert!(local.effective_compact_prompt());
+        assert!(local.effective_bash_output_filter());
+        assert!(local.effective_cache_firewall());
+        assert_eq!(local.effective_max_parallel_tools(), Some(1));
+        assert_eq!(
+            local.effective_autocompact_pct(),
+            Some(LOCAL_AUTOCOMPACT_PCT)
+        );
+        assert!(!local.effective_autocompact_overflow_only());
+        assert!(local.effective_model_meter());
+        assert!(!local.effective_model_edit());
+        assert_eq!(local.effective_pokes_max(), 0);
+        assert!(local.effective_mcp_cli());
+        assert_eq!(
+            local.effective_features_allow(),
+            Config::local_core_allow(false)
+        );
+        assert_eq!(
+            LOCAL_CORE_HANDS,
+            ["read", "edit", "write", "bash", "glob", "grep"]
+        );
+        for hand in LOCAL_CORE_HANDS {
+            assert!(
+                MINIMAL_CORE_HANDS.contains(&hand),
+                "LOCAL_CORE_HANDS ({hand}) must be a strict subset of MINIMAL_CORE_HANDS"
+            );
+        }
+        assert!(LOCAL_CORE_HANDS.len() < MINIMAL_CORE_HANDS.len());
+
+        // Explicit MCP eager/lazy discovery includes mcp hands; cli does not
+        for (discovery, mcp_hands) in [("eager", true), ("lazy", true), ("cli", false)] {
+            let cfg = Config::parse_layer(
+                &format!("posture = \"local\"\n[tools.mcp]\ndiscovery = \"{discovery}\"\n"),
+                "user",
+            )
+            .unwrap();
+            assert_eq!(
+                cfg.effective_features_allow(),
+                Config::local_core_allow(mcp_hands),
+                "discovery = {discovery}"
+            );
+        }
+
+        // Explicit config keys override Posture::Local defaults cleanly
+        let mut custom = local;
+        custom.overlay(
+            Config::parse_layer(
+                r#"
+[features]
+allow = ["read", "bash"]
+
+[context]
+autocompact_pct = 85
+model_meter = false
+cache_firewall = false
+
+[tools]
+max_parallel = 4
+
+[tools.bash]
+output_filter = false
+
+[pokes]
+max = 2
+"#,
+                "proj",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            custom.effective_features_allow(),
+            vec!["read".to_string(), "bash".to_string()]
+        );
+        assert_eq!(custom.effective_autocompact_pct(), Some(85));
+        assert!(!custom.effective_model_meter());
+        assert!(!custom.effective_cache_firewall());
+        assert_eq!(custom.effective_max_parallel_tools(), Some(4));
+        assert!(!custom.effective_bash_output_filter());
+        assert_eq!(custom.effective_pokes_max(), 2);
+
+        // max_parallel = 0 explicitly restores unbounded parallelism under local
+        let mut unbounded = Config::parse_layer("posture = \"local\"\n", "user").unwrap();
+        unbounded.overlay(Config::parse_layer("[tools]\nmax_parallel = 0\n", "proj").unwrap());
+        assert_eq!(unbounded.effective_max_parallel_tools(), None);
+
+        // Unknown posture errors cleanly
+        assert!(Config::parse_layer("posture = \"tiny\"\n", "u").is_err());
     }
 
     #[test]

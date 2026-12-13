@@ -110,7 +110,7 @@ struct Cli {
     /// (~/.config/ka/profiles/<name>.toml; missing file is a hard error)
     #[arg(long)]
     profile: Option<String>,
-    /// Harness scaffolding posture: standard (default) | minimal
+    /// Harness scaffolding posture: standard (default) | minimal | local
     #[arg(long)]
     posture: Option<String>,
     /// Grant sandbox write access to an additional directory (repeatable;
@@ -221,7 +221,7 @@ enum CliCommand {
         /// Load a profile layer on top of the user config
         #[arg(long)]
         profile: Option<String>,
-        /// Harness scaffolding posture: standard (default) | minimal
+        /// Harness scaffolding posture: standard (default) | minimal | local
         #[arg(long)]
         posture: Option<String>,
         /// Grant sandbox write access to an additional directory
@@ -298,7 +298,7 @@ enum CliCommand {
         /// Model selector override (`vendor/model[@effort]`)
         #[arg(short, long)]
         model: Option<String>,
-        /// Posture override (`standard` | `minimal`)
+        /// Posture override (`standard` | `minimal` | `local`)
         #[arg(long)]
         posture: Option<String>,
         /// Shell verification command run in the isolated tree after replay
@@ -1395,6 +1395,12 @@ are file-edited only"
             });
         }
         "tui.herdr" => cfg.tui.herdr = Some(parse_bool(key, value)?),
+        "tools.max_parallel" => {
+            cfg.tools.max_parallel = match value {
+                "unbounded" | "unlimited" | "off" => Some(0),
+                other => Some(parse_value(key, other)?),
+            };
+        }
         "tools.bash.background_after_ms" => {
             cfg.tools.bash.background_after_ms = Some(parse_value(key, value)?)
         }
@@ -1622,6 +1628,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "tui.notify",
     "tui.mouse",
     "tui.herdr",
+    "tools.max_parallel",
     "tools.bash.background_after_ms",
     "tools.read.max_image_mb",
     "tools.web.allow_private_hosts",
@@ -1701,6 +1708,7 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         "posture" => Ok(match cfg.effective_posture() {
             ka_engine::config::Posture::Standard => "standard",
             ka_engine::config::Posture::Minimal => "minimal",
+            ka_engine::config::Posture::Local => "local",
         }
         .to_string()),
         "effort" => Ok(cfg
@@ -1720,6 +1728,10 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         }
         .to_string()),
         "tui.herdr" => Ok(cfg.tui.herdr.unwrap_or(false).to_string()),
+        "tools.max_parallel" => Ok(cfg
+            .effective_max_parallel_tools()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unbounded".into())),
         "tools.bash.background_after_ms" => {
             Ok(cfg.effective_bash_background_after_ms().to_string())
         }
@@ -1752,8 +1764,7 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
             .map(|v| v.to_string())
             .unwrap_or_else(|| "off".into())),
         "context.autocompact_pct" => Ok(cfg
-            .context
-            .autocompact_pct
+            .effective_autocompact_pct()
             .map(|v| v.to_string())
             .unwrap_or_else(|| {
                 if cfg.effective_autocompact_overflow_only() {
@@ -2881,7 +2892,7 @@ async fn run_headless(
 /// effort/system-prompt/tool-allowlist shape the session, the cost
 /// budget rides the existing spend guard, max_turns caps steps, and
 /// offline drops the web hands entirely.
-/// `--posture <NAME>`: `standard` (the default) or `minimal`.
+/// `--posture <NAME>`: `standard` (the default), `minimal`, or `local`.
 /// Resolve and strictly validate `--contract <PATH>` ahead of engine spawn so
 /// a missing or malformed contract fails fast with exit code 1 and line info.
 fn resolve_cli_contract(
@@ -2904,8 +2915,9 @@ fn parse_posture_str(raw: &str) -> Result<ka_engine::config::Posture, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "standard" => Ok(ka_engine::config::Posture::Standard),
         "minimal" => Ok(ka_engine::config::Posture::Minimal),
+        "local" => Ok(ka_engine::config::Posture::Local),
         other => Err(format!(
-            "unknown posture {other:?} (expected standard|minimal)"
+            "unknown posture {other:?} (expected standard|minimal|local)"
         )),
     }
 }
@@ -5965,6 +5977,16 @@ mod init_import_tests {
             parse_posture_str("minimal").unwrap(),
             ka_engine::config::Posture::Minimal
         );
+        let local_cli = Cli::try_parse_from(["ka", "--posture", "local"]).unwrap();
+        assert_eq!(local_cli.posture.as_deref(), Some("local"));
+        assert!(
+            startup_args(&local_cli).contains(&("--posture", Some("local".into()))),
+            "--posture local is replayed on /update and Herdr resume"
+        );
+        assert_eq!(
+            parse_posture_str("local").unwrap(),
+            ka_engine::config::Posture::Local
+        );
         assert!(parse_posture_str("unknown").is_err());
 
         let tools_cli =
@@ -6073,6 +6095,15 @@ mod init_import_tests {
         );
         let core = ka_engine::config::MINIMAL_CORE_HANDS.join(",");
         assert_eq!(config_get(&minimal, "features.allow").unwrap(), core);
+
+        let local = Config::parse_layer("posture = \"local\"\n", "user").unwrap();
+        assert_eq!(config_get(&local, "posture").unwrap(), "local");
+        assert_eq!(config_get(&local, "pokes.max").unwrap(), "0");
+        assert_eq!(config_get(&local, "context.autocompact_pct").unwrap(), "75");
+        assert_eq!(config_get(&local, "tools.max_parallel").unwrap(), "1");
+        assert_eq!(config_get(&local, "context.model_meter").unwrap(), "true");
+        let local_core = ka_engine::config::LOCAL_CORE_HANDS.join(",");
+        assert_eq!(config_get(&local, "features.allow").unwrap(), local_core);
 
         // `ka config set posture=…` reports like its sibling keys
         let err = apply_config_key(&mut Config::default(), "posture", "vibes").unwrap_err();

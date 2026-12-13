@@ -826,6 +826,9 @@ struct EngineState {
     /// explicit `autocompact_pct` is configured; cleared by live
     /// `/autocompact N`.
     autocompact_overflow_only: bool,
+    /// What `/autocompact off` restores for `autocompact_pct`: `Some(75)`
+    /// under `posture = "local"`, `None` otherwise.
+    autocompact_pct_default: Option<u64>,
     /// What `/autocompact off` restores: the posture's default —
     /// overflow-only under `minimal` without an explicit percent.
     autocompact_overflow_default: bool,
@@ -930,6 +933,9 @@ impl From<Config> for EngineState {
         let mode = c.effective_mode();
         let warming = c.effective_cache_warming() == "idle";
         let poke_max = c.effective_pokes_max();
+        let autocompact_pct = c.effective_autocompact_pct();
+        let autocompact_pct_default = (c.effective_posture() == crate::config::Posture::Local)
+            .then_some(crate::config::LOCAL_AUTOCOMPACT_PCT);
         let autocompact_overflow_only = c.effective_autocompact_overflow_only();
         Self {
             model: c.model,
@@ -964,7 +970,8 @@ impl From<Config> for EngineState {
             routing_escalations: 0,
             verify_fail_streak: 0,
             shell_context: Vec::new(),
-            autocompact_pct: c.context.autocompact_pct,
+            autocompact_pct,
+            autocompact_pct_default,
             autocompact_overflow_only,
             autocompact_overflow_default: autocompact_overflow_only,
             idle_minutes: c.context.idle_minutes,
@@ -1284,6 +1291,8 @@ async fn run(
     voice.set_context_promote(config.effective_context_promote());
     voice.set_model_meter(config.effective_model_meter());
     voice.set_model_edit(config.effective_model_edit());
+    voice.set_compact_prompt(config.effective_compact_prompt());
+    voice.set_max_parallel_tools(config.effective_max_parallel_tools());
     voice.set_max_active_tokens(config.context.max_active_tokens);
     if !leaf && config.effective_snapshot_mode() == crate::config::SnapshotMode::Git {
         let snapshots = crate::hands::git_snapshots::GitSnapshots::open(&cwd);
@@ -1360,12 +1369,14 @@ async fn run(
         .timeout_ms
         .map(std::time::Duration::from_millis);
     // The posture-derived default allowlist is config, captured once
-    // here before the config is consumed: only `minimal` without an
-    // explicit `[features] allow` derives one. Feature snapshots
-    // suppress exactly this value, so an explicit list that happens to
-    // equal it is still recorded as session state.
-    let posture_allow = (config.effective_posture() == crate::config::Posture::Minimal
-        && config.features.allow.is_empty())
+    // here before the config is consumed: `minimal` and `local` without an
+    // explicit `[features] allow` derive one. Feature snapshots suppress
+    // exactly this value, so an explicit list that happens to equal it is
+    // still recorded as session state.
+    let posture_allow = (matches!(
+        config.effective_posture(),
+        crate::config::Posture::Minimal | crate::config::Posture::Local
+    ) && config.features.allow.is_empty())
     .then(|| config.effective_features_allow());
     let mut state = EngineState::from(config);
     state.posture_allow = posture_allow;
@@ -3258,19 +3269,16 @@ async fn handle_command(
                 }
                 None => {
                     // back to the posture's default, not past it
-                    ctx.state.autocompact_pct = None;
+                    ctx.state.autocompact_pct = ctx.state.autocompact_pct_default;
                     ctx.state.autocompact_overflow_only = ctx.state.autocompact_overflow_default;
                     let message = if ctx.state.autocompact_overflow_only {
-                        "auto-compact trigger: overflow only (posture = \"minimal\")"
+                        "auto-compact trigger: overflow only (posture = \"minimal\")".to_string()
+                    } else if let Some(pct) = ctx.state.autocompact_pct {
+                        format!("auto-compact trigger: {pct}% (posture = \"local\")")
                     } else {
-                        "auto-compact trigger: default"
+                        "auto-compact trigger: default".to_string()
                     };
-                    ctx.events
-                        .send(Event::Note {
-                            message: message.to_string(),
-                        })
-                        .await
-                        .ok();
+                    ctx.events.send(Event::Note { message }).await.ok();
                 }
             }
             ctx.events.send(Event::Idle).await.ok();
@@ -11397,6 +11405,109 @@ mod tests {
             !digested_after_a_pressured_turn(Some(crate::config::Posture::Minimal)).await,
             "minimal posture waits for an actual overflow"
         );
+    }
+
+    #[tokio::test]
+    async fn local_posture_wires_compact_prompt_lean_hands_and_75pct_autocompact() {
+        struct RecordingSpeaker {
+            systems: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+            tools: std::sync::Arc<parking_lot::Mutex<Vec<Vec<String>>>>,
+        }
+        impl Speaker for RecordingSpeaker {
+            fn speak<'a>(
+                &'a self,
+                req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                let systems = self.systems.clone();
+                let tools = self.tools.clone();
+                Box::pin(async move {
+                    if !req.tools.is_empty() {
+                        systems.lock().push(req.system.clone());
+                        tools
+                            .lock()
+                            .push(req.tools.iter().map(|t| t.name.clone()).collect());
+                    }
+                    out.send(StreamEvent::Text("done".into())).await.ok();
+                    out.send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage {
+                            // 7600 / 10000 = 76% >= 75% (local threshold),
+                            // while free space (2400) is above 15% of 10k
+                            input: 7_600,
+                            output: 100,
+                            ..Default::default()
+                        },
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("ka-engine-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog = ka_dialect::Catalog::parse(
+            "[dialects.\"test/local\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 10000\n",
+        )
+        .unwrap();
+        let cfg = Config {
+            cwd: Some(dir.display().to_string()),
+            model: Some("test/local".into()),
+            posture: Some(crate::config::Posture::Local),
+            ..Config::default()
+        };
+        let systems = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let tools = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut handle = spawn_with_speaker(
+            cfg,
+            catalog,
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            std::sync::Arc::new(RecordingSpeaker {
+                systems: systems.clone(),
+                tools: tools.clone(),
+            }),
+        );
+        handle
+            .commands
+            .send(Command::Prompt {
+                allowed_tools: None,
+                model: None,
+                text: "check workspace".into(),
+                schema: None,
+                images: Vec::new(),
+                skills: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let seen = drain_to_idle(&mut handle).await;
+        let prompt = systems
+            .lock()
+            .first()
+            .cloned()
+            .expect("recorded system prompt");
+        assert!(
+            prompt.chars().count() < 3200,
+            "local posture system prompt must stay under 3200 chars: {} chars",
+            prompt.chars().count()
+        );
+        let mut offered = tools.lock().first().cloned().expect("recorded tools");
+        offered.sort();
+        let mut expected: Vec<String> = crate::config::LOCAL_CORE_HANDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        expected.sort();
+        assert_eq!(
+            offered, expected,
+            "local posture must offer only LOCAL_CORE_HANDS"
+        );
+        assert!(
+            seen.iter().any(|e| matches!(e, Event::DigestStarted)),
+            "local posture must trigger auto-compaction at >= 75% usage: {seen:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// H1: a mid-turn overflow digest must not swallow the turn — the

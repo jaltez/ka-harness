@@ -26,7 +26,7 @@ pub struct ReplayOpts {
     pub from_turn: usize,
     /// Model selector override for the replay (`vendor/model[@effort]`).
     pub model: Option<String>,
-    /// Optional posture override (`standard` | `minimal`).
+    /// Optional posture override (`standard` | `minimal` | `local`).
     pub posture: Option<String>,
     /// Optional shell verification command run in the isolated tree after replay.
     pub verify: Option<String>,
@@ -271,10 +271,11 @@ pub async fn run(opts: ReplayOpts) -> Result<ExitCode, String> {
         cfg.posture = Some(match p.as_str() {
             "minimal" => ka_engine::config::Posture::Minimal,
             "standard" => ka_engine::config::Posture::Standard,
+            "local" => ka_engine::config::Posture::Local,
             other => {
                 cleanup_workspace(&cwd, &work_dir, is_worktree);
                 return Err(format!(
-                    "replay: unknown --posture {other:?} (expected standard|minimal)"
+                    "replay: unknown --posture {other:?} (expected standard|minimal|local)"
                 ));
             }
         });

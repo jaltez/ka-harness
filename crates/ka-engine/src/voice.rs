@@ -575,6 +575,12 @@ pub struct Voice {
     /// the system prompt into an ephemeral trailing message overlay and
     /// track the provider KV-cache watermark across steps. Default true.
     cache_firewall: bool,
+    /// `posture = "local"`: emit an ultra-compact system prompt (<800 tokens)
+    /// omitting verbose optional guidance and MCP CLI prose.
+    compact_prompt: bool,
+    /// `[tools] max_parallel`: cap concurrent tool executions per turn step
+    /// (`None` = unbounded, `Some(1)` = strict call-order serialization).
+    max_parallel_tools: Option<usize>,
     /// `[tools.read] line_hashes`: emit `N:hh\t` prefixes on rehydrated
     /// hot files after compaction so anchored edits work immediately.
     read_line_hashes: bool,
@@ -759,6 +765,8 @@ impl Voice {
             meter_trailers: HashMap::new(),
             model_edit: false,
             cache_firewall: true,
+            compact_prompt: false,
+            max_parallel_tools: None,
             read_line_hashes: true,
             cached_through: None,
             cached_tokens: 0,
@@ -1121,6 +1129,8 @@ impl Voice {
             meter_trailers: HashMap::new(),
             model_edit: false,
             cache_firewall: true,
+            compact_prompt: false,
+            max_parallel_tools: None,
             read_line_hashes: true,
             cached_through: None,
             cached_tokens: 0,
@@ -2053,6 +2063,17 @@ impl Voice {
     /// Enable/disable the prompt-cache firewall (`[context] cache_firewall`).
     pub fn set_cache_firewall(&mut self, on: bool) {
         self.cache_firewall = on;
+    }
+
+    /// Enable/disable the ultra-compact system prompt (`posture = "local"`).
+    pub fn set_compact_prompt(&mut self, compact: bool) {
+        self.compact_prompt = compact;
+    }
+
+    /// Cap concurrent tool executions per turn step (`None` = unbounded,
+    /// `Some(1)` = strict sequential execution).
+    pub fn set_max_parallel_tools(&mut self, max_parallel: Option<usize>) {
+        self.max_parallel_tools = max_parallel;
     }
 
     /// Current cached-prefix watermark (`None` when uncached).
@@ -4094,7 +4115,7 @@ impl Voice {
         let visible_specs = self.specs(dialect.flags.tool_dialect);
         let bash_visible = visible_specs.iter().any(|s| s.name == "bash");
         let pathfinder_visible = visible_specs.iter().any(|s| s.name == "pathfinder");
-        if !self.cli_mcp_servers.is_empty() {
+        if !self.compact_prompt && !self.cli_mcp_servers.is_empty() {
             let enabled: Vec<&str> = {
                 let features = self.features.read();
                 self.cli_mcp_servers
@@ -4144,15 +4165,24 @@ impl Voice {
             self.frozen_workspace_summary = None;
             snap.summary()
         };
-        system.push_str(&core_instructions(
-            &system_workspace,
-            self.mode,
-            &self.hand_ctx.cwd,
-            identity.as_deref(),
-            todo_visible,
-            context_visible,
-            pathfinder_visible,
-        ));
+        if self.compact_prompt {
+            system.push_str(&compact_core_instructions(
+                &system_workspace,
+                self.mode,
+                &self.hand_ctx.cwd,
+                identity.as_deref(),
+            ));
+        } else {
+            system.push_str(&core_instructions(
+                &system_workspace,
+                self.mode,
+                &self.hand_ctx.cwd,
+                identity.as_deref(),
+                todo_visible,
+                context_visible,
+                pathfinder_visible,
+            ));
+        }
         if let Some(d) = &self.digest {
             system.push_str(&format!(
                 "\n\nEarlier-conversation summary (this is your memory of prior turns — treat it as accurate ground truth):\n{d}"
@@ -4890,54 +4920,63 @@ impl Voice {
                 // into this map as they complete; the join-Err arm
                 // harvests it before filling the remaining slots
                 let flushed = flushed_map();
-                for (idx, hand) in approved {
-                    let targets = write_targets(&step_calls[idx]);
-                    let group = if targets.is_empty() {
-                        members_of.push(Vec::new());
-                        members_of.len() - 1
-                    } else {
-                        let resolved: Vec<std::path::PathBuf> = targets
-                            .iter()
-                            .map(|p| {
-                                crate::hands::protected::normalize(&crate::hands::read::resolve(
-                                    &self.hand_ctx,
-                                    p,
-                                ))
-                            })
-                            .collect();
-                        let mut existing: Vec<usize> = resolved
-                            .iter()
-                            .filter_map(|p| group_by_path.get(p).copied())
-                            .collect();
-                        existing.sort_unstable();
-                        existing.dedup();
-                        let target_g = match existing.first().copied() {
-                            Some(g) => {
-                                // merge any additional overlapping groups into g
-                                for &other in &existing[1..] {
-                                    let moved = std::mem::take(&mut members_of[other]);
-                                    members_of[g].extend(moved);
-                                    for val in group_by_path.values_mut() {
-                                        if *val == other {
-                                            *val = g;
+                // Serial mode (`max_parallel_tools == Some(1)`) executes
+                // every call strictly one at a time in exact call order
+                // without path-group reordering.
+                if self.max_parallel_tools == Some(1) {
+                    for (idx, hand) in approved {
+                        members_of.push(vec![(idx, hand)]);
+                    }
+                } else {
+                    for (idx, hand) in approved {
+                        let targets = write_targets(&step_calls[idx]);
+                        let group = if targets.is_empty() {
+                            members_of.push(Vec::new());
+                            members_of.len() - 1
+                        } else {
+                            let resolved: Vec<std::path::PathBuf> = targets
+                                .iter()
+                                .map(|p| {
+                                    crate::hands::protected::normalize(
+                                        &crate::hands::read::resolve(&self.hand_ctx, p),
+                                    )
+                                })
+                                .collect();
+                            let mut existing: Vec<usize> = resolved
+                                .iter()
+                                .filter_map(|p| group_by_path.get(p).copied())
+                                .collect();
+                            existing.sort_unstable();
+                            existing.dedup();
+                            let target_g = match existing.first().copied() {
+                                Some(g) => {
+                                    // merge any additional overlapping groups into g
+                                    for &other in &existing[1..] {
+                                        let moved = std::mem::take(&mut members_of[other]);
+                                        members_of[g].extend(moved);
+                                        for val in group_by_path.values_mut() {
+                                            if *val == other {
+                                                *val = g;
+                                            }
                                         }
                                     }
+                                    g
                                 }
-                                g
+                                None => {
+                                    let g = members_of.len();
+                                    members_of.push(Vec::new());
+                                    g
+                                }
+                            };
+                            for p in resolved {
+                                group_by_path.insert(p, target_g);
                             }
-                            None => {
-                                let g = members_of.len();
-                                members_of.push(Vec::new());
-                                g
-                            }
+                            target_g
                         };
-                        for p in resolved {
-                            group_by_path.insert(p, target_g);
-                        }
-                        target_g
-                    };
-                    members_of[group].push((idx, hand));
+                        members_of[group].push((idx, hand));
+                    }
                 }
+                let mut pending_groups = VecDeque::new();
                 for members in members_of {
                     if members.is_empty() {
                         continue;
@@ -4953,43 +4992,55 @@ impl Voice {
                         }
                         prepared.push((idx, hand, call, ctx));
                     }
-                    let events = events.clone();
-                    let hooks = hooks.clone();
-                    let web_guard = web_guard.clone();
-                    let todo = self.todo.clone();
-                    let lsp = self.lsp.clone();
-                    let verify = self.verify.clone();
-                    let edited = self.edited.clone();
-                    let flushed = flushed.clone();
-                    let intent_wal = self.intent_wal.clone();
-                    let idxs: Vec<usize> = prepared.iter().map(|(i, ..)| *i).collect();
-                    let handle = in_flight.spawn(async move {
-                        let mut results = Vec::with_capacity(prepared.len());
-                        for (idx, hand, call, ctx) in prepared {
-                            let res = run_admitted_call(
-                                idx,
-                                hand,
-                                call,
-                                &ctx,
-                                &hooks,
-                                &events,
-                                &todo,
-                                &lsp,
-                                &verify,
-                                &edited,
-                                &web_guard,
-                                &intent_wal,
-                            )
-                            .await;
-                            flushed
-                                .lock()
-                                .insert(idx, (res.1.clone(), res.2.clone(), res.3));
-                            results.push(res);
-                        }
-                        results
-                    });
-                    task_idx.insert(handle.id(), idxs);
+                    pending_groups.push_back(prepared);
                 }
+                let max_in_flight = self.max_parallel_tools.unwrap_or(usize::MAX).max(1);
+                macro_rules! pump_pending {
+                    () => {
+                        while in_flight.len() < max_in_flight {
+                            let Some(prepared) = pending_groups.pop_front() else {
+                                break;
+                            };
+                            let events = events.clone();
+                            let hooks = hooks.clone();
+                            let web_guard = web_guard.clone();
+                            let todo = self.todo.clone();
+                            let lsp = self.lsp.clone();
+                            let verify = self.verify.clone();
+                            let edited = self.edited.clone();
+                            let flushed = flushed.clone();
+                            let intent_wal = self.intent_wal.clone();
+                            let idxs: Vec<usize> = prepared.iter().map(|(i, ..)| *i).collect();
+                            let handle = in_flight.spawn(async move {
+                                let mut results = Vec::with_capacity(prepared.len());
+                                for (idx, hand, call, ctx) in prepared {
+                                    let res = run_admitted_call(
+                                        idx,
+                                        hand,
+                                        call,
+                                        &ctx,
+                                        &hooks,
+                                        &events,
+                                        &todo,
+                                        &lsp,
+                                        &verify,
+                                        &edited,
+                                        &web_guard,
+                                        &intent_wal,
+                                    )
+                                    .await;
+                                    flushed
+                                        .lock()
+                                        .insert(idx, (res.1.clone(), res.2.clone(), res.3));
+                                    results.push(res);
+                                }
+                                results
+                            });
+                            task_idx.insert(handle.id(), idxs);
+                        }
+                    };
+                }
+                pump_pending!();
                 let mut mode_change: Option<ka_protocol::Mode> = None;
                 let mut pending_code_ask: Option<(AskId, oneshot::Sender<bool>)> = None;
                 while !in_flight.is_empty() {
@@ -5062,6 +5113,7 @@ impl Voice {
                                         }
                                     }
                                 }
+                                pump_pending!();
                             }
                             Some(Err(e)) => {
                                 // a panicking hand must not wedge the step:
@@ -5128,6 +5180,7 @@ impl Voice {
                                         slots[idx] = Some(output);
                                     }
                                 }
+                                pump_pending!();
                             }
                             None => {}
                         },
@@ -6602,6 +6655,35 @@ context tool.",
             "\n\nPLAN MODE: research the task with {research}, then write a \
 concrete numbered plan to {} (the only writable path). Do not \
 attempt implementation — the user will review and switch to build mode.",
+            plan.display()
+        ));
+    }
+    s
+}
+
+/// Ultra-compact system prompt core for `posture = "local"` (<800 tokens):
+/// omits verbose optional tool/multi-agent/MCP prose while retaining core
+/// safety and exact-edit discipline.
+fn compact_core_instructions(
+    snap_summary: &str,
+    mode: ka_protocol::Mode,
+    cwd: &std::path::Path,
+    identity: Option<&str>,
+) -> String {
+    let mut s = String::new();
+    match identity.map(str::trim).filter(|i| !i.is_empty()) {
+        Some(identity) => s.push_str(&format!("\n{identity}\nWorkspace: {snap_summary}.")),
+        None => s.push_str(&format!(
+            "\nYou are ka, a precise coding agent. {snap_summary}.\n\
+             Rules: read before edit; use exact matches in edit; verify changes with bash; \
+             never fabricate file contents or command output.",
+        )),
+    }
+    if mode == ka_protocol::Mode::Readonly {
+        let plan = crate::project_root(cwd).join(".ka/plans/plan.md");
+        s.push_str(&format!(
+            "\n\nPLAN MODE: research with read/glob/grep, then write a numbered plan to {} \
+(only writable path). Do not implement.",
             plan.display()
         ));
     }
@@ -8610,6 +8692,119 @@ mod tests {
             without_bash.contains("unreachable in this posture"),
             "the prompt says why: {without_bash}"
         );
+    }
+
+    #[tokio::test]
+    async fn local_posture_compact_prompt_stays_under_800_tokens_and_omits_mcp_prose() {
+        const LOCAL_CHAR_BUDGET: usize = 3200;
+        let modes = [
+            ka_protocol::Mode::Ask,
+            ka_protocol::Mode::AcceptEdits,
+            ka_protocol::Mode::Allow,
+            ka_protocol::Mode::Readonly,
+        ];
+        for mode in modes {
+            let core = super::compact_core_instructions(
+                "(git: main, clean)",
+                mode,
+                std::path::Path::new("/tmp"),
+                None,
+            );
+            assert!(
+                core.chars().count() < LOCAL_CHAR_BUDGET,
+                "compact core for {mode:?} exceeded {LOCAL_CHAR_BUDGET} chars: {}",
+                core.len()
+            );
+            assert!(
+                core.contains("exact matches in edit"),
+                "exact-edit discipline retained: {core}"
+            );
+            assert!(
+                !core.contains("todo tool") && !core.contains("context tool"),
+                "optional tool prose omitted: {core}"
+            );
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("ka-voice-local-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog = Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 32000\n",
+        )
+        .unwrap();
+        let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let mut voice = Voice::new(catalog, dir.clone(), ka_protocol::Mode::Allow, 5).with_speaker(
+            Wire::OpenaiChat,
+            std::sync::Arc::new(SystemSpeaker {
+                systems: seen.clone(),
+            }),
+        );
+        voice.set_compact_prompt(true);
+        voice.set_cli_mcp_servers(vec!["github".into(), "linear".into()]);
+        let (_, _) = run_identity_turn(&mut voice).await;
+        let prompt = seen.lock().last().cloned().expect("one prompt");
+        assert!(
+            prompt.chars().count() < LOCAL_CHAR_BUDGET,
+            "local posture system prompt must stay under {LOCAL_CHAR_BUDGET} chars (~800 tokens): {} chars\n{prompt}",
+            prompt.chars().count()
+        );
+        assert!(
+            !prompt.contains("Configured MCP servers"),
+            "compact prompt omits optional MCP CLI prose: {prompt}"
+        );
+        assert!(
+            prompt.contains("read before edit"),
+            "compact prompt retains core tool discipline: {prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn max_parallel_one_serializes_tool_execution_in_call_order() {
+        let dir = std::env::temp_dir().join(format!("ka-voice-serial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let catalog = Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 1000\n",
+        )
+        .unwrap();
+        let mut voice = Voice::new(catalog, dir.clone(), ka_protocol::Mode::Allow, 5).with_speaker(
+            Wire::OpenaiChat,
+            std::sync::Arc::new(BashTrio { log: log.clone() }),
+        );
+        voice.set_max_parallel_tools(Some(1));
+        let mut guards = GuardRuntime::default();
+        let (_events, _) = drive_turn(&mut voice, &mut guards, "run serial trio", None).await;
+
+        let tool_msg = voice
+            .history
+            .iter()
+            .find(|m| m.role == TurnRole::Tool)
+            .unwrap();
+        let results = &tool_msg.results;
+        for ((i, result), marker) in results.iter().enumerate().zip(["ALPHA", "BETA", "GAMMA"]) {
+            assert_eq!(result.call_id, format!("c{}", i + 1), "{results:?}");
+            assert!(
+                result.content.contains(&format!("OUT-{marker}")),
+                "result {i} must carry its own output: {}",
+                result.content
+            );
+            assert!(!result.is_error);
+        }
+
+        let lines: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            lines,
+            vec!["S-1", "E-1", "S-2", "E-2", "S-3", "E-3"],
+            "max_parallel = 1 must serialize tool calls strictly in call order"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
