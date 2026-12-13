@@ -761,6 +761,23 @@ pub enum SkillCmd {
         /// The skill's directory name (see `ka skill list`)
         name: String,
     },
+    /// Evaluate a skill's triggers and structure against its evals.toml
+    Eval {
+        /// Installed skill name (omit to evaluate all installed skills)
+        name: Option<String>,
+        /// Evaluate a local skill directory instead of an installed skill
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Output JSON instead of plain text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify installed skills against skills.lock SHA-256 checksums
+    Verify {
+        /// Output JSON instead of plain text
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `ka install ...`: the generalized customization lifecycle
@@ -2390,7 +2407,9 @@ async fn run_headless(
     opts: RunOpts,
 ) -> Result<ExitCode, String> {
     let trust = trust_for_cwd(force_trust);
-    warn_untrusted_conventions(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let startup_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    warn_untrusted_conventions(&startup_cwd);
+    skills::warn_lockfile_drift(&startup_cwd);
     let profile = match opts.profile.as_deref() {
         Some(name) => {
             let path = profile_layer_path(name)?;
@@ -3191,6 +3210,7 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
     };
     let trust = trust_for_cwd(cli.trust);
     warn_untrusted_conventions(&cwd);
+    skills::warn_lockfile_drift(&cwd);
     if !cli.image.is_empty() && interactive.is_none() {
         return Err("--image needs a prompt: pass -i \"<prompt>\" with it".to_string());
     }
@@ -4911,6 +4931,50 @@ mod completions_tests {
         }
         assert!(completions_script("powershell").is_err());
         assert!(completions_script("nushell").is_err());
+    }
+
+    #[test]
+    fn skill_eval_and_verify_cli_flags_parse() {
+        let cli = Cli::try_parse_from(["ka", "skill", "eval"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(CliCommand::Skill {
+                cmd: SkillCmd::Eval {
+                    name: None,
+                    path: None,
+                    json: false,
+                }
+            })
+        ));
+        let cli = Cli::try_parse_from(["ka", "skill", "eval", "my-skill", "--json"]).unwrap();
+        assert!(matches!(
+            &cli.command,
+            Some(CliCommand::Skill {
+                cmd: SkillCmd::Eval {
+                    name: Some(n),
+                    path: None,
+                    json: true,
+                }
+            }) if n == "my-skill"
+        ));
+        let cli = Cli::try_parse_from(["ka", "skill", "eval", "--path", "./local-skill"]).unwrap();
+        assert!(matches!(
+            &cli.command,
+            Some(CliCommand::Skill {
+                cmd: SkillCmd::Eval {
+                    name: None,
+                    path: Some(p),
+                    json: false,
+                }
+            }) if p == Path::new("./local-skill")
+        ));
+        let cli = Cli::try_parse_from(["ka", "skill", "verify", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(CliCommand::Skill {
+                cmd: SkillCmd::Verify { json: true }
+            })
+        ));
     }
 
     /// `ka -i "<prompt>"` parses onto the global CLI.
