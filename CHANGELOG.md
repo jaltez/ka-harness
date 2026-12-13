@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14.1 — 2026-12-13
+
+### Fixed
+- The `v0.14.0` tag's `cross-platform` job went red before the release finished: three new sandbox tests pinned unix-path backend behavior (Firejail argv ordering, Seatbelt `.git`-deny profiles) without a platform gate and ran on Windows, and the macOS-only wrap test moved its temp root into the policy and then borrowed it (E0382 on macOS). Tests are gated to their backends' platforms and the move is fixed; no runtime change on any platform. First published 0.14 build.
+
 ## 0.14.0 — 2026-12-13
 
 ### Features
