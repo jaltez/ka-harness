@@ -390,6 +390,10 @@ pub struct Voice {
     /// Files edited this turn (successful edit/write paths), for the
     /// [verify] test loop. Shared with the spawned tool tasks.
     edited: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+    /// Ordered mutation and bash-verify observations collected across
+    /// the current turn's executed tool steps, drained by the engine
+    /// after `turn()` finishes.
+    verify_observations: Vec<crate::verify::VerifyObservation>,
     /// `[guards] auto_review`: the fast-role reviewer pre-screens
     /// exec-tier permission asks (roadmap 9.4). Auto-allow only.
     auto_review: bool,
@@ -631,6 +635,7 @@ impl Voice {
             lsp: None,
             verify: crate::config::Verify::default(),
             edited: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+            verify_observations: Vec::new(),
             auto_review: false,
             auto_review_tier: crate::config::AutoReviewTier::default(),
             prompt_policy: crate::config::PromptPolicy::default(),
@@ -988,6 +993,7 @@ impl Voice {
             lsp: None,
             verify: crate::config::Verify::default(),
             edited: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+            verify_observations: Vec::new(),
             auto_review: false,
             auto_review_tier: crate::config::AutoReviewTier::default(),
             prompt_policy: crate::config::PromptPolicy::default(),
@@ -2114,6 +2120,12 @@ impl Voice {
     /// Files edited this turn; also clears the list (read-once).
     pub fn take_edited(&self) -> Vec<String> {
         std::mem::take(&mut *self.edited.lock())
+    }
+
+    /// Ordered verification/mutation observations from the latest turn
+    /// (read-once; drained by the engine).
+    pub fn take_verify_observations(&mut self) -> Vec<crate::verify::VerifyObservation> {
+        std::mem::take(&mut self.verify_observations)
     }
 
     /// Stop kind of the most recent turn.
@@ -3426,6 +3438,7 @@ impl Voice {
         images: Vec<ka_dialect::ImagePart>,
     ) -> Usage {
         self.edited.lock().clear();
+        self.verify_observations.clear();
         // notes are retired by the `Finished` that accepted them, not
         // here: a rollback at the end of the previous turn queued its
         // explanation for THIS turn's first request
@@ -4385,6 +4398,7 @@ impl Voice {
                 images: Vec::new(),
             });
             let mut slots: Vec<Option<ToolOutput>> = vec![None; step_calls.len()];
+            let mut executed: Vec<bool> = vec![false; step_calls.len()];
             let mut approved: Vec<(usize, std::sync::Arc<dyn Hand>)> = Vec::new();
             for (idx, call) in step_calls.iter_mut().enumerate() {
                 match self.admit_call(call, commands, events, steers, queue).await {
@@ -4668,6 +4682,7 @@ impl Voice {
                                     if secret_touched {
                                         self.mark_egress_tainted();
                                     }
+                                    executed[idx] = true;
                                     slots[idx] = Some(output);
                                     // post-tool steering: note now, mode via
                                     // the shared seam below
@@ -4700,6 +4715,7 @@ impl Voice {
                                             if secret_touched {
                                                 self.mark_egress_tainted();
                                             }
+                                            executed[idx] = true;
                                             slots[idx] = Some(output);
                                             // the completed sibling's
                                             // post-tool steering still
@@ -4805,6 +4821,38 @@ impl Voice {
                     }
                 })
                 .collect();
+            // Record deterministic verification observations for calls
+            // that actually executed this step. Within a single parallel
+            // step, verify runs are recorded before mutations so a
+            // concurrent edit cannot be falsely validated by a parallel
+            // verify command.
+            let verify_test = self.verify.test.as_deref();
+            let mut step_verifies = Vec::new();
+            let mut step_mutations = Vec::new();
+            for ((call, result), &ran) in step_calls.iter().zip(results.iter()).zip(executed.iter())
+            {
+                if !ran {
+                    continue;
+                }
+                if let Some(obs) = crate::verify::classify_tool_call(
+                    &call.tool,
+                    &call.arguments,
+                    result.is_error,
+                    &result.content,
+                    verify_test,
+                ) {
+                    match obs {
+                        crate::verify::VerifyObservation::VerifyRun { .. } => {
+                            step_verifies.push(obs);
+                        }
+                        crate::verify::VerifyObservation::Mutation => {
+                            step_mutations.push(obs);
+                        }
+                    }
+                }
+            }
+            self.verify_observations.extend(step_verifies);
+            self.verify_observations.extend(step_mutations);
             if self.model_meter && !aborted {
                 let running_cost = dialect
                     .priced
@@ -11671,6 +11719,7 @@ mod tests {
                 pattern: "*.rs".to_string(),
                 command: "echo LINT-FAIL >&2; exit 3 {file}".to_string(),
             }],
+            ..Default::default()
         };
         let mut output = ToolOutput::ok("the diff");
         super::enrich_with_lint(&mut output, &mk_call(), &ctx, &verify).await;
@@ -11700,6 +11749,7 @@ mod tests {
                 pattern: "*.rs".to_string(),
                 command: "true {file}".to_string(),
             }],
+            ..Default::default()
         };
         let mut output = ToolOutput::ok("the diff");
         super::enrich_with_lint(&mut output, &mk_call(), &ctx, &verify).await;
@@ -11711,6 +11761,7 @@ mod tests {
                 pattern: "*.py".to_string(),
                 command: "false {file}".to_string(),
             }],
+            ..Default::default()
         };
         let mut output = ToolOutput::ok("the diff");
         super::enrich_with_lint(&mut output, &mk_call(), &ctx, &verify).await;

@@ -1620,6 +1620,10 @@ pub const BRANCH_SUMMARY_NS: &str = "x.ka.branch_summary";
 /// Engine-reserved `x.ka.*` prefix.
 pub const TOOL_REPAIR_NS: &str = "x.ka.tool_repair";
 
+/// Namespace of post-edit verification evidence (`x.ka.verify_run`).
+/// Engine-reserved `x.ka.*` prefix.
+pub const VERIFY_RUN_NS: &str = "x.ka.verify_run";
+
 /// Append one engine-namespaced custom record to the strand at `path`.
 /// Shared by the session-flag appenders below; validation matches
 /// [`retitle`] (a real file carrying a strand header).

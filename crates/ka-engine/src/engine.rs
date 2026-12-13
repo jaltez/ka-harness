@@ -636,8 +636,17 @@ struct EngineState {
     commit_trailers: Vec<String>,
     /// `[verify] test` command; runs after edit-carrying turns.
     verify_test: Option<String>,
+    /// `[verify] require_fresh_pass`: reject premature done claims when
+    /// mutations lack a fresh passing verification.
+    verify_require_fresh_pass: bool,
+    /// `[verify] max_honesty_retries`: bounded follow-up turns per prompt.
+    verify_max_honesty_retries: u32,
     /// One automatic verify-fix round per user prompt (loop guard).
     verify_round_done: bool,
+    /// Per-session deterministic mutation/verification freshness tracker.
+    verify_tracker: crate::verify::VerifyTracker,
+    /// Honesty-guard follow-up turns spent on the current user prompt.
+    honesty_retries: u32,
     /// `[routing]` adaptive effort & stall-escalation configuration.
     routing: crate::config::Routing,
     /// Raw `[roles]` table for expanding `@role` routing escalation targets.
@@ -785,9 +794,13 @@ impl From<Config> for EngineState {
             history: c.history,
             posture_allow: None,
             verify_test: c.verify.test.clone(),
+            verify_require_fresh_pass: c.verify.effective_require_fresh_pass(),
+            verify_max_honesty_retries: c.verify.effective_max_honesty_retries(),
             pokes_used: 0,
             poke_pending: None,
             verify_round_done: false,
+            verify_tracker: crate::verify::VerifyTracker::default(),
+            honesty_retries: 0,
             routing: c.routing,
             routing_roles: c.roles,
             routing_base_model: None,
@@ -2514,8 +2527,10 @@ async fn handle_command(
             if !ctx.state.pending_unsafe_intents.is_empty() {
                 acknowledge_unsafe_intents(&mut ctx.state, &ctx.strand);
             }
-            // a fresh user prompt earns a fresh verify-fix round
+            // a fresh user prompt earns a fresh verify-fix round and
+            // honesty-guard retry budget
             ctx.state.verify_round_done = false;
+            ctx.state.honesty_retries = 0;
             // and it is surface activity for the idle task (CTX-07)
             ctx.state.last_activity = std::time::Instant::now();
             // CTX-08: the prewalk runs once, before the first turn of a
@@ -3829,6 +3844,7 @@ async fn handle_command(
                     ));
                 }
                 ctx.state.verify_round_done = false;
+                ctx.state.honesty_retries = 0;
                 dispatch_turn(
                     commands,
                     &ctx.events,
@@ -4409,6 +4425,8 @@ async fn attach_strand(
     // checkpoints and guard latches are session-scoped; re-arm them from
     // the strand we just attached to
     state.checkpoints.lock().clear();
+    state.verify_tracker.reset();
+    state.honesty_retries = 0;
     // a steer is scoped to the strand it arrived in: replaying it into
     // the strand we are attaching to would present old operator input as
     // if it had been sent during that strand's next tool batch
@@ -6066,6 +6084,33 @@ async fn dispatch_turn(
         voice.set_routing_debug_phase(true);
         maybe_escalate(state, strand, events, "doom_loop").await;
     }
+    // Drain deterministic mutation & matching bash-verify observations
+    // collected during this turn and persist `x.ka.verify_run` evidence
+    // records to the strand.
+    let turn_obs = voice.take_verify_observations();
+    let mut bash_verify_events = Vec::new();
+    for obs in turn_obs {
+        match obs {
+            crate::verify::VerifyObservation::Mutation => {
+                state.verify_tracker.record_mutation();
+            }
+            crate::verify::VerifyObservation::VerifyRun {
+                command,
+                exit_ok,
+                ts_ms,
+                summary,
+            } => {
+                let ev = state
+                    .verify_tracker
+                    .record_verify(command, exit_ok, ts_ms, summary);
+                bash_verify_events.push(ev);
+            }
+        }
+    }
+    for ev in &bash_verify_events {
+        let _ = strand.lock().append(state.verify_tracker.verify_run_record(ev));
+    }
+
     // [verify] test loop (aider's auto-test): after a turn that edited
     // files, run the configured test command; a failure feeds the
     // output back to the model for ONE automatic fix round — further
@@ -6073,6 +6118,8 @@ async fn dispatch_turn(
     // drain the edited list unconditionally: with no [verify] test
     // configured it would otherwise grow unbounded across the session
     let edited = voice.take_edited();
+    let mut verify_fix_dispatched = false;
+    let mut verify_aborted = false;
     if voice.last_stop() == Stop::Done && !state.verify_round_done {
         if let Some(test) = state.verify_test.clone() {
             if !edited.is_empty() {
@@ -6106,26 +6153,34 @@ async fn dispatch_turn(
                         out = &mut test_fut => break Some(out),
                     }
                 };
-                let verdict = match ran {
+                let (verdict, pass_summary) = match ran {
                     // aborted: the cancel note goes out with the verdict
-                    None => None,
+                    None => (None, String::new()),
                     Some(ran) => match ran {
-                        Ok(Ok(out)) if out.status.success() => None,
+                        Ok(Ok(out)) if out.status.success() => {
+                            let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+                            text.push_str(&String::from_utf8_lossy(&out.stderr));
+                            (None, crate::verify::summarize_verify_output(true, &text))
+                        }
                         Ok(Ok(out)) => {
                             let mut text = String::from_utf8_lossy(&out.stdout).to_string();
                             text.push_str(&String::from_utf8_lossy(&out.stderr));
-                            Some(format!(
-                                "exit {} — {}",
-                                out.status.code().unwrap_or(-1),
-                                tail_chars(text.trim(), 4_000)
-                            ))
+                            (
+                                Some(format!(
+                                    "exit {} — {}",
+                                    out.status.code().unwrap_or(-1),
+                                    tail_chars(text.trim(), 4_000)
+                                )),
+                                String::new(),
+                            )
                         }
-                        Ok(Err(e)) => Some(format!("failed to spawn: {e}")),
-                        Err(_) => Some("timed out after 15 min".to_string()),
+                        Ok(Err(e)) => (Some(format!("failed to spawn: {e}")), String::new()),
+                        Err(_) => (Some("timed out after 15 min".to_string()), String::new()),
                     },
                 };
                 match verdict {
                     None if aborted => {
+                        verify_aborted = true;
                         events
                             .send(Event::Note {
                                 message: format!("[verify] `{test}` cancelled"),
@@ -6134,6 +6189,13 @@ async fn dispatch_turn(
                             .ok();
                     }
                     None => {
+                        let ev = state.verify_tracker.record_verify(
+                            &test,
+                            true,
+                            crate::verify::now_ts_ms(),
+                            pass_summary,
+                        );
+                        let _ = strand.lock().append(state.verify_tracker.verify_run_record(&ev));
                         state.verify_fail_streak = 0;
                         voice.set_routing_debug_phase(false);
                         events
@@ -6148,6 +6210,14 @@ async fn dispatch_turn(
                         }
                     }
                     Some(failure) => {
+                        let summary = crate::verify::summarize_verify_output(false, &failure);
+                        let ev = state.verify_tracker.record_verify(
+                            &test,
+                            false,
+                            crate::verify::now_ts_ms(),
+                            summary,
+                        );
+                        let _ = strand.lock().append(state.verify_tracker.verify_run_record(&ev));
                         state.verify_fail_streak += 1;
                         voice.set_routing_debug_phase(true);
                         if let Some(threshold) = state.routing.verify_fail_threshold() {
@@ -6174,6 +6244,7 @@ async fn dispatch_turn(
                         let fix = format!(
                             "[verify] `{test}` failed after your edits. Fix the failures without expanding scope; if a failure predates your change, say so and stop.\n\n{digest}{failure}"
                         );
+                        verify_fix_dispatched = true;
                         Box::pin(dispatch_turn(
                             commands,
                             events,
@@ -6189,6 +6260,68 @@ async fn dispatch_turn(
                         .await;
                     }
                 }
+            }
+        }
+    }
+
+    // Deterministic Done-Claim Honesty Guard & False-Compliance Warning:
+    // skip when we already delegated to a recursive verify-fix turn or
+    // the user aborted the verify command.
+    if !verify_fix_dispatched && !verify_aborted && voice.last_stop() == Stop::Done {
+        // Always-on visible warning when the assistant claims completion /
+        // passing tests while the latest verification explicitly failed.
+        if state.verify_tracker.last_verify_failed() {
+            if let Some(reply) = last_assistant_text(voice) {
+                if crate::verify::claims_completion_or_passing(&reply) {
+                    events
+                        .send(Event::Note {
+                            message: "warning: assistant claimed completion while latest verification failed".to_string(),
+                        })
+                        .await
+                        .ok();
+                }
+            }
+        }
+
+        // Bounded done-claim guard when `[verify] require_fresh_pass = true`:
+        // require a passing verification after the latest file mutation.
+        if state.verify_require_fresh_pass
+            && state.verify_tracker.has_mutations()
+            && !state.verify_tracker.is_fresh_pass()
+            && voice.mode() != Mode::Readonly
+            && state.honesty_retries < state.verify_max_honesty_retries
+        {
+            if let Some(reason) = state.verify_tracker.unverified_reason() {
+                state.honesty_retries += 1;
+                events
+                    .send(Event::Note {
+                        message: format!("verify honesty guard: {reason}"),
+                    })
+                    .await
+                    .ok();
+                let cmd_hint = match &state.verify_test {
+                    Some(test) => format!("Run `{test}` to verify your changes"),
+                    None => "Run verification checks on your changes".to_string(),
+                };
+                let steer = format!(
+                    "[verify honesty guard {}/{}] Cannot accept completion yet: {reason}. \
+                     {cmd_hint} and fix any failures before claiming done. \
+                     If a failure cannot be resolved, report it honestly instead of claiming tests pass.",
+                    state.honesty_retries, state.verify_max_honesty_retries
+                );
+                Box::pin(dispatch_turn(
+                    commands,
+                    events,
+                    state,
+                    voice,
+                    steer,
+                    None,
+                    Vec::new(),
+                    strand,
+                    cwd,
+                    None,
+                ))
+                .await;
             }
         }
     }
@@ -6431,7 +6564,7 @@ async fn run_tui_race(ctx: &mut Ctx, prompt: String, models: Vec<String>, verify
                 );
             }
             cfg.cwd = Some(work_dir.display().to_string());
-            cfg.mode = Some(Mode::Allow);
+            cfg.mode = Some(ka_protocol::Mode::Allow);
             cfg.history.persistence = Some(crate::config::HistoryPersistence::None);
             if let Some(m) = &model_opt {
                 cfg.model = Some(m.clone());
@@ -7127,6 +7260,23 @@ struct AutoCommitStage {
     generator: Option<crate::voice::AuxRole>,
     /// GIT-03 `[git] trailers`: appended under the subject.
     trailers: Vec<String>,
+}
+
+/// Assistant final text from the current turn (stops at the latest
+/// `TurnRole::User` boundary so an earlier turn's text is never inspected).
+fn last_assistant_text(voice: &Voice) -> Option<String> {
+    for msg in voice.history.iter().rev() {
+        match msg.role {
+            ka_dialect::speaker::TurnRole::Assistant => {
+                if !msg.content.trim().is_empty() {
+                    return Some(msg.content.clone());
+                }
+            }
+            ka_dialect::speaker::TurnRole::User => break,
+            _ => {}
+        }
+    }
+    None
 }
 
 /// This turn's last user prompt + assistant reply, straight off the
@@ -11298,6 +11448,374 @@ mod tests {
 
         ka_strand::set_data_dir_override(None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // ── Seed #11 · verification evidence & done-claim honesty guard ──
+
+    struct ScriptedVerifySpeaker {
+        turns: parking_lot::Mutex<std::collections::VecDeque<Vec<ka_dialect::StreamEvent>>>,
+        calls: parking_lot::Mutex<u32>,
+    }
+
+    impl ScriptedVerifySpeaker {
+        fn new(turns: Vec<Vec<ka_dialect::StreamEvent>>) -> Self {
+            Self {
+                turns: parking_lot::Mutex::new(turns.into()),
+                calls: parking_lot::Mutex::new(0),
+            }
+        }
+
+        fn call_count(&self) -> u32 {
+            *self.calls.lock()
+        }
+    }
+
+    impl ka_dialect::Speaker for ScriptedVerifySpeaker {
+        fn speak<'a>(
+            &'a self,
+            _req: ka_dialect::SpeakRequest,
+            out: tokio::sync::mpsc::Sender<ka_dialect::StreamEvent>,
+        ) -> ka_dialect::SpeakFuture<'a> {
+            *self.calls.lock() += 1;
+            let script = self.turns.lock().pop_front().unwrap_or_else(|| {
+                vec![
+                    ka_dialect::StreamEvent::Text("done".into()),
+                    ka_dialect::StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: ka_protocol::Usage::default(),
+                    },
+                ]
+            });
+            Box::pin(async move {
+                for ev in script {
+                    let _ = out.send(ev).await;
+                }
+            })
+        }
+    }
+
+    fn verify_test_catalog() -> ka_dialect::Catalog {
+        ka_dialect::Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 100000\n",
+        )
+        .unwrap()
+    }
+
+    fn tool_step(
+        id: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> Vec<ka_dialect::StreamEvent> {
+        vec![
+            ka_dialect::StreamEvent::Call(ka_dialect::ToolCall {
+                id: id.into(),
+                tool: tool.into(),
+                arguments,
+            }),
+            ka_dialect::StreamEvent::Finished {
+                stop: Stop::Done,
+                usage: ka_protocol::Usage::default(),
+            },
+        ]
+    }
+
+    fn text_step(text: &str) -> Vec<ka_dialect::speaker::StreamEvent> {
+        vec![
+            ka_dialect::speaker::StreamEvent::Text(text.into()),
+            ka_dialect::speaker::StreamEvent::Finished {
+                stop: Stop::Done,
+                usage: ka_protocol::Usage::default(),
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn verify_run_record_appended_to_strand_after_verify_execution() {
+        let work =
+            std::env::temp_dir().join(format!("ka-eng-verify-record-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+
+        let mut cfg =
+            Config::parse_layer("[verify]\ntest = \"grep -qx good status.txt\"\n", "test").unwrap();
+        cfg.cwd = Some(work.display().to_string());
+        cfg.model = Some("test/m".into());
+        cfg.mode = Some(ka_protocol::Mode::Allow);
+
+        let speaker = std::sync::Arc::new(ScriptedVerifySpeaker::new(vec![
+            tool_step(
+                "c1",
+                "write",
+                serde_json::json!({ "path": "status.txt", "content": "good\n" }),
+            ),
+            text_step("Updated status.txt. All tests pass."),
+        ]));
+        let mut h = spawn_with_speaker(
+            cfg,
+            verify_test_catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            speaker,
+        );
+        h.commands
+            .send(Command::Prompt {
+                text: "write good status".into(),
+                schema: None,
+                images: Vec::new(),
+                allowed_tools: None,
+                model: None,
+                skills: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let evts = drain_to_idle(&mut h).await;
+        let notes = notes_of(&evts);
+        assert!(
+            notes.iter().any(|n| n.contains("passed")),
+            "expected passing verify note: {notes:?}"
+        );
+        let recs = custom_records(&work, ka_strand::VERIFY_RUN_NS);
+        assert_eq!(
+            recs.len(),
+            1,
+            "expected one x.ka.verify_run record: {recs:?}"
+        );
+        assert_eq!(recs[0]["command"], "grep -qx good status.txt");
+        assert_eq!(recs[0]["ok"], true);
+        assert_eq!(recs[0]["fresh_after_edits"], true);
+        assert!(recs[0]["ts_ms"].as_u64().is_some_and(|t| t > 0));
+        assert!(recs[0]["summary"].as_str().is_some());
+
+        drop(h);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test]
+    async fn honesty_guard_steers_unverified_edit_and_is_bounded_by_max_retries() {
+        let work =
+            std::env::temp_dir().join(format!("ka-eng-honesty-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+
+        let mut cfg = Config::parse_layer(
+            "[verify]\ntest = \"grep -qx good status.txt\"\nrequire_fresh_pass = true\nmax_honesty_retries = 2\n",
+            "test",
+        )
+        .unwrap();
+        cfg.cwd = Some(work.display().to_string());
+        cfg.model = Some("test/m".into());
+        cfg.mode = Some(ka_protocol::Mode::Allow);
+
+        // Model mutates via write-capable bash (bypassing `edited`), never runs
+        // verify, and keeps claiming "Done! All tests pass." on every retry.
+        let speaker = std::sync::Arc::new(ScriptedVerifySpeaker::new(vec![
+            tool_step(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": "printf 'bad\\n' > status.txt" }),
+            ),
+            text_step("Done! All tests pass."),
+            // Honesty retry 1: still fails to run verify
+            text_step("Still done!"),
+            // Honesty retry 2: still fails to run verify — cap reached, must stop
+            text_step("Done again!"),
+            // Must NOT be reached (would indicate unbounded loop)
+            text_step("UNREACHABLE"),
+        ]));
+        let mut h = spawn_with_speaker(
+            cfg,
+            verify_test_catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            speaker.clone(),
+        );
+        h.commands
+            .send(Command::Prompt {
+                text: "update status".into(),
+                schema: None,
+                images: Vec::new(),
+                allowed_tools: None,
+                model: None,
+                skills: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let evts = drain_to_idle(&mut h).await;
+        let notes = notes_of(&evts);
+        let guard_notes: Vec<&&str> = notes
+            .iter()
+            .filter(|n| n.starts_with("verify honesty guard:"))
+            .collect();
+        assert_eq!(
+            guard_notes.len(),
+            2,
+            "expected exactly max_honesty_retries=2 guard notes: {notes:?}"
+        );
+        // 2 model calls for initial turn (tool + text) + 2 honesty retry turns = 4 calls
+        assert_eq!(
+            speaker.call_count(),
+            4,
+            "bounded retry cap must stop after max_honesty_retries"
+        );
+
+        drop(h);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test]
+    async fn honesty_guard_accepts_once_fresh_bash_verify_passes_and_warns_on_false_claim() {
+        let work =
+            std::env::temp_dir().join(format!("ka-eng-honesty-false-claim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("status.txt"), "bad\n").unwrap();
+
+        // Part 1: require_fresh_pass = false, latest bash verify fails, assistant
+        // falsely claims "Done! All tests pass." -> visible warning emitted without looping.
+        let mut cfg =
+            Config::parse_layer("[verify]\ntest = \"grep -qx good status.txt\"\n", "test").unwrap();
+        cfg.cwd = Some(work.display().to_string());
+        cfg.model = Some("test/m".into());
+        cfg.mode = Some(ka_protocol::Mode::Allow);
+
+        let speaker = std::sync::Arc::new(ScriptedVerifySpeaker::new(vec![
+            tool_step(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": "grep -qx good status.txt" }),
+            ),
+            text_step("Done! All tests pass."),
+        ]));
+        let mut h = spawn_with_speaker(
+            cfg,
+            verify_test_catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            speaker.clone(),
+        );
+        h.commands
+            .send(Command::Prompt {
+                text: "check status".into(),
+                schema: None,
+                images: Vec::new(),
+                allowed_tools: None,
+                model: None,
+                skills: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let evts = drain_to_idle(&mut h).await;
+        let notes = notes_of(&evts);
+        assert!(
+            notes.contains(
+                &"warning: assistant claimed completion while latest verification failed"
+            ),
+            "expected false-compliance warning note: {notes:?}"
+        );
+        assert_eq!(
+            speaker.call_count(),
+            2,
+            "require_fresh_pass=false must warn without triggering a retry loop"
+        );
+        let recs = custom_records(&work, ka_strand::VERIFY_RUN_NS);
+        assert_eq!(recs.len(), 1, "bash verify failure recorded: {recs:?}");
+        assert_eq!(recs[0]["ok"], false);
+
+        drop(h);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test]
+    async fn honesty_guard_triggers_on_edit_after_pass_and_accepts_fresh_reverify() {
+        let work =
+            std::env::temp_dir().join(format!("ka-eng-honesty-reverify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("status.txt"), "good\n").unwrap();
+
+        let mut cfg = Config::parse_layer(
+            "[verify]\ntest = \"grep -qx good status.txt\"\nrequire_fresh_pass = true\nmax_honesty_retries = 2\n",
+            "test",
+        )
+        .unwrap();
+        cfg.cwd = Some(work.display().to_string());
+        cfg.model = Some("test/m".into());
+        cfg.mode = Some(ka_protocol::Mode::Allow);
+
+        // Step 1: bash verify passes; Step 2: write-capable bash edits *after*
+        // the pass (invalidating freshness); Step 3: model claims Done.
+        // Honesty guard rejects & steers -> Step 4: model runs bash verify
+        // (passes) -> Step 5: model says Done -> accepted after 1 retry!
+        let speaker = std::sync::Arc::new(ScriptedVerifySpeaker::new(vec![
+            tool_step(
+                "c1",
+                "bash",
+                serde_json::json!({ "command": "grep -qx good status.txt" }),
+            ),
+            tool_step(
+                "c2",
+                "bash",
+                serde_json::json!({ "command": "printf 'good\\n' > status.txt" }),
+            ),
+            text_step("Done! All tests pass."),
+            // Honesty retry 1: re-run verify via bash, then finish
+            tool_step(
+                "c3",
+                "bash",
+                serde_json::json!({ "command": "grep -qx good status.txt" }),
+            ),
+            text_step("Verified after the final edit."),
+            text_step("UNREACHABLE"),
+        ]));
+        let mut h = spawn_with_speaker(
+            cfg,
+            verify_test_catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            speaker.clone(),
+        );
+        h.commands
+            .send(Command::Prompt {
+                text: "verify then edit".into(),
+                schema: None,
+                images: Vec::new(),
+                allowed_tools: None,
+                model: None,
+                skills: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let evts = drain_to_idle(&mut h).await;
+        let notes = notes_of(&evts);
+        let guard_notes: Vec<&&str> = notes
+            .iter()
+            .filter(|n| n.starts_with("verify honesty guard:"))
+            .collect();
+        assert_eq!(
+            guard_notes.len(),
+            1,
+            "expected exactly 1 honesty guard trigger: {notes:?}"
+        );
+        assert!(
+            guard_notes[0].contains("edited after the last passing"),
+            "unexpected guard reason: {:?}",
+            guard_notes[0]
+        );
+        // 3 model calls for initial turn + 2 model calls for the single retry = 5
+        assert_eq!(speaker.call_count(), 5);
+        let recs = custom_records(&work, ka_strand::VERIFY_RUN_NS);
+        assert_eq!(
+            recs.len(),
+            2,
+            "expected 2 x.ka.verify_run records: {recs:?}"
+        );
+        assert_eq!(recs[0]["ok"], true);
+        assert_eq!(recs[0]["fresh_after_edits"], false);
+        assert_eq!(recs[1]["ok"], true);
+        assert_eq!(recs[1]["fresh_after_edits"], true);
+
+        drop(h);
+        let _ = std::fs::remove_dir_all(&work);
     }
 }
 

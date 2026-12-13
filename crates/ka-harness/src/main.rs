@@ -1459,6 +1459,12 @@ are file-edited only"
         "lsp.write_through" => cfg.lsp.write_through = Some(parse_bool(key, value)?),
         "debug.enable" => cfg.debug.enable = Some(parse_bool(key, value)?),
         "verify.test" => cfg.verify.test = Some(value.to_string()),
+        "verify.require_fresh_pass" => {
+            cfg.verify.require_fresh_pass = Some(parse_bool(key, value)?)
+        }
+        "verify.max_honesty_retries" => {
+            cfg.verify.max_honesty_retries = Some(parse_value(key, value)?)
+        }
         "prompt.identity_file" => cfg.prompt.identity_file = Some(value.to_string()),
         "prompt.identity_inline" => cfg.prompt.identity_inline = Some(value.to_string()),
         "features.disable" => cfg.features.disable = list(value),
@@ -1516,6 +1522,8 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "lsp.write_through",
     "debug.enable",
     "verify.test",
+    "verify.require_fresh_pass",
+    "verify.max_honesty_retries",
     "prompt.identity_file",
     "prompt.identity_inline",
     "features.disable",
@@ -1650,6 +1658,8 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         "lsp.write_through" => Ok(cfg.lsp.write_through.unwrap_or(false).to_string()),
         "debug.enable" => Ok(cfg.debug.enable.unwrap_or(false).to_string()),
         "verify.test" => Ok(s(&cfg.verify.test)),
+        "verify.require_fresh_pass" => Ok(cfg.verify.effective_require_fresh_pass().to_string()),
+        "verify.max_honesty_retries" => Ok(cfg.verify.effective_max_honesty_retries().to_string()),
         "prompt.identity_file" => Ok(s(&cfg.prompt.identity_file)),
         "features.disable" => Ok(cfg.features.disable.join(",")),
         "features.allow" => {

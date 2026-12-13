@@ -21,6 +21,7 @@ pub mod mcp_oauth;
 pub mod output_filter;
 pub mod readers;
 pub mod trust;
+pub mod verify;
 pub mod voice;
 pub mod wire;
 

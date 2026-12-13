@@ -625,6 +625,8 @@ fn config_schema_carries_every_documented_key() {
         "trailers",
         "verify",
         "test",
+        "require_fresh_pass",
+        "max_honesty_retries",
         "lints",
         "pattern",
         "command",
@@ -1289,6 +1291,7 @@ async fn verify_lint_rides_edit_result() {
             pattern: "*.rs".into(),
             command: "echo LINT-FAIL >&2; exit 3 {file}".into(),
         }],
+        ..Default::default()
     });
     let events = run_turn(&mut voice, "refactor", None).await;
     let edit_outputs = outputs_of(&events, "edit");

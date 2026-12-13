@@ -638,6 +638,7 @@ async fn verify_failure_feeds_back_exactly_one_fix_round() {
         verify: ka_engine::config::Verify {
             test: Some("echo VERIFY-FAIL-MARKER >&2; exit 3".into()),
             lints: Vec::new(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -722,6 +723,7 @@ async fn verify_pass_is_announced_without_fix_round() {
         verify: ka_engine::config::Verify {
             test: Some("true".into()),
             lints: Vec::new(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -780,6 +782,7 @@ async fn verify_test_is_abortable() {
         verify: ka_engine::config::Verify {
             test: Some("sleep 30".into()),
             lints: Vec::new(),
+            ..Default::default()
         },
         ..Default::default()
     };

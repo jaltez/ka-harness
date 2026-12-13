@@ -1004,6 +1004,9 @@ impl Routing {
     }
 }
 
+/// Default retry cap for `[verify] max_honesty_retries`.
+pub const DEFAULT_VERIFY_MAX_HONESTY_RETRIES: u32 = 1;
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct Verify {
@@ -1012,6 +1015,29 @@ pub struct Verify {
     pub test: Option<String>,
     /// Lint rules — first matching rule runs per edited file.
     pub lints: Vec<LintRule>,
+    /// Deterministic done-claim honesty guard: when `true`, a turn that
+    /// mutated files cannot settle as done unless the latest passing
+    /// verification ran *after* the latest mutation (bounded by
+    /// `max_honesty_retries`). Default `false`.
+    #[serde(default)]
+    pub require_fresh_pass: Option<bool>,
+    /// Maximum honesty-guard follow-up turns per user prompt when
+    /// `require_fresh_pass` is enabled (default `1`; `0` disables retries).
+    #[serde(default)]
+    pub max_honesty_retries: Option<u32>,
+}
+
+impl Verify {
+    /// Effective `require_fresh_pass` setting (default `false`).
+    pub fn effective_require_fresh_pass(&self) -> bool {
+        self.require_fresh_pass.unwrap_or(false)
+    }
+
+    /// Effective `max_honesty_retries` cap (default `1`).
+    pub fn effective_max_honesty_retries(&self) -> u32 {
+        self.max_honesty_retries
+            .unwrap_or(DEFAULT_VERIFY_MAX_HONESTY_RETRIES)
+    }
 }
 
 /// One lint rule ([[verify.lints]]).
@@ -1763,6 +1789,12 @@ impl Config {
         }
         if other.verify.test.is_some() {
             self.verify.test = other.verify.test;
+        }
+        if other.verify.require_fresh_pass.is_some() {
+            self.verify.require_fresh_pass = other.verify.require_fresh_pass;
+        }
+        if other.verify.max_honesty_retries.is_some() {
+            self.verify.max_honesty_retries = other.verify.max_honesty_retries;
         }
         if other.pokes.max.is_some() {
             self.pokes.max = other.pokes.max;
@@ -3181,7 +3213,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.overlay(
             Config::parse_layer(
-                "project_doc_fallback_filenames = [\"CONTEXT.md\"]\n\n[guards]\nspend_usd = 2.5\ncontext_pct = 80\n\n[[search]]\nprovider = \"tavily\"\napi_key_env = \"TAVILY_KEY\"\n\n[tools.bash]\noutput_filter = false\n\n[tools.read]\nline_hashes = false\n\n[tools.web]\nallow_private_hosts = true\n\n[tools.mcp]\ndiscovery = \"lazy\"\n\n[context]\ncache_firewall = false\n\n[code]\ninteractive_asks = true\n\n[routing]\nexplore_effort = \"low\"\nedit_effort = \"medium\"\ndebug_effort = \"high\"\n\n[routing.escalate]\nto = \"openai/gpt-5.1@high\"\non = [\"doom_loop\", \"verify_fail_streak:2\"]\nreturn_on = \"verify_pass\"\nmax_escalations = 2\n\n[tui]\nheader_glyph = \"*\"\nbell = false\nnotify = \"notify-send ka done\"\nherdr = true\n\n[verify]\ntest = \"cargo test\"\n\n[[verify.lints]]\npattern = \"*.rs\"\ncommand = \"rustfmt --check {file}\"\n\n[features]\ndisable = [\"agents\", \"mcp:github\"]\nallow = [\"read\", \"grep\"]\n\n[prompt]\nidentity_file = \"/tmp/IDENTITY.md\"\nidentity_inline = \"You are Ka, personal agent.\"\n\n[lsp]\nwrite_through = true\n\n[debug]\nenable = true\n\n[debug.adapters]\ncodelldb = \"/opt/codelldb/adapter\"\n\n[history]\npersistence = \"none\"\nmax_bytes = 65536\n\n[[model_pins]]\npath = \"projects/ka/*\"\nmodel = \"openai/gpt-5.1@high\"\n",
+                "project_doc_fallback_filenames = [\"CONTEXT.md\"]\n\n[guards]\nspend_usd = 2.5\ncontext_pct = 80\n\n[[search]]\nprovider = \"tavily\"\napi_key_env = \"TAVILY_KEY\"\n\n[tools.bash]\noutput_filter = false\n\n[tools.read]\nline_hashes = false\n\n[tools.web]\nallow_private_hosts = true\n\n[tools.mcp]\ndiscovery = \"lazy\"\n\n[context]\ncache_firewall = false\n\n[code]\ninteractive_asks = true\n\n[routing]\nexplore_effort = \"low\"\nedit_effort = \"medium\"\ndebug_effort = \"high\"\n\n[routing.escalate]\nto = \"openai/gpt-5.1@high\"\non = [\"doom_loop\", \"verify_fail_streak:2\"]\nreturn_on = \"verify_pass\"\nmax_escalations = 2\n\n[tui]\nheader_glyph = \"*\"\nbell = false\nnotify = \"notify-send ka done\"\nherdr = true\n\n[verify]\ntest = \"cargo test\"\nrequire_fresh_pass = true\nmax_honesty_retries = 2\n\n[[verify.lints]]\npattern = \"*.rs\"\ncommand = \"rustfmt --check {file}\"\n\n[features]\ndisable = [\"agents\", \"mcp:github\"]\nallow = [\"read\", \"grep\"]\n\n[prompt]\nidentity_file = \"/tmp/IDENTITY.md\"\nidentity_inline = \"You are Ka, personal agent.\"\n\n[lsp]\nwrite_through = true\n\n[debug]\nenable = true\n\n[debug.adapters]\ncodelldb = \"/opt/codelldb/adapter\"\n\n[history]\npersistence = \"none\"\nmax_bytes = 65536\n\n[[model_pins]]\npath = \"projects/ka/*\"\nmodel = \"openai/gpt-5.1@high\"\n",
                 "project",
             )
                 .unwrap(),
@@ -3213,6 +3245,16 @@ mod tests {
             cfg.verify.test.as_deref(),
             Some("cargo test"),
             "[verify] test survives"
+        );
+        assert_eq!(
+            cfg.verify.require_fresh_pass,
+            Some(true),
+            "[verify] require_fresh_pass survives"
+        );
+        assert_eq!(
+            cfg.verify.max_honesty_retries,
+            Some(2),
+            "[verify] max_honesty_retries survives"
         );
         assert_eq!(cfg.verify.lints.len(), 1, "[[verify.lints]] survive");
         assert_eq!(
@@ -3399,11 +3441,37 @@ mod tests {
         assert_eq!(base.verify.lints.len(), 2, "lints merge across layers");
         assert_eq!(base.verify.lints[0].pattern, "*.rs");
         assert_eq!(base.verify.lints[1].pattern, "*.ts");
+        // defaults for honesty guard knobs
+        assert!(!Config::default().verify.effective_require_fresh_pass());
+        assert_eq!(
+            Config::default().verify.effective_max_honesty_retries(),
+            DEFAULT_VERIFY_MAX_HONESTY_RETRIES
+        );
+        // strict TOML parse + overlay for require_fresh_pass & max_honesty_retries
+        let strict = Config::parse_layer(
+            "[verify]\ntest = \"cargo test\"\nrequire_fresh_pass = true\nmax_honesty_retries = 2\n",
+            "project",
+        )
+        .unwrap();
+        assert!(strict.verify.effective_require_fresh_pass());
+        assert_eq!(strict.verify.effective_max_honesty_retries(), 2);
+        base.overlay(strict);
+        assert!(base.verify.effective_require_fresh_pass());
+        assert_eq!(base.verify.effective_max_honesty_retries(), 2);
+        // unset upper layer preserves lower honesty settings
+        base.overlay(Config::parse_layer("[verify]\ntest = \"pytest\"\n", "top").unwrap());
+        assert_eq!(base.verify.test.as_deref(), Some("pytest"));
+        assert!(base.verify.effective_require_fresh_pass());
+        assert_eq!(base.verify.effective_max_honesty_retries(), 2);
         // unknown keys hard-error
         let err = Config::parse_layer("[verify]\ntests = \"x\"\n", "user")
             .unwrap_err()
             .to_string();
         assert!(err.contains("tests"), "got: {err}");
+        let err = Config::parse_layer("[verify]\nrequire_fresh = true\n", "user")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("require_fresh"), "got: {err}");
         let err = Config::parse_layer("[[verify.lints]]\npattern = \"*.rs\"\n", "user")
             .unwrap_err()
             .to_string();
