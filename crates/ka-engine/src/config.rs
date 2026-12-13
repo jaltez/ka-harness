@@ -795,6 +795,10 @@ pub struct Tui {
     /// `ka · <session title>` and update it as the session state
     /// changes. None = true; `false` keeps your title untouched.
     pub title: Option<bool>,
+    /// Emit OSC 7577 terminal session-resume sequences so terminals that
+    /// support it can restore the active `ka --session <id>` on restart.
+    /// None = true; `false` disables emission.
+    pub osc_resume: Option<bool>,
     /// Status-line segments in draw order. Recognized ids: `model`,
     /// `mode`, `session`, `effort`, `context`, `cost`, `tokens`,
     /// `cache`, `toggles`, `update`. None = the built-in order; unknown
@@ -1787,6 +1791,9 @@ impl Config {
         }
         if other.tui.title.is_some() {
             self.tui.title = other.tui.title;
+        }
+        if other.tui.osc_resume.is_some() {
+            self.tui.osc_resume = other.tui.osc_resume;
         }
         if other
             .tui

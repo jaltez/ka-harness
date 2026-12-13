@@ -387,7 +387,8 @@ enum CliCommand {
         #[arg(default_value_t = 1)]
         turns: u32,
     },
-    /// Export a strand as readable markdown (or standalone HTML)
+    /// Export a strand as markdown, HTML, JSONL, or a foreign session format
+    /// (claude | codex | pi)
     Export {
         /// Output path (default: stdout)
         #[arg(short, long)]
@@ -395,6 +396,9 @@ enum CliCommand {
         /// Session to export (id prefix; default: newest for this cwd)
         #[arg(long, value_name = "ID")]
         session: Option<String>,
+        /// Output format: markdown | html | jsonl | claude | codex | pi
+        #[arg(long, value_name = "FMT")]
+        format: Option<String>,
         /// Render a self-contained HTML page instead of markdown
         #[arg(long)]
         html: bool,
@@ -467,9 +471,9 @@ enum CliCommand {
         token: Option<String>,
     },
     /// Import a session from another agent into a ka strand
-    /// (claude | codex; one-shot, never modifies the source)
+    /// (claude | codex | pi | opencode; one-shot, never modifies the source)
     ImportSession {
-        /// Source format: claude | codex
+        /// Source format: claude | codex | pi | opencode
         format: String,
         /// Path to the source session file (.jsonl)
         path: PathBuf,
@@ -2099,9 +2103,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Some(CliCommand::Export {
             out,
             session,
+            format,
             html,
             jsonl,
-        }) => run_export(out, session, html, jsonl),
+        }) => run_export(out, session, format.as_deref(), html, jsonl),
         Some(CliCommand::Skill { cmd }) => skills::run_skill(cmd),
         Some(CliCommand::Install { cmd }) => skills::run_install(cmd),
         Some(CliCommand::Import {
@@ -4566,15 +4571,35 @@ async fn run_rewind(turns: u32) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Export the latest (or waypoint) strand as markdown.
+/// Export the latest (or waypoint) strand as markdown, HTML, JSONL, or a
+/// foreign session format (`claude`, `codex`, `pi`).
 fn run_export(
     out: Option<PathBuf>,
     session: Option<String>,
+    format: Option<&str>,
     html: bool,
     jsonl: bool,
 ) -> Result<ExitCode, String> {
     if html && jsonl {
         return Err("--html and --jsonl are mutually exclusive".to_string());
+    }
+    if format.is_some() && (html || jsonl) {
+        return Err("--format cannot be combined with --html or --jsonl".to_string());
+    }
+    let fmt = match (format, html, jsonl) {
+        (Some(f), _, _) => f,
+        (None, true, false) => "html",
+        (None, false, true) => "jsonl",
+        (None, false, false) => "markdown",
+        (None, true, true) => unreachable!("checked above"),
+    };
+    if !matches!(
+        fmt,
+        "markdown" | "md" | "html" | "jsonl" | "claude" | "codex" | "pi"
+    ) {
+        return Err(format!(
+            "unknown export format {fmt:?}; supported formats: markdown, html, jsonl, claude, codex, pi"
+        ));
     }
     let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let target = match session {
@@ -4593,8 +4618,16 @@ fn run_export(
         },
     };
     let records = ka_strand::read(&target).map_err(|e| format!("{}: {e}", target.display()))?;
-    if jsonl {
-        let text = ka_strand::render_jsonl(&records).map_err(|e| format!("render jsonl: {e}"))?;
+    if matches!(fmt, "jsonl" | "claude" | "codex" | "pi") {
+        let text = match fmt {
+            "jsonl" => {
+                ka_strand::render_jsonl(&records).map_err(|e| format!("render jsonl: {e}"))?
+            }
+            "claude" => session_import::export_claude(&records),
+            "codex" => session_import::export_codex(&records),
+            "pi" => session_import::export_pi(&records),
+            _ => unreachable!("matched above"),
+        };
         return match out {
             Some(path) => {
                 std::fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -4607,10 +4640,11 @@ fn run_export(
             }
         };
     }
+    let is_html = fmt == "html";
     let md = ka_strand::render_markdown(&records);
     // the html path derives its output name from the strand when -o is
     // omitted, so `ka export --html` just works
-    let out = match (out, html) {
+    let out = match (out, is_html) {
         (Some(path), _) => Some(path),
         (None, true) => Some(cwd.join(format!(
             "{}.html",
@@ -4623,7 +4657,7 @@ fn run_export(
     };
     match out {
         Some(path) => {
-            if html {
+            if is_html {
                 let title = ka_strand::title_of(&records);
                 let page = ka_strand::render_html(&title, &md);
                 std::fs::write(&path, page).map_err(|e| format!("{}: {e}", path.display()))?;

@@ -125,22 +125,23 @@ const MAX_CODEX_OUTPUT_DEPTH: usize = 16;
 
 /// Import a foreign session transcript into a fresh ka strand for `cwd`.
 ///
-/// `format` is `"claude"` (Claude Code session JSONL) or `"codex"`
-/// (Codex CLI rollout JSONL); anything else is an error naming the
-/// supported formats. Corrupt lines are counted and noted, never fatal.
-/// If the strand cannot be created (e.g. `cwd` maps to an unwritable
-/// store path) the error says so.
+/// `format` is `"claude"`, `"codex"`, `"pi"`, or `"opencode"`; anything
+/// else is an error naming the supported formats. Corrupt lines are
+/// counted and noted, never fatal. If the strand cannot be created
+/// (e.g. `cwd` maps to an unwritable store path) the error says so.
 pub fn import_session(format: &str, source: &Path, cwd: &Path) -> Result<ImportReport, String> {
     // Fail fast on an unknown format before touching the filesystem.
-    if format != "claude" && format != "codex" {
+    if !matches!(format, "claude" | "codex" | "pi" | "opencode") {
         return Err(format!(
-            "unknown format {format:?}; supported formats: claude, codex"
+            "unknown format {format:?}; supported formats: claude, codex, pi, opencode"
         ));
     }
     let text = read_session_bounded(source)?;
     let outcome = match format {
         "claude" => parse_claude(&text)?,
         "codex" => parse_codex(&text)?,
+        "pi" => parse_pi(&text)?,
+        "opencode" => parse_opencode(&text)?,
         _ => unreachable!("format validated above"),
     };
     write_strand(format, source, cwd, outcome)
@@ -645,6 +646,772 @@ pub fn parse_codex(text: &str) -> Result<ParseOutcome, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Pi / OMP session transcripts
+// ---------------------------------------------------------------------------
+
+/// Parse one Pi / OMP JSONL line into a [`ClaudeEntry`] (reusing the same
+/// `id`/`parentId` tree representation). `Ok(None)` for non-message lines
+/// (`session`, `model_change`, `thinking_level_change`, `compaction`, …).
+/// `Err` for corrupt lines.
+pub fn parse_pi_line(line: &str) -> Result<Option<ClaudeEntry>, String> {
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| format!("invalid JSON: {e}"))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "line is not a JSON object".to_string())?;
+    if obj.get("type").and_then(|t| t.as_str()) != Some("message") {
+        return Ok(None);
+    }
+    let id = obj
+        .get("id")
+        .and_then(|u| u.as_str())
+        .ok_or_else(|| "message line missing id".to_string())?
+        .to_string();
+    let parent = obj
+        .get("parentId")
+        .and_then(|p| p.as_str())
+        .map(str::to_string);
+    let message = obj
+        .get("message")
+        .ok_or_else(|| "message line missing message field".to_string())?;
+    let role = message
+        .get("role")
+        .and_then(|r| r.as_str())
+        .unwrap_or_default();
+    let mut unmapped_blocks = 0usize;
+    let mapped = match role {
+        "user" => {
+            let mut text = String::new();
+            match message.get("content") {
+                Some(serde_json::Value::String(s)) => text.push_str(s),
+                Some(serde_json::Value::Array(blocks)) => {
+                    for block in blocks {
+                        match block.get("type").and_then(|t| t.as_str()) {
+                            Some("text") => push_field_text(block, "text", &mut text),
+                            _ => unmapped_blocks += 1,
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![MappedRecord::message(Role::User, text)]
+            }
+        }
+        "assistant" => {
+            let mut text = String::new();
+            let mut thinking = String::new();
+            let mut calls = Vec::new();
+            match message.get("content") {
+                Some(serde_json::Value::String(s)) => text.push_str(s),
+                Some(serde_json::Value::Array(blocks)) => {
+                    for block in blocks {
+                        match block.get("type").and_then(|t| t.as_str()) {
+                            Some("text") => push_field_text(block, "text", &mut text),
+                            Some("thinking") => push_field_text(block, "thinking", &mut thinking),
+                            Some("toolCall") => {
+                                let arguments = match block.get("arguments") {
+                                    Some(serde_json::Value::String(s)) => {
+                                        serde_json::from_str::<serde_json::Value>(s)
+                                            .unwrap_or(serde_json::Value::String(s.clone()))
+                                    }
+                                    Some(v) => v.clone(),
+                                    None => serde_json::Value::Null,
+                                };
+                                calls.push(StoredCall {
+                                    id: block
+                                        .get("id")
+                                        .and_then(|i| i.as_str())
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    tool: block
+                                        .get("name")
+                                        .and_then(|n| n.as_str())
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    arguments,
+                                });
+                            }
+                            _ => unmapped_blocks += 1,
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let rec = MappedRecord {
+                role: Role::Assistant,
+                content: text,
+                calls,
+                results: Vec::new(),
+                thinking: (!thinking.is_empty()).then_some(thinking),
+            };
+            if rec.is_empty() {
+                Vec::new()
+            } else {
+                vec![rec]
+            }
+        }
+        "toolResult" => {
+            let call_id = message
+                .get("toolCallId")
+                .or_else(|| message.get("tool_call_id"))
+                .or_else(|| message.get("call_id"))
+                .and_then(|i| i.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let is_error = message
+                .get("isError")
+                .or_else(|| message.get("is_error"))
+                .and_then(|e| e.as_bool())
+                == Some(true);
+            let content = block_content_text(message);
+            vec![MappedRecord {
+                role: Role::Tool,
+                content: String::new(),
+                calls: Vec::new(),
+                results: vec![StoredResult {
+                    call_id,
+                    content,
+                    is_error,
+                    images: Vec::new(),
+                }],
+                thinking: None,
+            }]
+        }
+        _ => Vec::new(),
+    };
+    Ok(Some(ClaudeEntry {
+        uuid: id,
+        parent,
+        mapped,
+        unmapped_blocks,
+        sidechain: false,
+    }))
+}
+
+/// Parse a whole Pi / OMP JSONL session: corrupt and non-message lines
+/// are skipped with aggregated notes; surviving entries are ordered
+/// along the `parentId` tree chain.
+pub fn parse_pi(text: &str) -> Result<ParseOutcome, String> {
+    let mut entries = Vec::new();
+    let mut skipped = 0usize;
+    let mut notes: Vec<String> = Vec::new();
+    let mut corrupt = 0usize;
+    let mut unmapped_blocks = 0usize;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match parse_pi_line(line) {
+            Ok(Some(entry)) => {
+                unmapped_blocks += entry.unmapped_blocks;
+                if entry.mapped.is_empty() {
+                    skipped += 1;
+                } else {
+                    entries.push(entry);
+                }
+            }
+            Ok(None) => skipped += 1,
+            Err(_) => corrupt += 1,
+        }
+    }
+    if corrupt > 0 {
+        skipped += corrupt;
+        notes.push(format!("{corrupt} corrupt line(s) skipped"));
+    }
+    if unmapped_blocks > 0 {
+        notes.push(format!("{unmapped_blocks} non-text block(s) skipped"));
+    }
+    let (mapped, chain_notes) = chain_order(entries);
+    notes.extend(chain_notes);
+    Ok(ParseOutcome {
+        mapped,
+        skipped,
+        notes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// OpenCode session exports (JSON or JSONL)
+// ---------------------------------------------------------------------------
+
+/// Map one OpenCode message object (`role` + `parts` or `content`) into
+/// zero or more ka records. Unknown part types increment `unmapped_parts`.
+fn map_opencode_message(msg: &serde_json::Value, unmapped_parts: &mut usize) -> Vec<MappedRecord> {
+    let role_str = msg
+        .get("role")
+        .or_else(|| msg.get("info").and_then(|i| i.get("role")))
+        .and_then(|r| r.as_str())
+        .unwrap_or_default();
+    let role = match role_str {
+        "user" => Role::User,
+        "assistant" => Role::Assistant,
+        "tool" => Role::Tool,
+        "system" => Role::System,
+        _ => return Vec::new(),
+    };
+    let mut text = String::new();
+    let mut thinking = String::new();
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+
+    if let Some(serde_json::Value::Array(parts)) = msg.get("parts") {
+        for part in parts {
+            match part.get("type").and_then(|t| t.as_str()) {
+                Some("text") => push_field_text(part, "text", &mut text),
+                Some("reasoning") | Some("thinking") => {
+                    if part.get("text").is_some() {
+                        push_field_text(part, "text", &mut thinking);
+                    } else {
+                        push_field_text(part, "thinking", &mut thinking);
+                    }
+                }
+                Some("tool-invocation") | Some("tool_call") | Some("tool") => {
+                    let id = part
+                        .get("toolCallId")
+                        .or_else(|| part.get("callID"))
+                        .or_else(|| part.get("id"))
+                        .and_then(|i| i.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let name = part
+                        .get("toolName")
+                        .or_else(|| part.get("tool"))
+                        .or_else(|| part.get("name"))
+                        .and_then(|n| n.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let state = part.get("state");
+                    let arguments = part
+                        .get("args")
+                        .or_else(|| part.get("arguments"))
+                        .or_else(|| part.get("input"))
+                        .or_else(|| state.and_then(|s| s.get("input")))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    calls.push(StoredCall {
+                        id: id.clone(),
+                        tool: name,
+                        arguments,
+                    });
+                    if let Some(output) = part
+                        .get("result")
+                        .or_else(|| state.and_then(|s| s.get("output")))
+                    {
+                        let content = match output {
+                            serde_json::Value::String(s) => s.clone(),
+                            v => v.to_string(),
+                        };
+                        let is_error = state.and_then(|s| s.get("status")).and_then(|s| s.as_str())
+                            == Some("error")
+                            || part.get("isError").and_then(|e| e.as_bool()) == Some(true);
+                        results.push(StoredResult {
+                            call_id: id,
+                            content,
+                            is_error,
+                            images: Vec::new(),
+                        });
+                    }
+                }
+                Some("tool_result") | Some("tool-result") => {
+                    let call_id = part
+                        .get("toolCallId")
+                        .or_else(|| part.get("tool_call_id"))
+                        .or_else(|| part.get("call_id"))
+                        .and_then(|i| i.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let content = part
+                        .get("output")
+                        .or_else(|| part.get("result"))
+                        .or_else(|| part.get("content"))
+                        .map(|v| match v {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_default();
+                    let is_error = part
+                        .get("isError")
+                        .or_else(|| part.get("is_error"))
+                        .and_then(|e| e.as_bool())
+                        == Some(true);
+                    results.push(StoredResult {
+                        call_id,
+                        content,
+                        is_error,
+                        images: Vec::new(),
+                    });
+                }
+                _ => *unmapped_parts += 1,
+            }
+        }
+    } else if let Some(serde_json::Value::String(s)) = msg.get("content") {
+        text.push_str(s);
+    }
+
+    let mut out = Vec::new();
+    let main = MappedRecord {
+        role: if role == Role::Tool && calls.is_empty() {
+            Role::Tool
+        } else {
+            role
+        },
+        content: text,
+        calls,
+        results: if role == Role::Tool {
+            std::mem::take(&mut results)
+        } else {
+            Vec::new()
+        },
+        thinking: (!thinking.is_empty()).then_some(thinking),
+    };
+    if !main.is_empty() {
+        out.push(main);
+    }
+    if !results.is_empty() {
+        out.push(MappedRecord {
+            role: Role::Tool,
+            content: String::new(),
+            calls: Vec::new(),
+            results,
+            thinking: None,
+        });
+    }
+    out
+}
+
+/// Parse an OpenCode session export (either a JSON document with a
+/// `messages` array, a JSON array of messages, or JSONL message lines).
+pub fn parse_opencode(text: &str) -> Result<ParseOutcome, String> {
+    let mut mapped = Vec::new();
+    let mut skipped = 0usize;
+    let mut notes = Vec::new();
+    let mut unmapped_parts = 0usize;
+    let mut corrupt = 0usize;
+
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(ParseOutcome {
+            mapped,
+            skipped,
+            notes,
+        });
+    }
+
+    // Try whole-document JSON first (`{"messages": [...]}` or `[...]`).
+    if let Ok(doc) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let msgs: Option<&Vec<serde_json::Value>> = match &doc {
+            serde_json::Value::Array(arr) => Some(arr),
+            serde_json::Value::Object(obj) => obj.get("messages").and_then(|m| m.as_array()),
+            _ => None,
+        };
+        if let Some(msgs) = msgs {
+            for msg in msgs {
+                let recs = map_opencode_message(msg, &mut unmapped_parts);
+                if recs.is_empty() {
+                    skipped += 1;
+                } else {
+                    mapped.extend(recs);
+                }
+            }
+        } else if doc.is_object() {
+            let recs = map_opencode_message(&doc, &mut unmapped_parts);
+            if recs.is_empty() {
+                skipped += 1;
+            } else {
+                mapped.extend(recs);
+            }
+        } else {
+            skipped += 1;
+        }
+    } else {
+        // Fall back to JSONL (one message object per line).
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<serde_json::Value>(line) {
+                Ok(val) if val.is_object() => {
+                    let recs = map_opencode_message(&val, &mut unmapped_parts);
+                    if recs.is_empty() {
+                        skipped += 1;
+                    } else {
+                        mapped.extend(recs);
+                    }
+                }
+                Ok(_) => skipped += 1,
+                Err(_) => corrupt += 1,
+            }
+        }
+    }
+
+    if corrupt > 0 {
+        skipped += corrupt;
+        notes.push(format!("{corrupt} corrupt line(s) skipped"));
+    }
+    if unmapped_parts > 0 {
+        notes.push(format!("{unmapped_parts} unknown part(s) skipped"));
+    }
+    Ok(ParseOutcome {
+        mapped,
+        skipped,
+        notes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Bidirectional session exporters (ka strand → claude | codex | pi JSONL)
+// ---------------------------------------------------------------------------
+
+/// Extract `(session_id, cwd, timestamp)` from the first `Record::Header`,
+/// falling back to neutral defaults when exporting headerless slices.
+fn header_meta(records: &[ka_strand::Record]) -> (String, String, String) {
+    for r in records {
+        if let ka_strand::Record::Header { id, cwd, ts, .. } = r {
+            return (id.0.clone(), cwd.clone(), ts.clone());
+        }
+    }
+    (
+        "ka-export".to_string(),
+        ".".to_string(),
+        ka_strand::now_rfc3339(),
+    )
+}
+
+/// Export ka strand records as Claude Code JSONL (`type: "user"|"assistant"`,
+/// `uuid`/`parentUuid` chain, `message.content` blocks for text, thinking,
+/// `tool_use`, and `tool_result`).
+pub fn export_claude(records: &[ka_strand::Record]) -> String {
+    let (session_id, cwd, ts) = header_meta(records);
+    let mut out = String::new();
+    let mut parent_uuid: Option<String> = None;
+    let mut seq = 0usize;
+
+    for record in records {
+        let ka_strand::Record::Message {
+            role,
+            content,
+            calls,
+            results,
+            thinking,
+            ..
+        } = record
+        else {
+            continue;
+        };
+
+        let (line_type, msg_role, blocks) = match role {
+            Role::User => {
+                if content.is_empty() {
+                    continue;
+                }
+                (
+                    "user",
+                    "user",
+                    vec![serde_json::json!({ "type": "text", "text": content })],
+                )
+            }
+            Role::Assistant => {
+                let mut blocks = Vec::new();
+                if let Some(t) = thinking
+                    && !t.is_empty()
+                {
+                    blocks.push(serde_json::json!({ "type": "thinking", "thinking": t }));
+                }
+                if !content.is_empty() {
+                    blocks.push(serde_json::json!({ "type": "text", "text": content }));
+                }
+                for call in calls {
+                    blocks.push(serde_json::json!({
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.tool,
+                        "input": call.arguments,
+                    }));
+                }
+                if blocks.is_empty() {
+                    continue;
+                }
+                ("assistant", "assistant", blocks)
+            }
+            Role::Tool => {
+                let mut blocks = Vec::new();
+                if !content.is_empty() {
+                    blocks.push(serde_json::json!({ "type": "text", "text": content }));
+                }
+                for res in results {
+                    blocks.push(serde_json::json!({
+                        "type": "tool_result",
+                        "tool_use_id": res.call_id,
+                        "content": res.content,
+                        "is_error": res.is_error,
+                    }));
+                }
+                if blocks.is_empty() {
+                    continue;
+                }
+                ("user", "user", blocks)
+            }
+            Role::System => continue,
+        };
+
+        seq += 1;
+        let uuid = format!("ka-{seq:04}");
+        let line = serde_json::json!({
+            "type": line_type,
+            "uuid": uuid,
+            "parentUuid": parent_uuid,
+            "sessionId": session_id,
+            "cwd": cwd,
+            "timestamp": ts,
+            "message": {
+                "role": msg_role,
+                "content": blocks,
+            }
+        });
+        if let Ok(s) = serde_json::to_string(&line) {
+            out.push_str(&s);
+            out.push('\n');
+        }
+        parent_uuid = Some(uuid);
+    }
+
+    out
+}
+
+/// Export ka strand records as Codex CLI rollout JSONL (`response_item`
+/// payloads for `message`, `reasoning`, `function_call`, and
+/// `function_call_output`).
+pub fn export_codex(records: &[ka_strand::Record]) -> String {
+    let (session_id, cwd, ts) = header_meta(records);
+    let mut out = String::new();
+
+    let meta = serde_json::json!({
+        "timestamp": ts,
+        "type": "session_meta",
+        "payload": {
+            "id": session_id,
+            "cwd": cwd,
+        }
+    });
+    if let Ok(s) = serde_json::to_string(&meta) {
+        out.push_str(&s);
+        out.push('\n');
+    }
+
+    let push_item = |out: &mut String, payload: serde_json::Value| {
+        let line = serde_json::json!({
+            "timestamp": ts,
+            "type": "response_item",
+            "payload": payload,
+        });
+        if let Ok(s) = serde_json::to_string(&line) {
+            out.push_str(&s);
+            out.push('\n');
+        }
+    };
+
+    for record in records {
+        let ka_strand::Record::Message {
+            role,
+            content,
+            calls,
+            results,
+            thinking,
+            ..
+        } = record
+        else {
+            continue;
+        };
+
+        match role {
+            Role::User => {
+                if !content.is_empty() {
+                    push_item(
+                        &mut out,
+                        serde_json::json!({
+                            "type": "message",
+                            "role": "user",
+                            "content": [{ "type": "input_text", "text": content }],
+                        }),
+                    );
+                }
+            }
+            Role::Assistant => {
+                if let Some(t) = thinking
+                    && !t.is_empty()
+                {
+                    push_item(
+                        &mut out,
+                        serde_json::json!({
+                            "type": "reasoning",
+                            "summary": [{ "type": "summary_text", "text": t }],
+                        }),
+                    );
+                }
+                if !content.is_empty() {
+                    push_item(
+                        &mut out,
+                        serde_json::json!({
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": content }],
+                        }),
+                    );
+                }
+                for call in calls {
+                    let args_str = serde_json::to_string(&call.arguments).unwrap_or_default();
+                    push_item(
+                        &mut out,
+                        serde_json::json!({
+                            "type": "function_call",
+                            "call_id": call.id,
+                            "name": call.tool,
+                            "arguments": args_str,
+                        }),
+                    );
+                }
+            }
+            Role::Tool => {
+                for res in results {
+                    push_item(
+                        &mut out,
+                        serde_json::json!({
+                            "type": "function_call_output",
+                            "call_id": res.call_id,
+                            "output": res.content,
+                        }),
+                    );
+                }
+            }
+            Role::System => {
+                if !content.is_empty() {
+                    push_item(
+                        &mut out,
+                        serde_json::json!({
+                            "type": "message",
+                            "role": "developer",
+                            "content": [{ "type": "input_text", "text": content }],
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Export ka strand records as Pi / OMP JSONL (`type: "session"` header +
+/// `type: "message"` lines with `id`/`parentId`, `toolCall`, and
+/// `toolResult`).
+pub fn export_pi(records: &[ka_strand::Record]) -> String {
+    let (session_id, cwd, ts) = header_meta(records);
+    let mut out = String::new();
+    let mut parent_id: Option<String> = None;
+    let mut seq = 0usize;
+
+    let header = serde_json::json!({
+        "type": "session",
+        "version": 3,
+        "id": session_id,
+        "timestamp": ts,
+        "cwd": cwd,
+    });
+    if let Ok(s) = serde_json::to_string(&header) {
+        out.push_str(&s);
+        out.push('\n');
+    }
+
+    let mut emit_msg = |message: serde_json::Value| {
+        seq += 1;
+        let id = format!("ka-{seq:04}");
+        let line = serde_json::json!({
+            "type": "message",
+            "id": id,
+            "parentId": parent_id,
+            "timestamp": ts,
+            "message": message,
+        });
+        if let Ok(s) = serde_json::to_string(&line) {
+            out.push_str(&s);
+            out.push('\n');
+        }
+        parent_id = Some(id);
+    };
+
+    for record in records {
+        let ka_strand::Record::Message {
+            role,
+            content,
+            calls,
+            results,
+            thinking,
+            ..
+        } = record
+        else {
+            continue;
+        };
+
+        match role {
+            Role::User => {
+                if !content.is_empty() {
+                    emit_msg(serde_json::json!({
+                        "role": "user",
+                        "content": [{ "type": "text", "text": content }],
+                    }));
+                }
+            }
+            Role::Assistant => {
+                let mut blocks = Vec::new();
+                if let Some(t) = thinking
+                    && !t.is_empty()
+                {
+                    blocks.push(serde_json::json!({ "type": "thinking", "thinking": t }));
+                }
+                if !content.is_empty() {
+                    blocks.push(serde_json::json!({ "type": "text", "text": content }));
+                }
+                for call in calls {
+                    blocks.push(serde_json::json!({
+                        "type": "toolCall",
+                        "id": call.id,
+                        "name": call.tool,
+                        "arguments": call.arguments,
+                    }));
+                }
+                if !blocks.is_empty() {
+                    emit_msg(serde_json::json!({
+                        "role": "assistant",
+                        "content": blocks,
+                    }));
+                }
+            }
+            Role::Tool => {
+                for res in results {
+                    emit_msg(serde_json::json!({
+                        "role": "toolResult",
+                        "toolCallId": res.call_id,
+                        "isError": res.is_error,
+                        "content": [{ "type": "text", "text": res.content }],
+                    }));
+                }
+            }
+            Role::System => {}
+        }
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
 
@@ -921,5 +1688,198 @@ mod session_import_tests {
         // chain order, not file order
         assert_eq!(roles, vec![Role::User, Role::Assistant]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sample_ka_records() -> Vec<ka_strand::Record> {
+        vec![
+            ka_strand::Record::Header {
+                id: ka_protocol::StrandId("strand-42".to_string()),
+                ts: "2026-12-13T10:00:00Z".to_string(),
+                cwd: "/tmp/proj".to_string(),
+                version: 1,
+                repo: None,
+                parent: None,
+            },
+            ka_strand::Record::Message {
+                id: ka_strand::new_record_id(),
+                role: Role::User,
+                content: "list files".to_string(),
+                calls: Vec::new(),
+                results: Vec::new(),
+                thinking: None,
+                images: Vec::new(),
+            },
+            ka_strand::Record::Message {
+                id: ka_strand::new_record_id(),
+                role: Role::Assistant,
+                content: "Checking directory.".to_string(),
+                calls: vec![StoredCall {
+                    id: "call_1".to_string(),
+                    tool: "bash".to_string(),
+                    arguments: serde_json::json!({ "command": "ls" }),
+                }],
+                results: Vec::new(),
+                thinking: Some("Need to inspect files first.".to_string()),
+                images: Vec::new(),
+            },
+            ka_strand::Record::Message {
+                id: ka_strand::new_record_id(),
+                role: Role::Tool,
+                content: String::new(),
+                calls: Vec::new(),
+                results: vec![StoredResult {
+                    call_id: "call_1".to_string(),
+                    content: "Cargo.toml\nsrc".to_string(),
+                    is_error: false,
+                    images: Vec::new(),
+                }],
+                thinking: None,
+                images: Vec::new(),
+            },
+            ka_strand::Record::Message {
+                id: ka_strand::new_record_id(),
+                role: Role::Assistant,
+                content: "Found Cargo.toml and src.".to_string(),
+                calls: Vec::new(),
+                results: Vec::new(),
+                thinking: None,
+                images: Vec::new(),
+            },
+        ]
+    }
+
+    #[test]
+    fn roundtrip_claude_export_and_import() {
+        let records = sample_ka_records();
+        let exported = export_claude(&records);
+        let outcome = parse_claude(&exported).unwrap();
+        assert_eq!(outcome.skipped, 0);
+        assert_eq!(outcome.mapped.len(), 4);
+        assert_eq!(outcome.mapped[0].role, Role::User);
+        assert_eq!(outcome.mapped[0].content, "list files");
+        assert_eq!(outcome.mapped[1].role, Role::Assistant);
+        assert_eq!(outcome.mapped[1].content, "Checking directory.");
+        assert_eq!(
+            outcome.mapped[1].thinking.as_deref(),
+            Some("Need to inspect files first.")
+        );
+        assert_eq!(outcome.mapped[1].calls.len(), 1);
+        assert_eq!(outcome.mapped[1].calls[0].id, "call_1");
+        assert_eq!(outcome.mapped[1].calls[0].tool, "bash");
+        assert_eq!(outcome.mapped[2].role, Role::Tool);
+        assert_eq!(outcome.mapped[2].results.len(), 1);
+        assert_eq!(outcome.mapped[2].results[0].call_id, "call_1");
+        assert_eq!(outcome.mapped[2].results[0].content, "Cargo.toml\nsrc");
+        assert_eq!(outcome.mapped[3].role, Role::Assistant);
+        assert_eq!(outcome.mapped[3].content, "Found Cargo.toml and src.");
+    }
+
+    #[test]
+    fn roundtrip_codex_export_and_import() {
+        let records = sample_ka_records();
+        let exported = export_codex(&records);
+        let outcome = parse_codex(&exported).unwrap();
+        // session_meta is skipped as an envelope line
+        assert_eq!(outcome.skipped, 1);
+        // user + reasoning + assistant text + function_call + function_call_output + assistant text
+        assert_eq!(outcome.mapped.len(), 6);
+        assert_eq!(outcome.mapped[0].role, Role::User);
+        assert_eq!(outcome.mapped[0].content, "list files");
+        assert_eq!(
+            outcome.mapped[1].thinking.as_deref(),
+            Some("Need to inspect files first.")
+        );
+        assert_eq!(outcome.mapped[2].content, "Checking directory.");
+        assert_eq!(outcome.mapped[3].calls[0].id, "call_1");
+        assert_eq!(outcome.mapped[3].calls[0].tool, "bash");
+        assert_eq!(outcome.mapped[4].role, Role::Tool);
+        assert_eq!(outcome.mapped[4].results[0].call_id, "call_1");
+        assert_eq!(outcome.mapped[4].results[0].content, "Cargo.toml\nsrc");
+        assert_eq!(outcome.mapped[5].content, "Found Cargo.toml and src.");
+    }
+
+    #[test]
+    fn roundtrip_pi_export_and_import() {
+        let records = sample_ka_records();
+        let exported = export_pi(&records);
+        let outcome = parse_pi(&exported).unwrap();
+        // session header line is skipped
+        assert_eq!(outcome.skipped, 1);
+        assert_eq!(outcome.mapped.len(), 4);
+        assert_eq!(outcome.mapped[0].role, Role::User);
+        assert_eq!(outcome.mapped[0].content, "list files");
+        assert_eq!(outcome.mapped[1].role, Role::Assistant);
+        assert_eq!(outcome.mapped[1].content, "Checking directory.");
+        assert_eq!(
+            outcome.mapped[1].thinking.as_deref(),
+            Some("Need to inspect files first.")
+        );
+        assert_eq!(outcome.mapped[1].calls.len(), 1);
+        assert_eq!(outcome.mapped[1].calls[0].id, "call_1");
+        assert_eq!(outcome.mapped[1].calls[0].tool, "bash");
+        assert_eq!(outcome.mapped[2].role, Role::Tool);
+        assert_eq!(outcome.mapped[2].results.len(), 1);
+        assert_eq!(outcome.mapped[2].results[0].call_id, "call_1");
+        assert_eq!(outcome.mapped[2].results[0].content, "Cargo.toml\nsrc");
+        assert_eq!(outcome.mapped[3].role, Role::Assistant);
+        assert_eq!(outcome.mapped[3].content, "Found Cargo.toml and src.");
+    }
+
+    #[test]
+    fn parse_opencode_maps_messages_and_counts_unknown_parts() {
+        let doc = serde_json::json!({
+            "info": { "id": "oc-1" },
+            "messages": [
+                {
+                    "role": "user",
+                    "parts": [
+                        { "type": "text", "text": "check status" },
+                        { "type": "file-attachment", "path": "foo.png" }
+                    ]
+                },
+                {
+                    "info": { "role": "assistant" },
+                    "parts": [
+                        { "type": "reasoning", "text": "Run git status." },
+                        { "type": "text", "text": "Running git status." },
+                        {
+                            "type": "tool-invocation",
+                            "toolCallId": "tc_1",
+                            "toolName": "bash",
+                            "args": { "cmd": "git status" },
+                            "state": { "status": "completed", "output": "clean" }
+                        },
+                        { "type": "step-finish" }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+        let outcome = parse_opencode(&doc).unwrap();
+        assert_eq!(outcome.skipped, 0);
+        assert_eq!(outcome.mapped.len(), 3);
+        assert_eq!(outcome.mapped[0].role, Role::User);
+        assert_eq!(outcome.mapped[0].content, "check status");
+        assert_eq!(outcome.mapped[1].role, Role::Assistant);
+        assert_eq!(outcome.mapped[1].content, "Running git status.");
+        assert_eq!(
+            outcome.mapped[1].thinking.as_deref(),
+            Some("Run git status.")
+        );
+        assert_eq!(outcome.mapped[1].calls.len(), 1);
+        assert_eq!(outcome.mapped[1].calls[0].id, "tc_1");
+        assert_eq!(outcome.mapped[1].calls[0].tool, "bash");
+        assert_eq!(outcome.mapped[2].role, Role::Tool);
+        assert_eq!(outcome.mapped[2].results.len(), 1);
+        assert_eq!(outcome.mapped[2].results[0].call_id, "tc_1");
+        assert_eq!(outcome.mapped[2].results[0].content, "clean");
+        assert!(
+            outcome
+                .notes
+                .iter()
+                .any(|n| n.contains("2 unknown part(s) skipped")),
+            "notes: {:?}",
+            outcome.notes
+        );
     }
 }

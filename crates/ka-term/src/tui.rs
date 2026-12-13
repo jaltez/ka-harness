@@ -3081,6 +3081,31 @@ fn osc52_copy<W: std::io::Write>(out: &mut W, text: &str) -> bool {
     true
 }
 
+/// Strip control characters (`\x00-\x1f`, `\x7f`, C1 controls) and `;`
+/// so an untrusted session id or cwd path can never inject terminal
+/// escape sequences or split OSC 7577 fields.
+fn sanitize_osc7577_field(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !c.is_control() && c != ';')
+        .collect()
+}
+
+/// Format an OSC 7577 terminal session-resume sequence for `session_id`
+/// and `cwd`: `\x1b]7577;cmd=ka --session <id>;cwd=<cwd>\x07`.
+pub fn format_osc7577(session_id: &str, cwd: &std::path::Path) -> String {
+    let clean_id = sanitize_osc7577_field(session_id);
+    let cwd_lossy = cwd.to_string_lossy();
+    let clean_cwd = sanitize_osc7577_field(&cwd_lossy);
+    format!("\x1b]7577;cmd=ka --session {clean_id};cwd={clean_cwd}\x07")
+}
+
+/// Emit an OSC 7577 terminal session-resume sequence to `out`.
+pub fn emit_osc7577<W: std::io::Write>(out: &mut W, session_id: &str, cwd: &std::path::Path) {
+    let seq = format_osc7577(session_id, cwd);
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+}
+
 /// Scroll one page up from the current anchor (pinned counts from the
 /// tail). Keeps a two-row overlap for reading continuity.
 fn page_up(scroll: &mut Option<usize>, total: usize, visible: usize) {
@@ -5866,6 +5891,8 @@ pub async fn run(
     let _ = crate::keys::ACTIVE.set(bindings);
     // The terminal title ([tui] title, default true).
     let title_enabled = surface.tui.title.unwrap_or(true);
+    // OSC 7577 terminal session-resume ([tui] osc_resume, default true).
+    let osc_resume_enabled = surface.tui.osc_resume.unwrap_or(true);
     let status_order = surface.tui.status_line.clone();
     // Register raw mode in THIS crate's crossterm before ratatui flips
     // it through its own (0.28) copy: crossterm's parser decides whether
@@ -5942,6 +5969,7 @@ pub async fn run(
         ephemeral,
         startup_notes,
         title_enabled,
+        osc_resume_enabled,
         status_order,
         session_cwd.clone(),
     )
@@ -6029,6 +6057,7 @@ async fn app(
     ephemeral: bool,
     mut startup_notes: Vec<String>,
     title_enabled: bool,
+    osc_resume_enabled: bool,
     status_order: Option<Vec<String>>,
     session_cwd: std::path::PathBuf,
 ) -> std::io::Result<(Exit, Option<String>, Option<String>)> {
@@ -6047,6 +6076,8 @@ async fn app(
     let mut needs_repaint = false;
     // the terminal title last pushed (SetTitle only fires on change)
     let mut applied_title: Option<String> = None;
+    // the session id last pushed via OSC 7577 (only fires on change)
+    let mut applied_osc7577: Option<String> = None;
     // the effective keyboard ([keybindings], resolved at startup):
     // every remappable arm below consults this, never a hardcoded chord
     let bindings = crate::keys::active().clone();
@@ -6278,6 +6309,17 @@ async fn app(
                 );
                 applied_title = Some(title);
             }
+        }
+        // OSC 7577 terminal session-resume ([tui] osc_resume, default true;
+        // suppressed in plain/screen-reader mode). Fires only when the
+        // active session id changes.
+        if osc_resume_enabled
+            && !plain_mode
+            && !meters.session.is_empty()
+            && applied_osc7577.as_deref() != Some(meters.session.as_str())
+        {
+            emit_osc7577(&mut std::io::stdout(), &meters.session, &session_cwd);
+            applied_osc7577 = Some(meters.session.clone());
         }
         let draw_now =
             dirty && last_draw.is_none_or(|at| !busy_now || at.elapsed() >= DRAW_COALESCE);
@@ -24439,6 +24481,33 @@ mod tests {
         assert!(sink.starts_with(b"\x1b]52;c;"));
         assert!(sink.ends_with(b"\x07"));
         assert!(sink.len() <= OSC52_MAX_RAW.div_ceil(3) * 4 + 8);
+    }
+
+    #[test]
+    fn format_osc7577_emits_valid_sequence_and_strips_controls() {
+        let cwd = std::path::Path::new("/tmp/project");
+        let seq = format_osc7577("abc123", cwd);
+        assert_eq!(
+            seq,
+            "\x1b]7577;cmd=ka --session abc123;cwd=/tmp/project\x07"
+        );
+
+        // Untrusted cwd and session_id with embedded ESC, BEL, newline,
+        // DEL, and semicolons must never inject escapes or split fields.
+        let hostile_cwd = std::path::Path::new("/tmp/evil\x1b]52;c;bad\x07\n\r\x7f;dir");
+        let hostile_seq = format_osc7577("sess\x1b;id\x07\n", hostile_cwd);
+        assert_eq!(
+            hostile_seq,
+            "\x1b]7577;cmd=ka --session sessid;cwd=/tmp/evil]52cbaddir\x07"
+        );
+        // Only the leading ESC and trailing BEL are control characters.
+        let inner = &hostile_seq[2..hostile_seq.len() - 1];
+        assert!(!inner.chars().any(char::is_control));
+
+        // emit_osc7577 writes the exact formatted bytes.
+        let mut sink = Vec::new();
+        emit_osc7577(&mut sink, "abc123", cwd);
+        assert_eq!(sink, seq.as_bytes());
     }
 
     #[tokio::test]
