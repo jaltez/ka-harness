@@ -328,6 +328,26 @@ enum CliCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Build a deterministic, zero-LLM structural code map or symbol
+    /// blast-radius dependency graph
+    Map {
+        /// Directory, file, or symbol to inspect (default: current directory)
+        path: Option<String>,
+        /// Trace a symbol's definitions, callers/references, and importing
+        /// modules (`Foo` or `Type::method`)
+        #[arg(short = 's', long = "symbol", value_name = "NAME")]
+        symbol: Option<String>,
+        /// Max source files to scan in repo map mode (default: 80)
+        #[arg(long = "max-files", value_name = "N")]
+        max_files: Option<usize>,
+        /// Max output lines to print (default: 120)
+        #[arg(
+            long = "max-lines",
+            default_value_t = ka_engine::hands::map::DEFAULT_MAX_LINES,
+            value_name = "N"
+        )]
+        max_lines: usize,
+    },
     /// Serve the Agent Client Protocol on stdin/stdout
     Acp {
         /// Extra strict-TOML config layer (repeatable, highest file wins)
@@ -2282,6 +2302,12 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Some(CliCommand::Audit { strand, last, json }) => {
             audit::run(audit::AuditOpts { strand, last, json })
         }
+        Some(CliCommand::Map {
+            path,
+            symbol,
+            max_files,
+            max_lines,
+        }) => run_map(path, symbol, max_files, max_lines).await,
         Some(CliCommand::Recipe {
             name,
             vars,
@@ -4275,6 +4301,102 @@ fn git_undo(
     Ok(Some(message))
 }
 
+/// `ka map [path|symbol] [--symbol <name>] [--max-lines N]`: zero-LLM
+/// structural code map & symbol blast-radius graph.
+async fn run_map(
+    path: Option<String>,
+    symbol: Option<String>,
+    max_files: Option<usize>,
+    max_lines: usize,
+) -> Result<ExitCode, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+    let opts = resolve_map_options(&cwd, path, symbol, max_files, max_lines)?;
+    let out = ka_engine::hands::map::render_map(opts, None).await?;
+    print!("{out}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn resolve_map_options(
+    cwd: &Path,
+    path: Option<String>,
+    symbol: Option<String>,
+    max_files: Option<usize>,
+    max_lines: usize,
+) -> Result<ka_engine::hands::map::MapOptions, String> {
+    let explicit_symbol = match symbol {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("map: --symbol must not be empty".to_string());
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let (root, resolved_symbol) = match (path, explicit_symbol) {
+        (None, sym) => (cwd.to_path_buf(), sym),
+        (Some(target), Some(sym)) => {
+            let p = PathBuf::from(&target);
+            let full = if p.is_absolute() { p } else { cwd.join(p) };
+            (full, Some(sym))
+        }
+        (Some(target), None) => {
+            let p = PathBuf::from(&target);
+            let full = if p.is_absolute() { p } else { cwd.join(&p) };
+            if full.exists() {
+                (full, None)
+            } else if is_plausible_map_symbol(&target) {
+                (cwd.to_path_buf(), Some(target))
+            } else {
+                return Err(format!("map: path not found: {}", full.display()));
+            }
+        }
+    };
+
+    Ok(ka_engine::hands::map::MapOptions {
+        root,
+        base: cwd.to_path_buf(),
+        symbol: resolved_symbol,
+        max_files,
+        max_lines,
+    })
+}
+
+fn is_plausible_map_symbol(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.starts_with('.')
+        || raw.ends_with('.')
+    {
+        return false;
+    }
+    const FILE_EXTS: &[&str] = &[
+        "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "pyi", "go", "c", "cc", "cpp", "h",
+        "hpp", "java", "kt", "rb", "toml", "json", "md", "yaml", "yml", "txt",
+    ];
+    if let Some((_, ext)) = raw.rsplit_once('.')
+        && FILE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+    {
+        return false;
+    }
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    raw.split("::").flat_map(|seg| seg.split('.')).all(|part| {
+        let mut cs = part.chars();
+        let Some(c0) = cs.next() else {
+            return false;
+        };
+        (c0.is_ascii_alphabetic() || c0 == '_') && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
 /// `ka mcp`: spawn each configured server, list tools, exit.
 /// `ka agents`: list discovered markdown agents.
 fn run_agents() -> Result<ExitCode, String> {
@@ -6139,5 +6261,55 @@ mod init_import_tests {
             config_get(&cfg, "spec.contract").unwrap(),
             "specs/task.toml"
         );
+    }
+
+    #[test]
+    fn cli_parses_map_subcommand_and_resolves_path_or_symbol() {
+        let cli = Cli::try_parse_from([
+            "ka",
+            "map",
+            "crates/ka-engine",
+            "--symbol",
+            "Engine::run",
+            "--max-files",
+            "40",
+            "--max-lines",
+            "50",
+        ])
+        .unwrap();
+        let Some(CliCommand::Map {
+            path,
+            symbol,
+            max_files,
+            max_lines,
+        }) = cli.command
+        else {
+            panic!("expected `ka map`");
+        };
+        assert_eq!(path.as_deref(), Some("crates/ka-engine"));
+        assert_eq!(symbol.as_deref(), Some("Engine::run"));
+        assert_eq!(max_files, Some(40));
+        assert_eq!(max_lines, 50);
+
+        let root = temp_root("map-cli");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+
+        // Existing path stays a path
+        let opts = resolve_map_options(&root, Some("src".into()), None, None, 120).unwrap();
+        assert_eq!(opts.root, root.join("src"));
+        assert_eq!(opts.symbol, None);
+
+        // Non-existing identifier becomes a positional symbol query against cwd
+        let opts = resolve_map_options(&root, Some("Engine::run".into()), None, None, 120).unwrap();
+        assert_eq!(opts.root, root);
+        assert_eq!(opts.symbol.as_deref(), Some("Engine::run"));
+
+        // Non-existing path-like input returns a clear error
+        assert!(
+            resolve_map_options(&root, Some("src/missing.rs".into()), None, None, 120).is_err()
+        );
+        assert!(resolve_map_options(&root, Some("missing.rs".into()), None, None, 120).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

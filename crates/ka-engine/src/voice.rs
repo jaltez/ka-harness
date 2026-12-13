@@ -2081,8 +2081,14 @@ impl Voice {
         self.cached_through
     }
 
-    /// Set the LSP diagnostics manager (engine bootstrap).
+    /// Set the LSP diagnostics manager (engine bootstrap) and wire it into
+    /// `code_map` so structural queries use live LSP when servers are ready.
     pub fn set_lsp(&mut self, lsp: LspSlot) {
+        let code_map: std::sync::Arc<dyn Hand> =
+            std::sync::Arc::new(crate::hands::map::CodeMapHand::with_lsp(lsp.clone()));
+        if let Some(slot) = self.hands.iter_mut().find(|h| h.def().name == "code_map") {
+            *slot = code_map;
+        }
         self.lsp = Some(lsp);
     }
 
@@ -8221,6 +8227,10 @@ pub(crate) fn call_detail(tool: &str, arguments: &serde_json::Value) -> String {
         "glob" | "grep" => str_arg("pattern")
             .map(|p| head(&flat(p), 32))
             .unwrap_or_default(),
+        "code_map" => str_arg("symbol")
+            .or_else(|| str_arg("path"))
+            .map(|p| head(&flat(p), 32))
+            .unwrap_or_default(),
         _ => String::new(),
     }
 }
@@ -8252,7 +8262,7 @@ pub(crate) fn write_target_args(tool: &str, arguments: &serde_json::Value) -> Ve
 /// (`read`, `grep`, `glob`, and LSP read tools when targeting a path).
 pub(crate) fn read_target_args(tool: &str, arguments: &serde_json::Value) -> Vec<String> {
     match tool {
-        "read" | "grep" | "glob" => arguments
+        "read" | "grep" | "glob" | "code_map" => arguments
             .get("path")
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())

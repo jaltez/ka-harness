@@ -29,6 +29,7 @@ pub mod grep;
 pub mod jobs;
 pub mod lsp_tools;
 pub mod lsp_write;
+pub mod map;
 pub mod memory;
 pub mod monitor;
 pub mod pathfinder;
@@ -587,6 +588,7 @@ pub fn registry_with_pathfinder(
         std::sync::Arc::new(bash::BashHand::new(tables.session_env.clone())),
         std::sync::Arc::new(glob::GlobHand),
         std::sync::Arc::new(grep::GrepHand),
+        std::sync::Arc::new(map::CodeMapHand::new()),
         std::sync::Arc::new(pathfinder::PathfinderHand::from_slot(slot)),
         std::sync::Arc::new(todo::TodoHand::new(todos)),
         std::sync::Arc::new(jobs::JobsHand::new(tables.jobs)),
@@ -801,11 +803,13 @@ mod tests {
         let names: Vec<String> = with.iter().map(|h| h.def().name).collect();
         assert_eq!(
             names.len(),
-            base.len() + 7,
-            "todo + jobs + checkpoint + cron + monitor + tool_search + context grow the registry"
+            base.len() + 8,
+            "code_map + todo + jobs + checkpoint + cron + monitor + tool_search + context grow the registry"
         );
+        assert!(names.iter().any(|n| n == "code_map"), "names: {names:?}");
         assert!(names.iter().any(|n| n == "todo"), "names: {names:?}");
         assert!(names.iter().any(|n| n == "context"), "names: {names:?}");
+
         assert_eq!(registry().len(), with.len(), "both registries match");
         let todo = with.iter().find(|h| h.def().name == "todo").unwrap();
         let def = todo.def();

@@ -9253,13 +9253,15 @@ mod tests {
                 tools: 0,
             }]
         );
-        // 7 built-ins + todo + jobs + checkpoint + cron + monitor +
-        // tool_search + delegate + tasks + team + remember + web_fetch
-        // (search registers only with a configured [[search]] provider),
-        // plus `code` when the TOOL-04 cargo feature is compiled in
-        let expected = 18 + usize::from(cfg!(feature = "code"));
+        // 8 built-ins (incl. code_map) + todo + jobs + checkpoint + cron +
+        // monitor + tool_search + delegate + tasks + team + remember +
+        // web_fetch (search registers only with a configured [[search]]
+        // provider), plus `code` when the TOOL-04 cargo feature is compiled in
+        let expected = 19 + usize::from(cfg!(feature = "code"));
         assert_eq!(tools.len(), expected, "tools: {tools:?}");
+        assert!(tools.contains(&"code_map".to_string()), "tools: {tools:?}");
         assert!(tools.contains(&"delegate".to_string()), "tools: {tools:?}");
+
         assert!(tools.contains(&"todo".to_string()), "tools: {tools:?}");
         assert!(tools.contains(&"jobs".to_string()), "tools: {tools:?}");
         // and the ad-hoc notes stay gone

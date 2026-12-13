@@ -811,6 +811,39 @@ impl LspManager {
         (!out.is_empty()).then_some(out)
     }
 
+    /// Query `textDocument/references` for `symbol` on 1-based `line` of
+    /// `path` (excluding declarations). Returns `None` when LSP is disabled,
+    /// unconfigured for the file's language, or the server fails to answer.
+    pub async fn references(&self, path: &Path, line: usize, symbol: &str) -> Option<Vec<Loc>> {
+        if !self.shared.enabled || line == 0 {
+            return None;
+        }
+        let lang = language_for(path)?;
+        if !self.shared.commands.contains_key(lang) {
+            return None;
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        let line_text = text.lines().nth(line - 1)?;
+        let offset = identifier_byte_offset(line_text, symbol)?;
+        let uri = self.open_if_needed(path).await.ok()?;
+        let val = self
+            .request(
+                lang,
+                "textDocument/references",
+                serde_json::json!({
+                    "textDocument": { "uri": uri },
+                    "position": {
+                        "line": line - 1,
+                        "character": utf16_column(line_text, offset),
+                    },
+                    "context": { "includeDeclaration": false },
+                }),
+            )
+            .await
+            .ok()?;
+        Some(parse_locations(&val))
+    }
+
     /// Languages with a configured server command (sorted).
     pub fn configured_languages(&self) -> Vec<String> {
         self.shared.commands.keys().cloned().collect()
