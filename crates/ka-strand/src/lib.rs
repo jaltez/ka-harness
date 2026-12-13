@@ -14,6 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ka_protocol::{Effort, ImagePart, Mode, RecordId, StrandId};
 use serde::{Deserialize, Serialize};
 
+pub mod audit;
+
 /// Git snapshot carried in the strand header (read-only awareness).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoSnapshot {

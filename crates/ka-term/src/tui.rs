@@ -12228,6 +12228,11 @@ fn builtin_slash_commands() -> Vec<(String, String)> {
             "context usage breakdown".to_string(),
         ),
         (
+            "/tax".to_string(),
+            "harness-tax audit: what the model re-read, and what to change".to_string(),
+        ),
+        ("/audit".to_string(), "alias for /tax".to_string()),
+        (
             "/key".to_string(),
             "set an api key for the current model".to_string(),
         ),
@@ -13168,6 +13173,8 @@ pub fn slash_command(text: &str) -> Option<Slash> {
             | "/pr"
             | "/tan"
             | "/git"
+            | "/tax"
+            | "/audit"
     ) {
         if let Some((fm, body)) = custom_command(head, rest) {
             // EXT-08: `shell:` output rides ahead of the prompt body
@@ -14184,6 +14191,13 @@ blocker > major > minor > nit, each as `file:line — issue — concrete fix`, \
             quit: false,
             followup: None,
             modal: Some(ModalKind::Usage),
+        }),
+        "/tax" | "/audit" => Some(Slash {
+            note: Some("tax · auditing this session (breakdown arrives as a note)".to_string()),
+            event: Some(Command::Audit),
+            quit: false,
+            followup: None,
+            modal: None,
         }),
         "/context" => Some(Slash {
             note: None,
@@ -18459,6 +18473,7 @@ pub(crate) fn help_modal_rows(width: usize) -> Vec<ratatui::text::Line<'static>>
                 "speculative parallel race across models/variants with verify",
             ),
             ("/context", "context usage breakdown + tips"),
+            ("/tax", "harness-tax audit of this session (/audit)"),
             ("/shake", "trim stale output now [+ thinking|images]"),
             (
                 "/autocompact",
@@ -21828,6 +21843,52 @@ mod tests {
         // popup filter serves /he → /help (prefix match over the names)
         let popup = update_suggestions("/he").expect("popup for /he");
         assert!(popup.items.iter().any(|(n, _)| n == "/help"), "{popup:?}");
+    }
+
+    #[test]
+    fn tax_and_audit_dispatch_the_harness_tax_audit() {
+        for cmd in ["/tax", "/audit"] {
+            let s = slash_command(cmd).unwrap_or_else(|| panic!("{cmd} parses"));
+            assert!(
+                matches!(s.event, Some(Command::Audit)),
+                "{cmd}: {:?}",
+                s.event
+            );
+            assert!(
+                s.note.as_deref().is_some_and(|n| n.starts_with("tax · ")),
+                "{cmd}: {:?}",
+                s.note
+            );
+            assert!(
+                s.modal.is_none() && !s.quit && s.followup.is_none(),
+                "{cmd}"
+            );
+        }
+        // cataloged for completion, the alias pointing at /tax
+        let catalog = available_slash_commands();
+        let tax = catalog
+            .iter()
+            .find(|(n, _)| n == "/tax")
+            .expect("/tax cataloged");
+        assert!(tax.1.contains("harness-tax audit"), "{tax:?}");
+        let alias = catalog
+            .iter()
+            .find(|(n, _)| n == "/audit")
+            .expect("/audit cataloged");
+        assert_eq!(alias.1, "alias for /tax");
+        // and taught in /help
+        let text: String = help_modal_rows(76)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("/tax"), "help lacks /tax:\n{text}");
+        assert!(text.contains("/audit"), "help lacks /audit:\n{text}");
     }
 
     #[test]

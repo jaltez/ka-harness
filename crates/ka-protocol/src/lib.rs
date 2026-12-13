@@ -688,6 +688,11 @@ pub enum Command {
     },
     /// Ask for a context-usage breakdown (see [`Event::ContextBreakdown`]).
     ContextBreakdown,
+    /// Ask for the active strand's harness-tax audit (`/tax`, `/audit`):
+    /// a deterministic pass over the recorded strand — no model call —
+    /// answered with one [`Event::Note`] carrying the breakdown (the
+    /// same analysis `ka audit` prints).
+    Audit,
     /// Answer an outstanding ask.
     Answer {
         /// Which ask is being answered.
@@ -1167,6 +1172,7 @@ mod tests {
             out: None,
             html: true,
         });
+        roundtrip_command(Command::Audit);
     }
 
     #[test]

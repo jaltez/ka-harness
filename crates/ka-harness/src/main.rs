@@ -308,6 +308,20 @@ enum CliCommand {
         #[arg(long = "config", value_name = "FILE")]
         configs: Vec<PathBuf>,
     },
+    /// Audit a session's "harness tax": the token overhead the harness
+    /// re-sent (prompt prefix + accumulated context), with flags naming
+    /// the knobs that shrink it. Deterministic, no model call.
+    Audit {
+        /// Session to audit (id prefix, name, or strand path; default:
+        /// newest for this directory)
+        strand: Option<String>,
+        /// Fold the newest N sessions of this directory into one report
+        #[arg(long, value_name = "N", conflicts_with = "strand")]
+        last: Option<usize>,
+        /// Print the report as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Serve the Agent Client Protocol on stdin/stdout
     Acp {
         /// Extra strict-TOML config layer (repeatable, highest file wins)
@@ -827,6 +841,7 @@ pub enum InstallCmd {
 mod acp;
 mod action;
 mod attach;
+mod audit;
 mod doctor;
 mod herdr;
 mod import;
@@ -2105,6 +2120,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 catalog,
             })
             .await
+        }
+        Some(CliCommand::Audit { strand, last, json }) => {
+            audit::run(audit::AuditOpts { strand, last, json })
         }
         Some(CliCommand::Recipe {
             name,
@@ -5148,6 +5166,33 @@ mod completions_tests {
         .unwrap();
         assert_eq!(cli.interactive_prompt.as_deref(), Some("review this"));
         assert_eq!(cli.session.as_deref(), Some("abc"));
+    }
+
+    /// `ka audit`: bare, by session, and `--last N` parse onto their
+    /// flags; a session reference next to `--last` is a usage error.
+    #[test]
+    fn audit_flags_parse() {
+        let audit = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Some(CliCommand::Audit { strand, last, json }) => (strand, last, json),
+            _ => panic!("expected `ka audit` to parse as the audit subcommand"),
+        };
+        assert_eq!(audit(&["ka", "audit"]), (None, None, false));
+        assert_eq!(
+            audit(&["ka", "audit", "8068", "--json"]),
+            (Some("8068".to_string()), None, true)
+        );
+        assert_eq!(
+            audit(&["ka", "audit", "--last", "3"]),
+            (None, Some(3), false)
+        );
+        assert_eq!(
+            audit(&["ka", "audit", "--json", "--last", "12"]),
+            (None, Some(12), true)
+        );
+        assert!(
+            Cli::try_parse_from(["ka", "audit", "8068", "--last", "3"]).is_err(),
+            "a session next to --last is a usage error"
+        );
     }
 
     /// Batch 1: the new session-shaping globals parse onto the CLI.

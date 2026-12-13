@@ -3149,6 +3149,17 @@ async fn handle_command(
                 .await?;
             ctx.events.send(Event::Idle).await.ok();
         }
+        // Harness-tax audit (/tax): the strand's own records through the
+        // analyzer `ka audit` runs — no model call, one note.
+        Command::Audit => {
+            let report = {
+                let strand = ctx.strand.lock();
+                ka_strand::audit::analyze_records(&strand_id(&strand), strand.records())
+            };
+            let message = ka_strand::audit::format_report(&report);
+            ctx.events.send(Event::Note { message }).await.ok();
+            ctx.events.send(Event::Idle).await.ok();
+        }
         Command::ListTasks => {
             // /tasks dashboard rows: background delegates + bash jobs
             let mut rows = ctx.agent_tasks.rows();
@@ -9786,6 +9797,54 @@ mod tests {
             vec!["shake: nothing to trim"],
             "empty history reports no trim: {notes:?}"
         );
+    }
+
+    // ── harness-tax audit · /tax ──────────────────────────────────────
+
+    /// `/tax`: `Command::Audit` answers with the harness-tax card over
+    /// the live strand — exactly one note, then idle — and the card
+    /// tracks the strand: nothing to audit on a fresh session, the turn
+    /// count once a turn landed. No model is configured, so the audit
+    /// costing a model call would fail this test outright.
+    #[tokio::test]
+    async fn audit_command_notes_harness_tax_over_the_live_strand() {
+        let data = std::env::temp_dir().join(format!("ka-eng-audit-{}", std::process::id()));
+        let work = data.join("work");
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&work).unwrap();
+        ka_strand::set_data_dir_for_tests(data.clone());
+
+        let cfg = Config {
+            cwd: Some(work.display().to_string()),
+            ..Default::default()
+        };
+        let mut handle =
+            crate::engine::spawn_full(cfg, ka_dialect::Catalog::embedded(), StrandChoice::New);
+
+        // a fresh session has nothing to audit yet
+        handle.commands.send(Command::Audit).await.unwrap();
+        let seen = drain_to_idle(&mut handle).await;
+        let notes = notes_of(&seen);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("Harness Tax · "), "{notes:?}");
+        assert!(notes[0].contains("nothing to audit yet"), "{notes:?}");
+
+        // one canned turn lands: the card names the strand and counts it
+        prompt_and_settle(&mut handle, "hello").await;
+        handle.commands.send(Command::Audit).await.unwrap();
+        let seen = drain_to_idle(&mut handle).await;
+        assert!(
+            !seen.iter().any(|e| matches!(e, Event::TurnStarted { .. })),
+            "an audit is not a turn: {seen:?}"
+        );
+        let notes = notes_of(&seen);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("Harness Tax · s"), "{notes:?}");
+        assert!(
+            notes[0].contains("  turns        1 user turn · "),
+            "{notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     // ── SES-03 · branch summaries on rewind ──────────────────────────
