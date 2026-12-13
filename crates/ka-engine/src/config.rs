@@ -1167,6 +1167,51 @@ pub struct SnapshotsConfig {
     pub mode: Option<SnapshotMode>,
 }
 
+/// Default OpenTelemetry `service.name` resource attribute (`[telemetry]`).
+pub const DEFAULT_TELEMETRY_SERVICE_NAME: &str = "ka-harness";
+
+/// Opt-in OpenTelemetry `gen_ai` telemetry export (`[telemetry]`).
+///
+/// Off by default: when both `otlp_endpoint` and `file` are `None` (and
+/// `OTEL_EXPORTER_OTLP_ENDPOINT` is unset), the harness allocates no exporter
+/// and makes zero steady-state network requests. Privacy-first: prompt text,
+/// assistant replies, and tool arguments/outputs are stripped unless
+/// `include_content = true`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct TelemetryConfig {
+    /// OTLP/HTTP JSON trace endpoint (e.g.
+    /// `"http://127.0.0.1:4318/v1/traces"`). Off by default.
+    pub otlp_endpoint: Option<String>,
+    /// Optional HTTP headers sent with OTLP trace exports as `(name, value)`
+    /// pairs; values support `!env:VAR` substitution or literal strings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub otlp_headers: Vec<(String, String)>,
+    /// Optional local OTLP JSONL sink path for offline / CI trace capture
+    /// with zero network traffic.
+    pub file: Option<std::path::PathBuf>,
+    /// OpenTelemetry `service.name` resource attribute (default `"ka-harness"`).
+    pub service_name: Option<String>,
+    /// Export prompt, assistant response, and tool arg/output contents
+    /// (default `false` — metadata, tokens, cost, and timing only).
+    pub include_content: Option<bool>,
+}
+
+impl TelemetryConfig {
+    /// Effective `service.name` resource attribute (default `"ka-harness"`).
+    pub fn effective_service_name(&self) -> &str {
+        self.service_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_TELEMETRY_SERVICE_NAME)
+    }
+
+    /// Whether prompt/tool content export is opted in (default `false`).
+    pub fn effective_include_content(&self) -> bool {
+        self.include_content.unwrap_or(false)
+    }
+}
+
 /// Runtime feature toggles ([features]). The same spec grammar as the
 /// `--disable`/`--enable` CLI flags and the `/features` command.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1350,6 +1395,9 @@ pub struct Config {
     /// `CLAUDE.md` fallback), e.g. `["CONTEXT.md", ".cursorrules"]`.
     #[serde(default)]
     pub project_doc_fallback_filenames: Vec<String>,
+    /// Opt-in OpenTelemetry `gen_ai` trace exporter (`[telemetry]`).
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
 }
 
 impl Config {
@@ -1528,6 +1576,34 @@ impl Config {
                 return Err(format!(
                     "[routing.escalate] return_on: unknown value {ret:?} (expected one of: {})",
                     ROUTING_RETURN_MODES.join(", ")
+                ));
+            }
+        }
+        // [telemetry]: validate OTLP URL scheme and header syntax strictly
+        if let Some(ep) = &self.telemetry.otlp_endpoint {
+            let trimmed = ep.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+            {
+                return Err(format!(
+                    "[telemetry] otlp_endpoint: expected http:// or https:// URL, got {ep:?}"
+                ));
+            }
+        }
+        for (name, value) in &self.telemetry.otlp_headers {
+            if name.trim().is_empty()
+                || name.contains('\r')
+                || name.contains('\n')
+                || name.contains(':')
+            {
+                return Err(format!(
+                    "[telemetry] otlp_headers: invalid header name {name:?}"
+                ));
+            }
+            if value.contains('\r') || value.contains('\n') {
+                return Err(format!(
+                    "[telemetry] otlp_headers: header {name:?} value must not contain newlines"
                 ));
             }
         }
@@ -1883,6 +1959,32 @@ impl Config {
         }
         if other.snapshots.mode.is_some() {
             self.snapshots.mode = other.snapshots.mode;
+        }
+        if other.telemetry.otlp_endpoint.is_some() {
+            self.telemetry.otlp_endpoint = other.telemetry.otlp_endpoint;
+        }
+        if !other.telemetry.otlp_headers.is_empty() {
+            for (name, value) in other.telemetry.otlp_headers {
+                if let Some(slot) = self
+                    .telemetry
+                    .otlp_headers
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&name))
+                {
+                    slot.1 = value;
+                } else {
+                    self.telemetry.otlp_headers.push((name, value));
+                }
+            }
+        }
+        if other.telemetry.file.is_some() {
+            self.telemetry.file = other.telemetry.file;
+        }
+        if other.telemetry.service_name.is_some() {
+            self.telemetry.service_name = other.telemetry.service_name;
+        }
+        if other.telemetry.include_content.is_some() {
+            self.telemetry.include_content = other.telemetry.include_content;
         }
     }
 
@@ -4182,5 +4284,90 @@ max_escalations = 4
                 .is_err()
         );
         assert!(Config::parse_layer("[routing.escalate]\nreturn_on = \"later\"\n", "u").is_err());
+    }
+
+    #[test]
+    fn telemetry_config_parses_strictly_validates_and_overlays() {
+        let def = Config::default();
+        assert_eq!(def.telemetry.otlp_endpoint, None);
+        assert!(def.telemetry.otlp_headers.is_empty());
+        assert_eq!(def.telemetry.file, None);
+        assert_eq!(def.telemetry.effective_service_name(), "ka-harness");
+        assert!(!def.telemetry.effective_include_content());
+
+        let user = Config::parse_layer(
+            r#"
+[telemetry]
+otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+otlp_headers = [["Authorization", "Bearer !env:OTEL_TOKEN"], ["X-Tenant", "alpha"]]
+file = "/tmp/ka-traces.jsonl"
+service_name = "ka-ci"
+include_content = false
+"#,
+            "user",
+        )
+        .unwrap();
+        assert_eq!(
+            user.telemetry.otlp_endpoint.as_deref(),
+            Some("http://127.0.0.1:4318/v1/traces")
+        );
+        assert_eq!(user.telemetry.otlp_headers.len(), 2);
+        assert_eq!(
+            user.telemetry.file.as_deref(),
+            Some(std::path::Path::new("/tmp/ka-traces.jsonl"))
+        );
+        assert_eq!(user.telemetry.effective_service_name(), "ka-ci");
+        assert!(!user.telemetry.effective_include_content());
+
+        // Upper layer overrides matching header (case-insensitively) and adds new ones
+        let mut merged = user;
+        merged.overlay(
+            Config::parse_layer(
+                r#"
+[telemetry]
+otlp_headers = [["x-tenant", "beta"], ["X-Env", "prod"]]
+include_content = true
+"#,
+                "project",
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            merged.telemetry.otlp_endpoint.as_deref(),
+            Some("http://127.0.0.1:4318/v1/traces"),
+            "unset upper fields keep lower values"
+        );
+        assert!(merged.telemetry.effective_include_content());
+        assert_eq!(
+            merged.telemetry.otlp_headers,
+            vec![
+                (
+                    "Authorization".to_string(),
+                    "Bearer !env:OTEL_TOKEN".to_string()
+                ),
+                ("X-Tenant".to_string(), "beta".to_string()),
+                ("X-Env".to_string(), "prod".to_string()),
+            ]
+        );
+
+        // Strict TOML rejects unknown keys under [telemetry]
+        let err = Config::parse_layer("[telemetry]\nendpoint = \"http://127.0.0.1:4318\"\n", "u")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("endpoint"), "{err}");
+
+        // Invalid URL scheme and malformed headers fail validation
+        assert!(
+            Config::parse_layer("[telemetry]\notlp_endpoint = \"ftp://example.com\"\n", "u")
+                .is_err()
+        );
+        assert!(Config::parse_layer("[telemetry]\notlp_headers = [[\"\", \"v\"]]\n", "u").is_err());
+        assert!(
+            Config::parse_layer(
+                "[telemetry]\notlp_headers = [[\"X-Bad\", \"a\\nb\"]]\n",
+                "u"
+            )
+            .is_err()
+        );
     }
 }

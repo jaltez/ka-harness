@@ -846,6 +846,7 @@ mod doctor;
 mod herdr;
 mod import;
 mod mcp_serve;
+mod otel;
 mod race;
 mod receipt;
 mod recipes;
@@ -1487,6 +1488,34 @@ are file-edited only"
         "project_doc_fallback_filenames" => cfg.project_doc_fallback_filenames = list(value),
         "fallback.models" => cfg.fallback.models = list(value),
         "sandbox.allow_write" => cfg.sandbox.allow_write = list(value),
+        "telemetry.otlp_endpoint" => {
+            cfg.telemetry.otlp_endpoint = match value {
+                "off" | "unset" | "" => None,
+                other => {
+                    if !other.starts_with("http://") && !other.starts_with("https://") {
+                        return Err(format!(
+                            "-- telemetry.otlp_endpoint: expected http:// or https:// URL, got {other:?}"
+                        ));
+                    }
+                    Some(other.to_string())
+                }
+            };
+        }
+        "telemetry.file" => {
+            cfg.telemetry.file = match value {
+                "off" | "unset" | "" => None,
+                other => Some(PathBuf::from(other)),
+            };
+        }
+        "telemetry.service_name" => {
+            cfg.telemetry.service_name = match value {
+                "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
+        "telemetry.include_content" => {
+            cfg.telemetry.include_content = Some(parse_bool(key, value)?);
+        }
         other => {
             // known_config_key is the gatekeeper: reaching here with an
             // unlisted key means the table and the const drifted
@@ -1546,6 +1575,10 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "project_doc_fallback_filenames",
     "fallback.models",
     "sandbox.allow_write",
+    "telemetry.otlp_endpoint",
+    "telemetry.file",
+    "telemetry.service_name",
+    "telemetry.include_content",
 ];
 
 /// Whether a key spelling is settable at all (set table / env layer).
@@ -1688,6 +1721,15 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         "project_doc_fallback_filenames" => Ok(cfg.project_doc_fallback_filenames.join(",")),
         "fallback.models" => Ok(cfg.fallback.models.join(",")),
         "sandbox.allow_write" => Ok(cfg.sandbox.allow_write.join(",")),
+        "telemetry.otlp_endpoint" => Ok(s(&cfg.telemetry.otlp_endpoint)),
+        "telemetry.file" => Ok(cfg
+            .telemetry
+            .file
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "(unset)".into())),
+        "telemetry.service_name" => Ok(cfg.telemetry.effective_service_name().to_string()),
+        "telemetry.include_content" => Ok(cfg.telemetry.effective_include_content().to_string()),
         other => Err(format!(
             "unknown key {other:?} — the settable table matches `ka config set`; \
 list-of-table keys are file-edited only"
@@ -2568,6 +2610,8 @@ async fn run_headless(
     } else {
         prompt
     };
+    let mut otel =
+        otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), opts.offline);
     let mut handle = match (&opts.play_cassette, &opts.record_cassette) {
         (Some(_), Some(_)) => {
             return Err("--play-cassette and --record-cassette are mutually exclusive".to_string());
@@ -2589,7 +2633,7 @@ async fn run_headless(
     if opts.rpc {
         // the stdin side of the protocol IS the prompt channel: reading
         // a prompt here would swallow the host's command lines
-        return rpc_loop(handle).await;
+        return rpc_loop(handle, otel).await;
     }
     let prompt = match prompt {
         Some(p) => p,
@@ -2597,6 +2641,9 @@ async fn run_headless(
     };
     if prompt.trim().is_empty() {
         return Err("empty prompt".to_string());
+    }
+    if let Some(exporter) = &mut otel {
+        exporter.record_prompt(&prompt);
     }
 
     handle
@@ -2631,6 +2678,9 @@ async fn run_headless(
             .unwrap_or(None),
         None => handle.events.recv().await,
     } {
+        if let Some(exporter) = &mut otel {
+            exporter.on_event(&event);
+        }
         // headless policy: permission asks auto-deny (last option = deny)
         if let Event::Ask { id, questions } = &event {
             handle
@@ -2673,8 +2723,14 @@ async fn run_headless(
         // the timeout fired: abort whatever is still running and report
         // the cap (the events channel may still carry the abort's tail)
         let _ = handle.commands.send(Command::Abort).await;
+        if let Some(exporter) = &mut otel {
+            exporter.finish().await;
+        }
         eprintln!("ka: --max-time reached; run aborted");
         return Ok(ExitCode::from(EXIT_CAP));
+    }
+    if let Some(exporter) = &mut otel {
+        exporter.finish().await;
     }
     // stream-json: the terminating result line (after the loop so cost
     // and stop reason are final)
@@ -2933,7 +2989,10 @@ async fn run_queue(
 /// carries the Event stream (one JSON object per line). Asks are NOT
 /// auto-denied in this mode — the host decides. Ends when stdin closes
 /// and the engine settles.
-async fn rpc_loop(handle: ka_engine::EngineHandle) -> Result<ExitCode, String> {
+async fn rpc_loop(
+    handle: ka_engine::EngineHandle,
+    mut otel: Option<otel::OtelExporter>,
+) -> Result<ExitCode, String> {
     use tokio::io::AsyncWriteExt;
     use tokio::sync::mpsc;
     let ka_engine::EngineHandle {
@@ -2970,6 +3029,11 @@ async fn rpc_loop(handle: ka_engine::EngineHandle) -> Result<ExitCode, String> {
                         }
                         match serde_json::from_str::<Command>(t) {
                             Ok(c) => {
+                                if let Command::Prompt { ref text, .. } = c {
+                                    if let Some(exporter) = &mut otel {
+                                        exporter.record_prompt(text);
+                                    }
+                                }
                                 if commands.send(c).await.is_err() {
                                     break;
                                 }
@@ -2982,6 +3046,9 @@ async fn rpc_loop(handle: ka_engine::EngineHandle) -> Result<ExitCode, String> {
             }
             event = events.recv() => {
                 let Some(event) = event else { break };
+                if let Some(exporter) = &mut otel {
+                    exporter.on_event(&event);
+                }
                 if let Event::TurnFinished { stop, .. } = &event {
                     final_stop = Some(*stop);
                 }
@@ -3001,6 +3068,9 @@ async fn rpc_loop(handle: ka_engine::EngineHandle) -> Result<ExitCode, String> {
                 }
             }
         }
+    }
+    if let Some(exporter) = &mut otel {
+        exporter.finish().await;
     }
     exit_code_for(final_stop, idle_seen, idle_seen)
 }
@@ -3437,8 +3507,37 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
                 .await;
         }
     });
+    let otel = otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), cli.offline);
     let handle = ka_engine::spawn_full(cfg, catalog, choice);
     let ka_engine::EngineHandle { commands, events } = handle;
+    // Opt-in telemetry event tap: completely inert (zero task/channel) when None.
+    let (events, otel_task) = match otel {
+        None => (events, None),
+        Some(mut exporter) => {
+            if let Some(prompt) = &interactive {
+                exporter.record_prompt(prompt);
+            }
+            let (tap_tx, tap_rx) = tokio::sync::mpsc::channel(128);
+            let mut engine_events = events;
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        evt = engine_events.recv() => {
+                            let Some(event) = evt else { break };
+                            exporter.on_event(&event);
+                            if tap_tx.send(event).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ = tap_tx.closed() => break,
+                    }
+                }
+                exporter.finish().await;
+            });
+            (tap_rx, Some(task))
+        }
+    };
     // `ka -i "<prompt>"`: one turn runs before the TUI opens — the
     // engine's event channel buffers it, so the TUI streams the turn
     // (and answers any permission ask) live from its first frame
@@ -3525,6 +3624,9 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
     // (bounded by one report deadline).
     if let Some(mut reporter) = herdr.take() {
         reporter.finish();
+    }
+    if let Some(task) = otel_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task).await;
     }
     let exit = exit.map_err(|e| format!("tui: {e}"))?;
     match exit {
@@ -5475,9 +5577,42 @@ mod config_surface_tests {
     fn env_key_spelling_maps_double_underscore_to_dot() {
         assert_eq!("TUI__MOUSE".to_lowercase().replace("__", "."), "tui.mouse");
         assert!(known_config_key("tui.mouse"));
+        assert_eq!(
+            "TELEMETRY__OTLP_ENDPOINT".to_lowercase().replace("__", "."),
+            "telemetry.otlp_endpoint"
+        );
+        assert!(known_config_key("telemetry.otlp_endpoint"));
+        assert!(known_config_key("telemetry.file"));
+        assert!(known_config_key("telemetry.service_name"));
+        assert!(known_config_key("telemetry.include_content"));
         // single underscores stay underscores: runtime vars like
         // KA_DEBUG_SETTLE land on unknown keys and are ignored
         assert!(!known_config_key("debug.settle"));
+
+        let mut cfg = Config::default();
+        apply_config_key(
+            &mut cfg,
+            "telemetry.otlp_endpoint",
+            "http://127.0.0.1:4318/v1/traces",
+        )
+        .unwrap();
+        apply_config_key(&mut cfg, "telemetry.file", "/tmp/ka-otel.jsonl").unwrap();
+        apply_config_key(&mut cfg, "telemetry.service_name", "ka-ci").unwrap();
+        apply_config_key(&mut cfg, "telemetry.include_content", "true").unwrap();
+        assert_eq!(
+            config_get(&cfg, "telemetry.otlp_endpoint").unwrap(),
+            "http://127.0.0.1:4318/v1/traces"
+        );
+        assert_eq!(
+            config_get(&cfg, "telemetry.file").unwrap(),
+            "/tmp/ka-otel.jsonl"
+        );
+        assert_eq!(config_get(&cfg, "telemetry.service_name").unwrap(), "ka-ci");
+        assert_eq!(
+            config_get(&cfg, "telemetry.include_content").unwrap(),
+            "true"
+        );
+        assert!(apply_config_key(&mut cfg, "telemetry.otlp_endpoint", "ftp://bad").is_err());
     }
 
     /// `--profile` names name a file: charset is enforced.

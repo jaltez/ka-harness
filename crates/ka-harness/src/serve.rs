@@ -580,6 +580,8 @@ async fn create_session(
         respond(socket, 429, r#"{"error":"too many sessions"}"#).await;
         return;
     }
+    let mut otel =
+        crate::otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), false);
     let ka_engine::EngineHandle {
         commands, events, ..
     } = spawn_full(cfg, ka_dialect::Catalog::embedded(), choice);
@@ -609,6 +611,9 @@ async fn create_session(
     tokio::spawn(async move {
         let mut events = events;
         while let Some(evt) = events.recv().await {
+            if let Some(exporter) = &mut otel {
+                exporter.on_event(&evt);
+            }
             match &evt {
                 Event::TurnStarted { .. } => session.busy.store(true, Ordering::Relaxed),
                 Event::Idle => {
@@ -634,6 +639,9 @@ async fn create_session(
             drop(ring);
             // no subscribers is fine — the ring keeps the history
             let _ = broadcast.send((seq, evt));
+        }
+        if let Some(exporter) = &mut otel {
+            exporter.finish().await;
         }
         // engine death must not wedge /sessions busy forever — the
         // stream never delivered the trailing Idle
