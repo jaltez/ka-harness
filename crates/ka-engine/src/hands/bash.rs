@@ -310,12 +310,15 @@ impl BashHand {
                                 let elided = rendered.len().saturating_sub(HEAD_CAP + TAIL_CAP);
                                 rendered = format!("{head}\n[…{elided} bytes elided…]\n{tail}");
                             }
-                            return ToolOutput {
-                                content: format!("$ {command}\n{rendered}"),
-                                is_error: false,
-                                spill: pointer,
-                                images: Vec::new(),
-                            };
+                            return (
+                                ToolOutput {
+                                    content: format!("$ {command}\n{rendered}"),
+                                    is_error: false,
+                                    spill: pointer,
+                                    images: Vec::new(),
+                                },
+                                secret_redacted,
+                            );
                         }
                     }
                     let digest = if is_error {
