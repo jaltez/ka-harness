@@ -2464,11 +2464,15 @@ async fn run_headless(
     } else {
         ka_engine::StrandChoice::New
     };
-    // --restore: resolve the strand file up front (choice is consumed
-    // by spawn below); the pending prompt rides the pre-synthesis file
+    // --restore: resolve and inspect the strand file BEFORE spawning the
+    // engine so we never race with attach_strand's recovery writes, and so
+    // headless `--restore` refuses automatic replay when a non-idempotent
+    // tool was interrupted mid-execution.
     let restore_path = if opts.restore {
         match &choice {
-            ka_engine::StrandChoice::Path(p) => Some(p.clone()),
+            ka_engine::StrandChoice::Path(p) | ka_engine::StrandChoice::Restore(p) => {
+                Some(p.clone())
+            }
             ka_engine::StrandChoice::Latest => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 ka_strand::latest(&cwd)
@@ -2479,6 +2483,40 @@ async fn run_headless(
         }
     } else {
         None
+    };
+    let prompt = if opts.restore && !opts.rpc {
+        let path = restore_path.ok_or("--restore: nothing to restore (no prior session)")?;
+        let strand = ka_strand::StrandFile::open(&path)
+            .map_err(|e| format!("--restore {}: {e}", path.display()))?;
+        let unsafe_intents: Vec<_> = strand
+            .unfinished_tool_intents()
+            .into_iter()
+            .filter(|i| !i.idempotent)
+            .collect();
+        if !unsafe_intents.is_empty() {
+            let list: Vec<String> = unsafe_intents
+                .iter()
+                .map(|i| {
+                    if i.arg_summary.is_empty() {
+                        format!("{} (call_id: {})", i.tool, i.call_id)
+                    } else {
+                        format!("{} [{}] (call_id: {})", i.tool, i.arg_summary, i.call_id)
+                    }
+                })
+                .collect();
+            return Err(format!(
+                "--restore refused in headless mode: {} interrupted non-idempotent tool call(s) may have partially completed on disk ({}). Inspect workspace state before continuing (or run interactive `ka --restore`).",
+                unsafe_intents.len(),
+                list.join(", ")
+            ));
+        }
+        Some(
+            strand
+                .pending_user_prompt()
+                .ok_or("--restore: no interrupted turn to restore (the last turn completed)")?,
+        )
+    } else {
+        prompt
     };
     let mut handle = match (&opts.play_cassette, &opts.record_cassette) {
         (Some(_), Some(_)) => {
@@ -2503,18 +2541,6 @@ async fn run_headless(
         // a prompt here would swallow the host's command lines
         return rpc_loop(handle).await;
     }
-    let prompt = if opts.restore {
-        let path = restore_path.ok_or("--restore: nothing to restore (no prior session)")?;
-        let strand = ka_strand::StrandFile::open(&path)
-            .map_err(|e| format!("--restore {}: {e}", path.display()))?;
-        Some(
-            strand
-                .pending_user_prompt()
-                .ok_or("--restore: no interrupted turn to restore (the last turn completed)")?,
-        )
-    } else {
-        prompt
-    };
     let prompt = match prompt {
         Some(p) => p,
         None => read_stdin()?,
@@ -3179,10 +3205,35 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
     } else {
         None
     };
+    let (restore_has_unsafe, interactive) = match &restore_path {
+        Some(path) => {
+            let strand = ka_strand::StrandFile::open(path)
+                .map_err(|e| format!("--restore {path:?}: {e}"))?;
+            let has_unsafe = strand
+                .unfinished_tool_intents()
+                .iter()
+                .any(|i| !i.idempotent);
+            if has_unsafe {
+                // Non-idempotent crash: let the engine pause with a warning
+                // note + interactive confirmation instead of auto-sending.
+                (true, None)
+            } else {
+                let pending = strand
+                    .pending_user_prompt()
+                    .ok_or("--restore: no interrupted turn to restore (the last turn completed)")?;
+                (false, Some(pending))
+            }
+        }
+        None => (false, cli.interactive_prompt.clone()),
+    };
     let choice = if let Some(id) = cli.session.clone() {
         resolve_session(&cwd, &id)?
     } else if let Some(path) = &restore_path {
-        ka_engine::StrandChoice::Path(path.clone())
+        if restore_has_unsafe {
+            ka_engine::StrandChoice::Restore(path.clone())
+        } else {
+            ka_engine::StrandChoice::Path(path.clone())
+        }
     } else if cli.continue_latest {
         // waypoint first, else newest
         match ka_engine::read_waypoint() {
@@ -3194,19 +3245,6 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
     } else {
         // default: a fresh chat; /session inside the TUI lists the rest
         ka_engine::StrandChoice::New
-    };
-
-    let interactive = match &restore_path {
-        Some(path) => {
-            let strand = ka_strand::StrandFile::open(path)
-                .map_err(|e| format!("--restore {path:?}: {e}"))?;
-            Some(
-                strand
-                    .pending_user_prompt()
-                    .ok_or("--restore: no interrupted turn to restore (the last turn completed)")?,
-            )
-        }
-        None => cli.interactive_prompt.clone(),
     };
     let trust = trust_for_cwd(cli.trust);
     warn_untrusted_conventions(&cwd);

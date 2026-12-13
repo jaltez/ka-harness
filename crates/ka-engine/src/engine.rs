@@ -37,6 +37,11 @@ pub enum StrandChoice {
     Latest,
     /// Open a specific strand file.
     Path(std::path::PathBuf),
+    /// Crash-recovery restore of a specific strand file: automatically replays
+    /// the dangling user prompt when only read-only/idempotent tool calls (or
+    /// none) were interrupted, and pauses with an interactive confirmation
+    /// when any non-idempotent tool call was interrupted mid-execution.
+    Restore(std::path::PathBuf),
 }
 
 /// Role selectors resolved against the engine's catalog at startup.
@@ -343,7 +348,9 @@ fn resolve_strand(
                 ka_strand::StrandFile::create(cwd, repo)?
             }
         },
-        StrandChoice::Path(path) => ka_strand::StrandFile::open(path)?,
+        StrandChoice::Path(path) | StrandChoice::Restore(path) => {
+            ka_strand::StrandFile::open(path)?
+        }
     };
     strand.set_persist(history.persistence != Some(crate::config::HistoryPersistence::None));
     strand.set_max_bytes(history.max_bytes);
@@ -711,6 +718,9 @@ struct EngineState {
     /// CTX-08: prewalk still owed for the attached strand (fresh
     /// strands only; cleared once run or on strand switch).
     prewalk_pending: bool,
+    /// Unfinished non-idempotent tool intents surfaced on strand attach
+    /// awaiting user acknowledgment before being marked `Aborted`.
+    pending_unsafe_intents: Vec<ka_strand::ToolIntent>,
 }
 
 /// CTX-05: the live goal runtime.
@@ -800,6 +810,7 @@ impl From<Config> for EngineState {
             loop_mode: None,
             prewalk: c.context.prewalk.unwrap_or(false),
             prewalk_pending: false,
+            pending_unsafe_intents: Vec::new(),
         }
     }
 }
@@ -823,7 +834,7 @@ struct Ctx {
     events: mpsc::Sender<Event>,
     state: EngineState,
     voice: Voice,
-    strand: ka_strand::StrandFile,
+    strand: crate::voice::StrandWal,
     /// Shared handles to the connected MCP servers (watchdog + refresh).
     mcp_shared: Vec<crate::mcp::McpShared>,
     /// Armed cron schedules (the cron hand arms; the tick fires).
@@ -1154,7 +1165,8 @@ async fn run(
     // strand attach also restores any recorded feature-toggle snapshot
     // (over the config baseline, like model/mode) — so the spawn
     // decisions below honor it
-    let strand = attach_strand(&events, &mut state, &mut voice, &cwd, &strand_choice).await?;
+    let (strand, recovery) =
+        attach_strand(&events, &mut state, &mut voice, &cwd, &strand_choice).await?;
     // strand-restored sandbox override: recompute the live policy
     if let Some(mode) = voice.features_snapshot().2 {
         if let Err(e) = apply_sandbox_policy(&mut voice, &sandbox_cfg, &cwd, &mode) {
@@ -1274,16 +1286,19 @@ async fn run(
             member_template.features.disable = toggles.disabled_specs();
             member_template.features.allow = toggles.allow_entries();
         }
-        let table = crate::hands::teams::TeamTable::new(
-            team_max,
-            &ctx.cwd,
-            teams_catalog,
-            member_template,
-            ctx.state.mode_slot.clone(),
-            ctx.events.clone(),
-            &ctx.strand,
-            team_speakers,
-        );
+        let table = {
+            let strand_guard = ctx.strand.lock();
+            crate::hands::teams::TeamTable::new(
+                team_max,
+                &ctx.cwd,
+                teams_catalog,
+                member_template,
+                ctx.state.mode_slot.clone(),
+                ctx.events.clone(),
+                &strand_guard,
+                team_speakers,
+            )
+        };
         ctx.voice.push_hand(std::sync::Arc::new(
             crate::hands::teams::TeamsHand::new(table.clone())
                 .with_session_env(ctx.voice.session_env_slot()),
@@ -1470,6 +1485,102 @@ async fn run(
     // the retention window are deleted in the background, at most once
     // a day per machine — no startup path waits on the scan
     crate::hands::gc_spills_at_startup();
+    // Two-phase crash-safe restore (`StrandChoice::Restore`):
+    // - If any non-idempotent tool call was interrupted mid-execution, never
+    //   blindly re-run the dangling turn; pause and ask the user to inspect
+    //   workspace state or explicitly confirm replay, recording `Aborted`
+    //   intents once acknowledged so the strand heals cleanly.
+    // - If only read-only/idempotent calls (or none) were interrupted, replay
+    //   the dangling turn automatically.
+    if matches!(strand_choice, StrandChoice::Restore(_)) {
+        if !recovery.unsafe_side_effects.is_empty() {
+            if let Some(prompt) = recovery.pending_prompt {
+                let summary_list: Vec<String> = recovery
+                    .unsafe_side_effects
+                    .iter()
+                    .map(|i| {
+                        if i.arg_summary.is_empty() {
+                            format!("{} ({})", i.tool, i.call_id)
+                        } else {
+                            format!("{} [{}] ({})", i.tool, i.arg_summary, i.call_id)
+                        }
+                    })
+                    .collect();
+                let question = format!(
+                    "Previous session crashed mid-tool ({}). Inspect workspace state before continuing — replay the interrupted turn anyway, or pause?",
+                    summary_list.join(", ")
+                );
+                let answer = engine_ask(
+                    &ctx.events,
+                    &mut commands,
+                    AskId("restore-unsafe-intents".to_string()),
+                    question,
+                    vec![
+                        "replay interrupted turn".to_string(),
+                        "pause without replaying".to_string(),
+                    ],
+                )
+                .await;
+                match answer {
+                    Some(0) => {
+                        acknowledge_unsafe_intents(&mut ctx.state, &ctx.strand);
+                        ctx.events
+                            .send(Event::Note {
+                                message:
+                                    "acknowledged interrupted tool call(s); replaying interrupted turn"
+                                        .to_string(),
+                            })
+                            .await
+                            .ok();
+                        handle_command(
+                            Command::Prompt {
+                                allowed_tools: None,
+                                model: None,
+                                text: prompt,
+                                schema: None,
+                                images: Vec::new(),
+                                skills: Vec::new(),
+                            },
+                            &mut commands,
+                            &mut ctx,
+                        )
+                        .await?;
+                    }
+                    Some(_) => {
+                        acknowledge_unsafe_intents(&mut ctx.state, &ctx.strand);
+                        ctx.events
+                            .send(Event::Note {
+                                message:
+                                    "automatic restore paused — inspect workspace state before continuing"
+                                        .to_string(),
+                            })
+                            .await
+                            .ok();
+                        ctx.events.send(Event::Idle).await.ok();
+                    }
+                    None => {
+                        ctx.events.send(Event::Idle).await.ok();
+                    }
+                }
+            } else {
+                ctx.events.send(Event::Idle).await.ok();
+            }
+        } else if let Some(prompt) = recovery.pending_prompt {
+            handle_command(
+                Command::Prompt {
+                    allowed_tools: None,
+                    model: None,
+                    text: prompt,
+                    schema: None,
+                    images: Vec::new(),
+                    skills: Vec::new(),
+                },
+                &mut commands,
+                &mut ctx,
+            )
+            .await?;
+        }
+    }
     // CTX-07: the idle task polls at a fixed 30s cadence between
     // commands. `interval_at` (not `interval`) skips the immediate
     // first tick, and `Delay` collapses any tick bursts the turn
@@ -2180,7 +2291,7 @@ async fn persist_features(ctx: &mut Ctx) {
         &disabled,
         &recorded_allow(&allow, ctx.state.posture_allow.as_deref()),
     );
-    let _ = ctx.strand.append(ka_strand::Record::Change {
+    let _ = ctx.strand.lock().append(ka_strand::Record::Change {
         id: ka_strand::new_record_id(),
         model: None,
         effort: None,
@@ -2397,6 +2508,12 @@ async fn handle_command(
             model,
             skills,
         } => {
+            // If this strand opened with interrupted non-idempotent tool
+            // intents, the user sending a fresh prompt acknowledges them —
+            // record `Aborted` so the strand heals cleanly on disk.
+            if !ctx.state.pending_unsafe_intents.is_empty() {
+                acknowledge_unsafe_intents(&mut ctx.state, &ctx.strand);
+            }
             // a fresh user prompt earns a fresh verify-fix round
             ctx.state.verify_round_done = false;
             // and it is surface activity for the idle task (CTX-07)
@@ -2498,17 +2615,17 @@ async fn handle_command(
                 text,
                 schema,
                 images,
-                &mut ctx.strand,
+                &ctx.strand,
                 &ctx.cwd,
                 model_override,
             )
             .await;
             ctx.voice.set_turn_tools(None);
             ctx.voice.set_turn_skills(None);
-            settle_context(&mut ctx.voice, &mut ctx.state, &mut ctx.strand, &ctx.events).await;
+            settle_context(&mut ctx.voice, &mut ctx.state, &ctx.strand, &ctx.events).await;
             // auto-title once, right after the first completed turn of a
             // fresh strand (queued follow-on turns are later turns)
-            maybe_auto_title(&mut ctx.voice, &mut ctx.state, &mut ctx.strand, &ctx.events).await;
+            maybe_auto_title(&mut ctx.voice, &mut ctx.state, &ctx.strand, &ctx.events).await;
             // plan-mode goals earn a hill-climbability rating (fast
             // role): no metric to climb → the harness pushes back
             maybe_rate_hill_climb(&mut ctx.voice, &ctx.state, &ctx.events).await;
@@ -2536,13 +2653,12 @@ async fn handle_command(
                         queued,
                         None,
                         Vec::new(),
-                        &mut ctx.strand,
+                        &ctx.strand,
                         &ctx.cwd,
                         None,
                     )
                     .await;
-                    settle_context(&mut ctx.voice, &mut ctx.state, &mut ctx.strand, &ctx.events)
-                        .await;
+                    settle_context(&mut ctx.voice, &mut ctx.state, &ctx.strand, &ctx.events).await;
                     // fresh user input resets the progress baseline
                     ctx.state.poke_pending = None;
                 }
@@ -2608,12 +2724,12 @@ async fn handle_command(
                     poke,
                     None,
                     Vec::new(),
-                    &mut ctx.strand,
+                    &ctx.strand,
                     &ctx.cwd,
                     None,
                 )
                 .await;
-                settle_context(&mut ctx.voice, &mut ctx.state, &mut ctx.strand, &ctx.events).await;
+                settle_context(&mut ctx.voice, &mut ctx.state, &ctx.strand, &ctx.events).await;
             }
             // feature toggles buffered mid-turn: replay through the full
             // handler now that the turn (and its follow-ups) settled
@@ -2716,13 +2832,12 @@ async fn handle_command(
                         text,
                         None,
                         Vec::new(),
-                        &mut ctx.strand,
+                        &ctx.strand,
                         &ctx.cwd,
                         None,
                     )
                     .await;
-                    settle_context(&mut ctx.voice, &mut ctx.state, &mut ctx.strand, &ctx.events)
-                        .await;
+                    settle_context(&mut ctx.voice, &mut ctx.state, &ctx.strand, &ctx.events).await;
                     ctx.events.send(Event::Idle).await.ok();
                 }
                 Err(e) => {
@@ -2761,7 +2876,7 @@ async fn handle_command(
                 .await;
             ctx.state.model = Some(selector.clone());
             ctx.voice.pathfinder_slot().write().model = Some(selector.clone());
-            let _ = ctx.strand.append(ka_strand::Record::Change {
+            let _ = ctx.strand.lock().append(ka_strand::Record::Change {
                 id: ka_strand::new_record_id(),
                 model: Some(selector.clone()),
                 effort: None,
@@ -2843,7 +2958,7 @@ async fn handle_command(
         Command::SetMode { mode } => {
             ctx.state.set_live_mode(mode);
             ctx.voice.set_mode(mode);
-            let _ = ctx.strand.append(ka_strand::Record::Change {
+            let _ = ctx.strand.lock().append(ka_strand::Record::Change {
                 id: ka_strand::new_record_id(),
                 model: None,
                 effort: None,
@@ -2858,7 +2973,7 @@ async fn handle_command(
             let name = effort_name(level);
             ctx.state.effort = Some(level);
             ctx.voice.set_effort(Some(name.to_string()));
-            let _ = ctx.strand.append(ka_strand::Record::Change {
+            let _ = ctx.strand.lock().append(ka_strand::Record::Change {
                 id: ka_strand::new_record_id(),
                 model: None,
                 effort: Some(level),
@@ -3148,7 +3263,7 @@ async fn handle_command(
             run_digest(
                 &mut ctx.voice,
                 &mut ctx.state,
-                &mut ctx.strand,
+                &ctx.strand,
                 &ctx.events,
                 focus,
             )
@@ -3161,7 +3276,7 @@ async fn handle_command(
             let digested = run_digest(
                 &mut ctx.voice,
                 &mut ctx.state,
-                &mut ctx.strand,
+                &ctx.strand,
                 &ctx.events,
                 focus,
             )
@@ -3182,7 +3297,11 @@ async fn handle_command(
                 ctx.events.send(Event::Idle).await.ok();
                 return Ok(());
             };
-            match transfer_strand(&ctx.cwd, &ctx.strand, &summary) {
+            let transferred = {
+                let strand_guard = ctx.strand.lock();
+                transfer_strand(&ctx.cwd, &strand_guard, &summary)
+            };
+            match transferred {
                 Ok(path) => {
                     match attach_strand(
                         &ctx.events,
@@ -3193,8 +3312,8 @@ async fn handle_command(
                     )
                     .await
                     {
-                        Ok(fresh) => {
-                            let id = strand_id(&fresh);
+                        Ok((fresh, _)) => {
+                            let id = strand_id(&fresh.lock());
                             ctx.strand = fresh;
                             // the transfer strand already carries its
                             // "(transfer)" Title — keep it; a second
@@ -3297,14 +3416,15 @@ async fn handle_command(
             )
             .await
             {
-                Ok(fresh) => {
+                Ok((fresh, _)) => {
                     ctx.strand = fresh;
                     // fresh sessions stay completely silent — only an
                     // existing-session switch earns one terse note
                     if !matches!(choice, StrandChoice::New) {
+                        let id = strand_id(&ctx.strand.lock());
                         ctx.events
                             .send(Event::Note {
-                                message: format!("switched to session {}", strand_id(&ctx.strand)),
+                                message: format!("switched to session {id}"),
                             })
                             .await
                             .ok();
@@ -3324,7 +3444,11 @@ async fn handle_command(
             ctx.events.send(Event::Idle).await.ok();
         }
         Command::ForkStrand { turns } => {
-            match fork_strand(&ctx.cwd, &ctx.strand, turns) {
+            let forked = {
+                let strand_guard = ctx.strand.lock();
+                fork_strand(&ctx.cwd, &strand_guard, turns)
+            };
+            match forked {
                 Ok(path) => {
                     match attach_strand(
                         &ctx.events,
@@ -3335,7 +3459,7 @@ async fn handle_command(
                     )
                     .await
                     {
-                        Ok(fresh) => {
+                        Ok((fresh, _)) => {
                             ctx.strand = fresh;
                             // the fork carries the "(fork)" placeholder title:
                             // let the fast-role auto-title replace it
@@ -3379,7 +3503,7 @@ async fn handle_command(
                     .await
                     .ok();
             } else {
-                let _ = ctx.strand.append(ka_strand::Record::Name {
+                let _ = ctx.strand.lock().append(ka_strand::Record::Name {
                     id: ka_strand::new_record_id(),
                     name: clean.to_string(),
                 });
@@ -3512,13 +3636,13 @@ async fn handle_command(
             // SES-03/CTX-01 share the rewind bookkeeping (strand records
             // + live truncation); the abandoned tail summary is the
             // batch-3 behavior: ≤3 sentences, no focus steer
-            match rewind_records(&mut ctx.voice, &mut ctx.state, &mut ctx.strand, turns).await {
+            match rewind_records(&mut ctx.voice, &mut ctx.state, &ctx.strand, turns).await {
                 Some((kept, Some((idx, view)))) if kept > 0 && idx == kept => {
                     if !view.trim().is_empty() {
                         record_branch_summary(
                             &mut ctx.voice,
                             &ctx.state,
-                            &mut ctx.strand,
+                            &ctx.strand,
                             &ctx.events,
                             view,
                             None,
@@ -3561,7 +3685,7 @@ async fn handle_command(
         // Custom record. kept == 0 rewinds to the boundary — nothing
         // survives to annotate, so no summary (same rule as Rewind).
         Command::CompactFrom { turns, focus } => {
-            match rewind_records(&mut ctx.voice, &mut ctx.state, &mut ctx.strand, turns).await {
+            match rewind_records(&mut ctx.voice, &mut ctx.state, &ctx.strand, turns).await {
                 Some((kept, Some((idx, view)))) if kept > 0 && idx == kept => {
                     let summary = if view.trim().is_empty() {
                         None
@@ -3569,7 +3693,7 @@ async fn handle_command(
                         record_branch_summary(
                             &mut ctx.voice,
                             &ctx.state,
-                            &mut ctx.strand,
+                            &ctx.strand,
                             &ctx.events,
                             view,
                             focus.as_deref(),
@@ -3646,7 +3770,7 @@ async fn handle_command(
                             format!("context edit: {} dropped", target.0)
                         }
                     };
-                    let _ = ctx.strand.append(ka_strand::Record::ContextEdit {
+                    let _ = ctx.strand.lock().append(ka_strand::Record::ContextEdit {
                         id: ka_strand::new_record_id(),
                         target: target.clone(),
                         new_content,
@@ -3666,7 +3790,10 @@ async fn handle_command(
             ctx.events.send(Event::Idle).await.ok();
         }
         Command::ReviewOpen => {
-            let hunks = collect_review_hunks(&ctx.voice, &ctx.cwd, &ctx.strand);
+            let hunks = {
+                let strand_guard = ctx.strand.lock();
+                collect_review_hunks(&ctx.voice, &ctx.cwd, &strand_guard)
+            };
             if hunks.is_empty() {
                 ctx.events
                     .send(Event::Note {
@@ -3680,7 +3807,10 @@ async fn handle_command(
             ctx.events.send(Event::Idle).await.ok();
         }
         Command::ReviewApply { rejected, comments } => {
-            let summary = apply_review_rejects(&ctx.voice, &ctx.cwd, &ctx.strand, &rejected);
+            let summary = {
+                let strand_guard = ctx.strand.lock();
+                apply_review_rejects(&ctx.voice, &ctx.cwd, &strand_guard, &rejected)
+            };
             if let Some(msg) = summary {
                 ctx.events.send(Event::Note { message: msg }).await.ok();
             }
@@ -3707,7 +3837,7 @@ async fn handle_command(
                     prompt,
                     None,
                     Vec::new(),
-                    &mut ctx.strand,
+                    &ctx.strand,
                     &ctx.cwd,
                     None,
                 )
@@ -4130,12 +4260,41 @@ async fn handle_command(
                 .await?;
         }
         Command::ExportMarkdown { out, html } => {
-            let msg_count = ctx
-                .strand
-                .records()
-                .iter()
-                .filter(|r| matches!(r, ka_strand::Record::Message { .. }))
-                .count();
+            let (msg_count, export_data) = {
+                let strand_guard = ctx.strand.lock();
+                let count = strand_guard
+                    .records()
+                    .iter()
+                    .filter(|r| matches!(r, ka_strand::Record::Message { .. }))
+                    .count();
+                if count == 0 {
+                    (0, None)
+                } else {
+                    let ext = if html { "html" } else { "md" };
+                    let path = match out {
+                        Some(p) => p,
+                        None => {
+                            let id = strand_id(&strand_guard);
+                            let tail: String = id
+                                .chars()
+                                .rev()
+                                .take(8)
+                                .collect::<String>()
+                                .chars()
+                                .rev()
+                                .collect();
+                            ctx.cwd.join(format!("ka-session-{tail}.{ext}"))
+                        }
+                    };
+                    let md = ka_strand::render_markdown(strand_guard.records());
+                    let payload = if html {
+                        ka_strand::render_html(&ka_strand::title_of(strand_guard.records()), &md)
+                    } else {
+                        md
+                    };
+                    (count, Some((path, payload)))
+                }
+            };
             if msg_count == 0 {
                 ctx.events
                     .send(Event::Error {
@@ -4145,29 +4304,7 @@ async fn handle_command(
                     })
                     .await
                     .ok();
-            } else {
-                let ext = if html { "html" } else { "md" };
-                let path = match out {
-                    Some(p) => p,
-                    None => {
-                        let id = strand_id(&ctx.strand);
-                        let tail: String = id
-                            .chars()
-                            .rev()
-                            .take(8)
-                            .collect::<String>()
-                            .chars()
-                            .rev()
-                            .collect();
-                        ctx.cwd.join(format!("ka-session-{tail}.{ext}"))
-                    }
-                };
-                let md = ka_strand::render_markdown(ctx.strand.records());
-                let payload = if html {
-                    ka_strand::render_html(&ka_strand::title_of(ctx.strand.records()), &md)
-                } else {
-                    md
-                };
+            } else if let Some((path, payload)) = export_data {
                 match std::fs::write(&path, payload) {
                     Ok(()) => {
                         ctx.events
@@ -4198,6 +4335,52 @@ async fn handle_command(
     Ok(())
 }
 
+/// Crash-recovery details extracted while attaching to a strand.
+struct AttachRecovery {
+    /// Stranded user prompt from a dangling turn (captured before
+    /// `synthesize_aborted` closes the tail).
+    pending_prompt: Option<String>,
+    /// Unfinished non-idempotent tool calls whose side effects may have
+    /// partially completed on disk before the crash.
+    unsafe_side_effects: Vec<ka_strand::ToolIntent>,
+}
+
+/// Format a user-facing warning listing every interrupted non-idempotent tool
+/// call detected on crash recovery.
+fn format_unsafe_intents_warning(intents: &[ka_strand::ToolIntent]) -> String {
+    let mut lines = vec![format!(
+        "⚠ {} interrupted non-idempotent tool call(s) detected — side effects may have partially completed on disk before the crash:",
+        intents.len()
+    )];
+    for intent in intents {
+        if intent.arg_summary.is_empty() {
+            lines.push(format!("  - {} (call_id: {})", intent.tool, intent.call_id));
+        } else {
+            lines.push(format!(
+                "  - {} [{}] (call_id: {})",
+                intent.tool, intent.arg_summary, intent.call_id
+            ));
+        }
+    }
+    lines.push(
+        "Inspect workspace state before continuing; automatic turn replay is paused.".to_string(),
+    );
+    lines.join("\n")
+}
+
+/// Record `Aborted` intents for every pending interrupted non-idempotent tool
+/// call once the user acknowledges them, healing the strand cleanly on disk.
+fn acknowledge_unsafe_intents(state: &mut EngineState, strand: &crate::voice::StrandWal) {
+    let intents = std::mem::take(&mut state.pending_unsafe_intents);
+    if intents.is_empty() {
+        return;
+    }
+    let mut guard = strand.lock();
+    for intent in &intents {
+        let _ = guard.record_tool_aborted(&intent.call_id, &intent.tool, intent.idempotent);
+    }
+}
+
 /// Attach to a strand (startup or mid-session switch): open/create it,
 /// replay its settings over the live state, load history into the voice,
 /// mark the waypoint, and announce the session to surfaces.
@@ -4207,9 +4390,20 @@ async fn attach_strand(
     voice: &mut Voice,
     cwd: &std::path::Path,
     choice: &StrandChoice,
-) -> Result<ka_strand::StrandFile, DynError> {
+) -> Result<(crate::voice::StrandWal, AttachRecovery), DynError> {
     let mut strand = resolve_strand(choice, cwd, &state.history)
         .map_err(|e| -> DynError { format!("strand: {e}").into() })?;
+    // Two-phase WAL crash inspection BEFORE `synthesize_aborted` closes any
+    // dangling user turn: partition unfinished `Started` intents into safe
+    // read-only/idempotent calls vs non-idempotent side-effecting calls.
+    let pending_prompt = strand.pending_user_prompt();
+    let unfinished = strand.unfinished_tool_intents();
+    let (safe_to_retry, unsafe_side_effects): (Vec<_>, Vec<_>) =
+        unfinished.into_iter().partition(|i| i.idempotent);
+    for intent in &safe_to_retry {
+        let _ = strand.record_tool_aborted(&intent.call_id, &intent.tool, intent.idempotent);
+    }
+    state.pending_unsafe_intents = unsafe_side_effects.clone();
     // interrupted-turn synthesis — observable when something was recovered
     let recovered = strand.synthesize_aborted().unwrap_or(false);
     // checkpoints and guard latches are session-scoped; re-arm them from
@@ -4228,6 +4422,24 @@ async fn attach_strand(
         })
         .sum();
     state.guards.reset(session_spend);
+    if !unsafe_side_effects.is_empty() {
+        events
+            .send(Event::Note {
+                message: format_unsafe_intents_warning(&unsafe_side_effects),
+            })
+            .await
+            .ok();
+    } else if !safe_to_retry.is_empty() {
+        events
+            .send(Event::Note {
+                message: format!(
+                    "recovered {} interrupted read-only tool call(s); safe to resume",
+                    safe_to_retry.len()
+                ),
+            })
+            .await
+            .ok();
+    }
     if recovered {
         events
             .send(Event::Note {
@@ -4386,7 +4598,15 @@ async fn attach_strand(
     }
     messages.extend(replay_messages(&voice.history));
     events.send(Event::Replay { messages }).await.ok();
-    Ok(strand)
+    let wal: crate::voice::StrandWal = std::sync::Arc::new(parking_lot::Mutex::new(strand));
+    voice.set_intent_wal(Some(wal.clone()));
+    Ok((
+        wal,
+        AttachRecovery {
+            pending_prompt,
+            unsafe_side_effects,
+        },
+    ))
 }
 
 /// Auto-title budget: one short fast-role call, hard-capped.
@@ -4464,7 +4684,7 @@ async fn maybe_rate_hill_climb(
 async fn maybe_auto_title(
     voice: &mut Voice,
     state: &mut EngineState,
-    strand: &mut ka_strand::StrandFile,
+    strand: &crate::voice::StrandWal,
     events: &mpsc::Sender<Event>,
 ) {
     if !state.needs_title {
@@ -4515,7 +4735,7 @@ async fn maybe_auto_title(
     if title.is_empty() {
         return;
     }
-    let _ = strand.append(ka_strand::Record::Title {
+    let _ = strand.lock().append(ka_strand::Record::Title {
         id: ka_strand::new_record_id(),
         title: title.clone(),
     });
@@ -4641,7 +4861,7 @@ async fn idle_tick_work(ctx: &mut Ctx) {
         && ctx.state.turns_seen > ctx.state.last_recap_turns
     {
         ctx.state.last_recap_turns = ctx.state.turns_seen;
-        idle_recap(&mut ctx.voice, &ctx.state, &mut ctx.strand, &ctx.events).await;
+        idle_recap(&mut ctx.voice, &ctx.state, &ctx.strand, &ctx.events).await;
     }
     // (c) MODEL-05 cache warming: silent touch, new turns only, worth
     // it only above the cost floor; the `cache != off` guard lives in
@@ -4684,7 +4904,7 @@ async fn idle_tick_work(ctx: &mut Ctx) {
         run_digest(
             &mut ctx.voice,
             &mut ctx.state,
-            &mut ctx.strand,
+            &ctx.strand,
             &ctx.events,
             None,
         )
@@ -4718,7 +4938,7 @@ fn compact_due(threshold_pct: Option<u64>, used_pct: u64) -> bool {
 async fn idle_recap(
     voice: &mut Voice,
     state: &EngineState,
-    strand: &mut ka_strand::StrandFile,
+    strand: &crate::voice::StrandWal,
     events: &mpsc::Sender<Event>,
 ) {
     let Some(fast) = state.roles.fast.clone() else {
@@ -4768,7 +4988,7 @@ async fn idle_recap(
     if recap.is_empty() {
         return;
     }
-    let _ = strand.append(ka_strand::Record::Custom {
+    let _ = strand.lock().append(ka_strand::Record::Custom {
         id: ka_strand::new_record_id(),
         ns: ka_strand::RECAP_NS.to_string(),
         data: serde_json::json!({
@@ -4875,11 +5095,11 @@ const SIDE_ANSWER_CAP: usize = 2_000;
 async fn session_diff(
     voice: &Voice,
     cwd: &std::path::Path,
-    strand: &ka_strand::StrandFile,
+    strand: &crate::voice::StrandWal,
     events: &mpsc::Sender<Event>,
 ) {
     const DIFF_EXCERPT_CAP: usize = 8_000;
-    let strand_id = strand_id(strand);
+    let strand_id = strand_id(&strand.lock());
     let originals = voice.snapshot_sink().lock().session_originals(&strand_id);
     if originals.is_empty() {
         events
@@ -5333,14 +5553,14 @@ async fn memory_consolidate(
 async fn rewind_records(
     voice: &mut Voice,
     state: &mut EngineState,
-    strand: &mut ka_strand::StrandFile,
+    strand: &crate::voice::StrandWal,
     turns: u32,
 ) -> Option<(usize, Option<(usize, String)>)> {
     let tail = voice.rewind_tail(turns);
     let kept = voice.rewind(turns)?;
     if kept == 0 {
         // the FIRST turn was rewound: nothing survives.
-        let _ = strand.append(ka_strand::Record::Boundary {
+        let _ = strand.lock().append(ka_strand::Record::Boundary {
             id: ka_strand::new_record_id(),
         });
         state.record_ids.clear();
@@ -5358,7 +5578,7 @@ async fn rewind_records(
             .get(keep_idx)
             .cloned()
             .unwrap_or_else(ka_strand::new_record_id);
-        let _ = strand.append(ka_strand::Record::Rewind {
+        let _ = strand.lock().append(ka_strand::Record::Rewind {
             id: ka_strand::new_record_id(),
             kept_from,
         });
@@ -5378,7 +5598,7 @@ async fn rewind_records(
 async fn record_branch_summary(
     voice: &mut Voice,
     state: &EngineState,
-    strand: &mut ka_strand::StrandFile,
+    strand: &crate::voice::StrandWal,
     events: &mpsc::Sender<Event>,
     tail: String,
     focus: Option<&str>,
@@ -5422,7 +5642,7 @@ async fn record_branch_summary(
         return None;
     }
     let summary = summary.to_string();
-    let _ = strand.append(ka_strand::Record::Custom {
+    let _ = strand.lock().append(ka_strand::Record::Custom {
         id: ka_strand::new_record_id(),
         ns: ka_strand::BRANCH_SUMMARY_NS.to_string(),
         data: serde_json::json!({
@@ -5445,7 +5665,7 @@ async fn record_branch_summary(
 async fn settle_context(
     voice: &mut Voice,
     state: &mut EngineState,
-    strand: &mut ka_strand::StrandFile,
+    strand: &crate::voice::StrandWal,
     events: &mpsc::Sender<Event>,
 ) {
     let window = voice.window_tokens();
@@ -5594,7 +5814,7 @@ async fn goal_settle(voice: &mut Voice, state: &mut EngineState, events: &mpsc::
 async fn run_digest(
     voice: &mut Voice,
     state: &mut EngineState,
-    strand: &mut ka_strand::StrandFile,
+    strand: &crate::voice::StrandWal,
     events: &mpsc::Sender<Event>,
     focus: Option<String>,
 ) -> DigestResult {
@@ -5630,7 +5850,7 @@ async fn run_digest(
     if focus.is_none() {
         if let Some(summary) = voice.take_speculative().await {
             let _ = voice.apply_digest(summary, ratio);
-            persist_delta(voice, state, strand, None);
+            persist_delta(voice, state, &mut strand.lock(), None);
             reinject_after_digest(voice, events).await;
             voice
                 .lifecycle_hook(
@@ -5660,7 +5880,7 @@ async fn run_digest(
         Some(summary) => {
             let kept = voice.apply_digest(summary, ratio);
             let _ = kept;
-            persist_delta(voice, state, strand, None);
+            persist_delta(voice, state, &mut strand.lock(), None);
             reinject_after_digest(voice, events).await;
             voice
                 .lifecycle_hook(
@@ -5694,7 +5914,7 @@ async fn run_digest(
 unavailable). The most recent exchange follows; re-read files you need."
                 .to_string();
             voice.apply_digest(summary, ratio);
-            persist_delta(voice, state, strand, None);
+            persist_delta(voice, state, &mut strand.lock(), None);
             reinject_after_digest(voice, events).await;
             voice
                 .lifecycle_hook(
@@ -5731,7 +5951,7 @@ async fn dispatch_turn(
     text: String,
     schema: Option<serde_json::Value>,
     images: Vec<ka_dialect::ImagePart>,
-    strand: &mut ka_strand::StrandFile,
+    strand: &crate::voice::StrandWal,
     cwd: &std::path::Path,
     model_override: Option<String>,
 ) {
@@ -5816,7 +6036,7 @@ async fn dispatch_turn(
         cache_read: usage.cache_read,
         cache_write: usage.cache_write,
     };
-    persist_delta(voice, state, strand, Some(usage_record));
+    persist_delta(voice, state, &mut strand.lock(), Some(usage_record));
     if voice.hooks_enabled() {
         match crate::fshooks::run(HookPoint::PostTurn, cwd, None).await {
             Ok(steer) => apply_steering(steer, events, state, voice, strand).await,
@@ -5829,7 +6049,7 @@ async fn dispatch_turn(
     if let Some(selector) = voice.take_promotion() {
         state.model = Some(selector.clone());
         voice.pathfinder_slot().write().model = Some(selector.clone());
-        let _ = strand.append(ka_strand::Record::Change {
+        let _ = strand.lock().append(ka_strand::Record::Change {
             id: ka_strand::new_record_id(),
             model: Some(selector.clone()),
             effort: None,
@@ -5993,7 +6213,7 @@ async fn dispatch_turn(
 /// base model so `return_on` restores it automatically.
 async fn maybe_escalate(
     state: &mut EngineState,
-    strand: &mut ka_strand::StrandFile,
+    strand: &crate::voice::StrandWal,
     events: &mpsc::Sender<Event>,
     reason: &str,
 ) {
@@ -6014,7 +6234,7 @@ async fn maybe_escalate(
     state.routing_base_model = state.model.clone();
     state.routing_escalations += 1;
     state.model = Some(target.clone());
-    let _ = strand.append(ka_strand::Record::Change {
+    let _ = strand.lock().append(ka_strand::Record::Change {
         id: ka_strand::new_record_id(),
         model: Some(target.clone()),
         effort: None,
@@ -6043,7 +6263,7 @@ async fn maybe_escalate(
 /// model.
 async fn maybe_return_from_escalation(
     state: &mut EngineState,
-    strand: &mut ka_strand::StrandFile,
+    strand: &crate::voice::StrandWal,
     events: &mpsc::Sender<Event>,
     reason: &str,
 ) {
@@ -6051,7 +6271,7 @@ async fn maybe_return_from_escalation(
         return;
     };
     state.model = Some(base.clone());
-    let _ = strand.append(ka_strand::Record::Change {
+    let _ = strand.lock().append(ka_strand::Record::Change {
         id: ka_strand::new_record_id(),
         model: Some(base.clone()),
         effort: None,
@@ -6406,13 +6626,13 @@ async fn apply_steering(
     events: &mpsc::Sender<Event>,
     state: &mut EngineState,
     voice: &mut Voice,
-    strand: &mut ka_strand::StrandFile,
+    strand: &crate::voice::StrandWal,
 ) {
     let Some(s) = steer else { return };
     if let Some(mode) = s.mode {
         state.set_live_mode(mode);
         voice.set_mode(mode);
-        let _ = strand.append(ka_strand::Record::Change {
+        let _ = strand.lock().append(ka_strand::Record::Change {
             id: ka_strand::new_record_id(),
             model: None,
             effort: None,
@@ -10751,6 +10971,332 @@ mod tests {
             "the whole-tree snapshot came back"
         );
         drop(handle);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Two-phase WAL: executing a tool appends both `Started` and `Finished`
+    /// `x.ka.tool_intent` records to the strand, classifies idempotency from
+    /// the hand definition (`read` = idempotent, `bash` = non-idempotent),
+    /// and redacts secrets from `arg_summary`.
+    #[tokio::test]
+    async fn tool_execution_appends_started_and_finished_intents_with_redaction() {
+        struct ReadThenBash(std::sync::atomic::AtomicUsize);
+        impl Speaker for ReadThenBash {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                let step = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    match step {
+                        0 => {
+                            out.send(StreamEvent::Call(ToolCall {
+                                id: "call-read".into(),
+                                tool: "read".into(),
+                                arguments: serde_json::json!({"path": "note.txt"}),
+                            }))
+                            .await
+                            .ok();
+                        }
+                        1 => {
+                            out.send(StreamEvent::Call(ToolCall {
+                                id: "call-bash".into(),
+                                tool: "bash".into(),
+                                arguments: serde_json::json!({
+                                    "command": "echo sk-ant-api03-secret1234567890abcdef1234567890"
+                                }),
+                            }))
+                            .await
+                            .ok();
+                        }
+                        _ => {
+                            out.send(StreamEvent::Text("all done".into())).await.ok();
+                        }
+                    }
+                    out.send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage::default(),
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+        let base = std::env::temp_dir().join(format!("ka-wal-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.txt"), "hello\n").unwrap();
+        ka_strand::set_data_dir_override(Some(base.join("data")));
+        let cfg = Config {
+            cwd: Some(dir.display().to_string()),
+            model: Some("test/m".into()),
+            mode: Some(ka_protocol::Mode::Allow),
+            ..Config::default()
+        };
+        let mut handle = spawn_with_speaker(
+            cfg,
+            test_catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            std::sync::Arc::new(ReadThenBash(std::sync::atomic::AtomicUsize::new(0))),
+        );
+        prompt_and_settle(&mut handle, "check note and run bash").await;
+        drop(handle);
+
+        let summary = ka_strand::latest(&dir).unwrap().unwrap();
+        let reopened = ka_strand::StrandFile::open(&summary.path).unwrap();
+        let intents: Vec<ka_strand::ToolIntent> = reopened
+            .records()
+            .iter()
+            .filter_map(ka_strand::ToolIntent::from_record)
+            .collect();
+        assert_eq!(
+            intents.len(),
+            4,
+            "expected Started+Finished for 2 calls: {intents:?}"
+        );
+        assert_eq!(intents[0].call_id, "call-read");
+        assert_eq!(intents[0].tool, "read");
+        assert!(intents[0].idempotent);
+        assert_eq!(intents[0].phase, ka_strand::ToolIntentPhase::Started);
+        assert_eq!(intents[1].call_id, "call-read");
+        assert_eq!(intents[1].phase, ka_strand::ToolIntentPhase::Finished);
+        assert_eq!(intents[1].ok, Some(true));
+
+        assert_eq!(intents[2].call_id, "call-bash");
+        assert_eq!(intents[2].tool, "bash");
+        assert!(!intents[2].idempotent);
+        assert_eq!(intents[2].phase, ka_strand::ToolIntentPhase::Started);
+        assert!(
+            !intents[2].arg_summary.contains("secret1234567890"),
+            "secret must be redacted in WAL arg_summary: {:?}",
+            intents[2].arg_summary
+        );
+        assert_eq!(intents[3].call_id, "call-bash");
+        assert_eq!(intents[3].phase, ka_strand::ToolIntentPhase::Finished);
+        assert_eq!(intents[3].ok, Some(true));
+        assert!(reopened.unfinished_tool_intents().is_empty());
+
+        ka_strand::set_data_dir_override(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Simulating a crash mid-`bash` (non-idempotent `Started` intent with no
+    /// `Finished`) and opening with `StrandChoice::Restore`: does NOT blindly
+    /// re-run the dangling turn, emits a warning note naming the interrupted
+    /// tool, poses an interactive Ask, and heals cleanly once acknowledged.
+    #[tokio::test]
+    async fn restore_after_non_idempotent_crash_pauses_warns_and_heals_on_ack() {
+        struct CountingSpeaker(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Speaker for CountingSpeaker {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    out.send(StreamEvent::Text("replayed".into())).await.ok();
+                    out.send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage::default(),
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+        let base = std::env::temp_dir().join(format!("ka-wal-crash-bash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        ka_strand::set_data_dir_override(Some(base.join("data")));
+
+        let mut strand = ka_strand::StrandFile::create(&dir, None).unwrap();
+        strand
+            .append(ka_strand::Record::Message {
+                id: ka_strand::new_record_id(),
+                role: ka_strand::Role::User,
+                content: "delete build artifacts".into(),
+                calls: Vec::new(),
+                results: Vec::new(),
+                thinking: None,
+                images: Vec::new(),
+            })
+            .unwrap();
+        strand
+            .record_tool_started("bash-42", "bash", "rm -rf target/tmp", false)
+            .unwrap();
+        let path = strand.path().unwrap().to_path_buf();
+        drop(strand);
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cfg = Config {
+            cwd: Some(dir.display().to_string()),
+            model: Some("test/m".into()),
+            ..Config::default()
+        };
+        let mut handle = spawn_with_speaker(
+            cfg,
+            test_catalog(),
+            StrandChoice::Restore(path.clone()),
+            ka_dialect::Wire::OpenaiChat,
+            std::sync::Arc::new(CountingSpeaker(calls.clone())),
+        );
+
+        let mut seen = Vec::new();
+        let ask_id = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+                .await
+                .expect("timed out waiting for restore ask")
+                .expect("engine closed early");
+            if let Event::Ask { id, .. } = &ev {
+                let id = id.clone();
+                seen.push(ev);
+                break id;
+            }
+            seen.push(ev);
+        };
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "restore must not blindly re-run the dangling turn before confirmation"
+        );
+        let notes = notes_of(&seen);
+        assert!(
+            notes.iter().any(|n| n.contains("bash")
+                && n.contains("bash-42")
+                && n.contains("rm -rf target/tmp")),
+            "warning note must name interrupted non-idempotent tool: {notes:?}"
+        );
+
+        // Choose option 1 ("pause without replaying") to acknowledge and heal.
+        handle
+            .commands
+            .send(Command::Answer {
+                question: ask_id,
+                choice: 1,
+            })
+            .await
+            .unwrap();
+        let tail = drain_to_idle(&mut handle).await;
+        drop(handle);
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "pausing must not replay the dangling turn: {tail:?}"
+        );
+        let reopened = ka_strand::StrandFile::open(&path).unwrap();
+        assert!(
+            reopened.unfinished_tool_intents().is_empty(),
+            "strand should heal cleanly with Aborted intent after acknowledgment"
+        );
+
+        ka_strand::set_data_dir_override(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Simulating a crash mid-`read` (idempotent `Started` intent with no
+    /// `Finished`) and opening with `StrandChoice::Restore`: heals the
+    /// interrupted read-only intent automatically and replays the dangling turn.
+    #[tokio::test]
+    async fn restore_after_idempotent_crash_heals_and_replays_automatically() {
+        struct CaptureSpeaker(std::sync::Arc<parking_lot::Mutex<Vec<String>>>);
+        impl Speaker for CaptureSpeaker {
+            fn speak<'a>(
+                &'a self,
+                req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                if let Some(last_user) = req
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == ka_dialect::speaker::TurnRole::User)
+                {
+                    self.0.lock().push(last_user.content.clone());
+                }
+                Box::pin(async move {
+                    out.send(StreamEvent::Text("resumed answer".into()))
+                        .await
+                        .ok();
+                    out.send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage::default(),
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+        let base = std::env::temp_dir().join(format!("ka-wal-crash-read-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        ka_strand::set_data_dir_override(Some(base.join("data")));
+
+        let mut strand = ka_strand::StrandFile::create(&dir, None).unwrap();
+        strand
+            .append(ka_strand::Record::Message {
+                id: ka_strand::new_record_id(),
+                role: ka_strand::Role::User,
+                content: "summarize Cargo.toml".into(),
+                calls: Vec::new(),
+                results: Vec::new(),
+                thinking: None,
+                images: Vec::new(),
+            })
+            .unwrap();
+        strand
+            .record_tool_started("read-7", "read", "Cargo.toml", true)
+            .unwrap();
+        let path = strand.path().unwrap().to_path_buf();
+        drop(strand);
+
+        let prompts = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let cfg = Config {
+            cwd: Some(dir.display().to_string()),
+            model: Some("test/m".into()),
+            ..Config::default()
+        };
+        let mut handle = spawn_with_speaker(
+            cfg,
+            test_catalog(),
+            StrandChoice::Restore(path.clone()),
+            ka_dialect::Wire::OpenaiChat,
+            std::sync::Arc::new(CaptureSpeaker(prompts.clone())),
+        );
+
+        let events = drain_to_idle(&mut handle).await;
+        drop(handle);
+
+        let notes = notes_of(&events);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n
+                    .contains("recovered 1 interrupted read-only tool call(s); safe to resume")),
+            "expected recovery info note: {notes:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::Ask { .. })),
+            "idempotent recovery should not prompt with Ask: {events:?}"
+        );
+        assert_eq!(
+            *prompts.lock(),
+            vec!["summarize Cargo.toml".to_string()],
+            "dangling turn must be automatically replayed"
+        );
+        let reopened = ka_strand::StrandFile::open(&path).unwrap();
+        assert!(
+            reopened.unfinished_tool_intents().is_empty(),
+            "idempotent intent must be healed on disk"
+        );
+
+        ka_strand::set_data_dir_override(None);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

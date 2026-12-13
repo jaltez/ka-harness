@@ -280,6 +280,12 @@ pub(crate) type PreFinish =
 /// hold the server table.
 pub(crate) type LspSlot = std::sync::Arc<crate::lsp::LspManager>;
 
+/// Shared strand handle for two-phase tool-intent WAL logging
+/// (`x.ka.tool_intent` `Started` / `Finished` records fsynced around tool
+/// execution). Locks are only ever held briefly for synchronous appends,
+/// never across `.await`.
+pub(crate) type StrandWal = std::sync::Arc<parking_lot::Mutex<ka_strand::StrandFile>>;
+
 /// Pre-edit snapshot for automatic rollback when a provider rejects a
 /// model-edited context on the immediately following request.
 struct ContextEditBackup {
@@ -537,6 +543,9 @@ pub struct Voice {
     /// Shared mirror of `state.egress_tainted` so routed `code` scripts
     /// observe and propagate session taint immediately.
     egress_tainted_slot: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Active strand WAL for two-phase tool-intent logging (`Started` before
+    /// execution, `Finished` after). `None` on standalone/child voices.
+    intent_wal: Option<StrandWal>,
 }
 
 impl Voice {
@@ -666,7 +675,13 @@ impl Voice {
             git_snapshots: None,
             pending_features: parking_lot::Mutex::new(Vec::new()),
             egress_tainted_slot: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            intent_wal: None,
         }
+    }
+
+    /// Attach (or clear) the active strand WAL for two-phase tool-intent logging.
+    pub(crate) fn set_intent_wal(&mut self, wal: Option<StrandWal>) {
+        self.intent_wal = wal;
     }
 
     /// Whether outbound web egress is currently tainted for this session.
@@ -1017,6 +1032,7 @@ impl Voice {
             git_snapshots: None,
             pending_features: parking_lot::Mutex::new(Vec::new()),
             egress_tainted_slot: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            intent_wal: None,
         }
     }
 
@@ -4569,13 +4585,24 @@ impl Voice {
                     let verify = self.verify.clone();
                     let edited = self.edited.clone();
                     let flushed = flushed.clone();
+                    let intent_wal = self.intent_wal.clone();
                     let idxs: Vec<usize> = prepared.iter().map(|(i, ..)| *i).collect();
                     let handle = in_flight.spawn(async move {
                         let mut results = Vec::with_capacity(prepared.len());
                         for (idx, hand, call, ctx) in prepared {
                             let res = run_admitted_call(
-                                idx, hand, call, &ctx, &hooks, &events, &todo, &lsp, &verify,
-                                &edited, &web_guard,
+                                idx,
+                                hand,
+                                call,
+                                &ctx,
+                                &hooks,
+                                &events,
+                                &todo,
+                                &lsp,
+                                &verify,
+                                &edited,
+                                &web_guard,
+                                &intent_wal,
                             )
                             .await;
                             flushed
@@ -4693,6 +4720,13 @@ impl Voice {
                                             }
                                             continue;
                                         }
+                                        if let Some(wal) = &self.intent_wal {
+                                            close_unfinished_intent(
+                                                wal,
+                                                &step_calls[idx].id,
+                                                false,
+                                            );
+                                        }
                                         let output =
                                             ToolOutput::err(format!("tool task failed: {e}"));
                                         events
@@ -4732,6 +4766,9 @@ impl Voice {
                 for (idx, slot) in slots.iter_mut().enumerate() {
                     if slot.is_some() {
                         continue;
+                    }
+                    if let Some(wal) = &self.intent_wal {
+                        close_unfinished_intent(wal, &step_calls[idx].id, false);
                     }
                     let output = ToolOutput::err("aborted");
                     events
@@ -6073,10 +6110,67 @@ fn flushed_map() -> FlushedResults {
     std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new()))
 }
 
+/// Concise, single-line, secret-redacted argument summary for two-phase
+/// tool-intent WAL records (`x.ka.tool_intent`).
+fn intent_arg_summary(call: &ToolCall) -> String {
+    const CAP: usize = 120;
+    let raw = {
+        let primary = primary_argument(call);
+        if !primary.is_empty() {
+            primary
+        } else {
+            let detail = call_detail(&call.tool, &call.arguments);
+            if !detail.is_empty() {
+                detail
+            } else {
+                call.arguments
+                    .get("url")
+                    .or_else(|| call.arguments.get("query"))
+                    .or_else(|| call.arguments.get("file"))
+                    .or_else(|| call.arguments.get("to"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            }
+        }
+    };
+    let redacted = crate::hands::secrets::redact(&raw);
+    let flat: String = redacted
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if flat.chars().count() > CAP {
+        let head: String = flat.chars().take(CAP).collect();
+        format!("{head}…")
+    } else {
+        flat
+    }
+}
+
+/// If `call_id` currently has an open `Started` intent in `wal`, close it
+/// with `Finished { ok }` (used on panic/abort exit paths so only actually
+/// started calls are closed).
+fn close_unfinished_intent(wal: &StrandWal, call_id: &str, ok: bool) {
+    let mut strand = wal.lock();
+    let open = strand
+        .settings()
+        .unfinished_intents
+        .iter()
+        .find(|i| i.call_id == call_id)
+        .cloned();
+    if let Some(intent) = open {
+        let _ = strand.record_tool_finished(&intent.call_id, &intent.tool, intent.idempotent, ok);
+    }
+}
+
 /// One admitted call's execution tail — the shared body of the batch
 /// executor, used identically by concurrent singleton tasks and
-/// chained same-path groups: hand execution, edit/write enrichment,
-/// todo/event surfacing. Returns (call index, output, steering, secret_touched).
+/// chained same-path groups: two-phase WAL logging, hand execution,
+/// edit/write enrichment, todo/event surfacing. Returns (call index,
+/// output, steering, secret_touched).
 #[allow(clippy::too_many_arguments)]
 async fn run_admitted_call(
     idx: usize,
@@ -6090,9 +6184,22 @@ async fn run_admitted_call(
     verify: &crate::config::Verify,
     edited: &std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
     web_guard: &WebGuard,
+    intent_wal: &Option<StrandWal>,
 ) -> (usize, ToolOutput, Option<crate::fshooks::Steering>, bool) {
+    let idempotent = hand.def().read_only && hand.clearance_for(&call.arguments) == Clearance::Read;
+    if let Some(wal) = intent_wal {
+        let summary = intent_arg_summary(&call);
+        let _ = wal
+            .lock()
+            .record_tool_started(&call.id, &call.tool, &summary, idempotent);
+    }
     let (mut output, steer, secret_touched) =
         execute_approved(&hand, hooks, &call, ctx, events).await;
+    if let Some(wal) = intent_wal {
+        let _ = wal
+            .lock()
+            .record_tool_finished(&call.id, &call.tool, idempotent, !output.is_error);
+    }
     // PERM-08: prompt-injection scan on web results — heuristic
     // always on, classifier per [guards] injection_check
     if (call.tool == "web_fetch" || call.tool == "web_search") && !output.is_error {

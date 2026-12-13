@@ -463,6 +463,111 @@ pub struct StrandFile {
     max_bytes: Option<u64>,
 }
 
+/// Namespace of two-phase tool-intent WAL records (`x.ka.tool_intent`).
+/// Engine-reserved `x.ka.*` prefix; backward-compatible via [`Record::Custom`].
+pub const NS_TOOL_INTENT: &str = "x.ka.tool_intent";
+
+/// Lifecycle phase of a two-phase tool-intent WAL record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolIntentPhase {
+    /// Appended and fsynced BEFORE executing a tool call.
+    Started,
+    /// Appended and fsynced AFTER tool execution returns.
+    Finished,
+    /// Appended on crash recovery to resolve an interrupted `Started` intent.
+    Aborted,
+}
+
+/// Payload of a [`Record::Custom`] entry under [`NS_TOOL_INTENT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolIntent {
+    /// Provider tool call identifier.
+    pub call_id: String,
+    /// Tool name (e.g. `"bash"`, `"write"`, `"read"`).
+    pub tool: String,
+    /// Concise redacted summary of tool arguments.
+    #[serde(default)]
+    pub arg_summary: String,
+    /// True iff the tool is read-only / idempotent and safe to re-run on recovery.
+    pub idempotent: bool,
+    /// Lifecycle phase of this intent record.
+    pub phase: ToolIntentPhase,
+    /// Tool execution outcome (`Some(true)` = ok, `Some(false)` = error); present on `Finished`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+}
+
+impl ToolIntent {
+    /// Wrap this intent in a backward-compatible [`Record::Custom`].
+    pub fn into_record(self) -> std::io::Result<Record> {
+        let data = serde_json::to_value(self)
+            .map_err(|e| std::io::Error::other(format!("tool intent serialize: {e}")))?;
+        Ok(Record::Custom {
+            id: new_record_id(),
+            ns: NS_TOOL_INTENT.to_string(),
+            data,
+        })
+    }
+
+    /// Extract a [`ToolIntent`] from `record` if it carries [`NS_TOOL_INTENT`].
+    pub fn from_record(record: &Record) -> Option<Self> {
+        let Record::Custom { ns, data, .. } = record else {
+            return None;
+        };
+        if ns != NS_TOOL_INTENT {
+            return None;
+        }
+        serde_json::from_value(data.clone()).ok()
+    }
+}
+
+/// Apply one record's effect on the live set of unfinished tool intents.
+fn apply_intent_record(pending: &mut Vec<ToolIntent>, record: &Record) {
+    match record {
+        Record::Boundary { .. } | Record::Digest { .. } | Record::Rewind { .. } => {
+            pending.clear();
+        }
+        Record::Message { results, .. } => {
+            if !results.is_empty() && !pending.is_empty() {
+                pending.retain(|intent| !results.iter().any(|r| r.call_id == intent.call_id));
+            }
+        }
+        Record::Custom { ns, .. } if ns == NS_TOOL_INTENT => {
+            if let Some(intent) = ToolIntent::from_record(record) {
+                match intent.phase {
+                    ToolIntentPhase::Started => {
+                        if let Some(existing) =
+                            pending.iter_mut().find(|i| i.call_id == intent.call_id)
+                        {
+                            *existing = intent;
+                        } else {
+                            pending.push(intent);
+                        }
+                    }
+                    ToolIntentPhase::Finished | ToolIntentPhase::Aborted => {
+                        pending.retain(|i| i.call_id != intent.call_id);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scan `records` for unfinished two-phase tool intents: `Started`
+/// intents not yet closed by a subsequent `Finished`/`Aborted` intent or
+/// a matching [`StoredResult`] in a subsequent [`Record::Message`], and
+/// not cleared by a later `Boundary`, `Digest`, or `Rewind`. Preserves
+/// start order.
+pub fn unfinished_tool_intents(records: &[Record]) -> Vec<ToolIntent> {
+    let mut pending = Vec::new();
+    for record in records {
+        apply_intent_record(&mut pending, record);
+    }
+    pending
+}
+
 /// Replayed session settings.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
@@ -480,6 +585,8 @@ pub struct Settings {
     pub sandbox: Option<String>,
     /// True when the file ended on a dangling (user-tail) turn.
     pub dangling: bool,
+    /// Unfinished two-phase tool intents left on disk (crash mid-tool).
+    pub unfinished_intents: Vec<ToolIntent>,
 }
 
 impl Settings {
@@ -598,13 +705,17 @@ impl StrandFile {
         for record in &records {
             settings.apply(record);
         }
-        settings.dangling = matches!(
-            records.last(),
-            Some(Record::Message {
-                role: Role::User,
-                ..
-            })
-        );
+        let (live, _) = window_slots(&records);
+        settings.dangling = live.last().is_some_and(|&idx| {
+            matches!(
+                records[idx],
+                Record::Message {
+                    role: Role::User,
+                    ..
+                }
+            )
+        });
+        settings.unfinished_intents = unfinished_tool_intents(&records);
         Ok(Self {
             path: Some(path.to_path_buf()),
             cwd: path.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
@@ -659,6 +770,72 @@ impl StrandFile {
         })
     }
 
+    /// Append and fsync a `Started` two-phase tool-intent WAL record BEFORE
+    /// executing a tool call.
+    pub fn record_tool_started(
+        &mut self,
+        call_id: &str,
+        tool: &str,
+        arg_summary: &str,
+        idempotent: bool,
+    ) -> std::io::Result<()> {
+        let intent = ToolIntent {
+            call_id: call_id.to_string(),
+            tool: tool.to_string(),
+            arg_summary: arg_summary.to_string(),
+            idempotent,
+            phase: ToolIntentPhase::Started,
+            ok: None,
+        };
+        self.append(intent.into_record()?)
+    }
+
+    /// Append and fsync a `Finished` two-phase tool-intent WAL record AFTER
+    /// tool execution completes.
+    pub fn record_tool_finished(
+        &mut self,
+        call_id: &str,
+        tool: &str,
+        idempotent: bool,
+        ok: bool,
+    ) -> std::io::Result<()> {
+        let intent = ToolIntent {
+            call_id: call_id.to_string(),
+            tool: tool.to_string(),
+            arg_summary: String::new(),
+            idempotent,
+            phase: ToolIntentPhase::Finished,
+            ok: Some(ok),
+        };
+        self.append(intent.into_record()?)
+    }
+
+    /// Append and fsync an `Aborted` two-phase tool-intent WAL record when
+    /// recovery resolves an interrupted `Started` intent.
+    pub fn record_tool_aborted(
+        &mut self,
+        call_id: &str,
+        tool: &str,
+        idempotent: bool,
+    ) -> std::io::Result<()> {
+        let intent = ToolIntent {
+            call_id: call_id.to_string(),
+            tool: tool.to_string(),
+            arg_summary: String::new(),
+            idempotent,
+            phase: ToolIntentPhase::Aborted,
+            ok: None,
+        };
+        self.append(intent.into_record()?)
+    }
+
+    /// Unfinished `Started` tool intents in this strand (not yet closed by
+    /// `Finished`, `Aborted`, or a matching `StoredResult`, nor cleared by
+    /// a subsequent `Boundary`, `Digest`, or `Rewind`).
+    pub fn unfinished_tool_intents(&self) -> Vec<ToolIntent> {
+        unfinished_tool_intents(&self.records)
+    }
+
     /// Append a record (writes through to disk; memory-only when
     /// persistence is off, skipped past the `max_bytes` ceiling).
     pub fn append(&mut self, record: Record) -> std::io::Result<()> {
@@ -682,6 +859,7 @@ impl StrandFile {
         let mut size: Option<u64> = None;
         for record in records {
             next_settings.apply(&record);
+            apply_intent_record(&mut next_settings.unfinished_intents, &record);
             if matches!(
                 record,
                 Record::Message {
@@ -690,7 +868,10 @@ impl StrandFile {
                 }
             ) {
                 next_settings.dangling = true;
-            } else if matches!(record, Record::Message { .. }) {
+            } else if matches!(
+                record,
+                Record::Message { .. } | Record::Boundary { .. } | Record::Digest { .. }
+            ) {
                 next_settings.dangling = false;
             }
             if !self.persist {
@@ -3961,6 +4142,136 @@ mod tests {
             panic!("cache file missing after rebuild");
         };
         assert!(serde_json::from_str::<SummariesCache>(&rebuilt).is_ok());
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn tool_intent_started_without_finished_is_unfinished_and_persists_across_reopen() {
+        let data = std::env::temp_dir().join(format!("ka-intent-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        set_data_dir_for_tests(data.clone());
+        let cwd = data.join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut strand = StrandFile::create(&cwd, None).unwrap();
+        strand
+            .append(Record::Message {
+                id: new_record_id(),
+                role: Role::User,
+                content: "deploy release".into(),
+                calls: Vec::new(),
+                results: Vec::new(),
+                thinking: None,
+                images: Vec::new(),
+            })
+            .unwrap();
+        strand
+            .record_tool_started("c1", "bash", "cargo build --release", false)
+            .unwrap();
+        strand
+            .record_tool_started("c2", "read", "Cargo.toml", true)
+            .unwrap();
+
+        let unfinished = strand.unfinished_tool_intents();
+        assert_eq!(unfinished.len(), 2);
+        assert_eq!(unfinished[0].call_id, "c1");
+        assert_eq!(unfinished[0].tool, "bash");
+        assert_eq!(unfinished[0].arg_summary, "cargo build --release");
+        assert!(!unfinished[0].idempotent);
+        assert_eq!(unfinished[0].phase, ToolIntentPhase::Started);
+        assert_eq!(unfinished[0].ok, None);
+        assert_eq!(unfinished[1].call_id, "c2");
+        assert!(unfinished[1].idempotent);
+
+        // Reopen from disk: unfinished_intents and dangling user prompt both survive.
+        let path = strand.path().unwrap().to_path_buf();
+        drop(strand);
+        let reopened = StrandFile::open(&path).unwrap();
+        assert!(reopened.settings().dangling);
+        assert_eq!(
+            reopened.pending_user_prompt().as_deref(),
+            Some("deploy release")
+        );
+        assert_eq!(reopened.settings().unfinished_intents, unfinished);
+        assert_eq!(reopened.unfinished_tool_intents(), unfinished);
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn tool_intent_cleared_by_finished_aborted_stored_result_and_boundaries() {
+        let data = std::env::temp_dir().join(format!("ka-intent-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        set_data_dir_for_tests(data.clone());
+        let cwd = data.join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut strand = StrandFile::create(&cwd, None).unwrap();
+        // 1. Cleared by Finished
+        strand
+            .record_tool_started("c-fin", "write", "a.txt", false)
+            .unwrap();
+        assert_eq!(strand.unfinished_tool_intents().len(), 1);
+        strand
+            .record_tool_finished("c-fin", "write", false, true)
+            .unwrap();
+        assert!(strand.unfinished_tool_intents().is_empty());
+        assert!(strand.settings().unfinished_intents.is_empty());
+
+        // 2. Cleared by Aborted
+        strand
+            .record_tool_started("c-abt", "bash", "rm -rf tmp", false)
+            .unwrap();
+        assert_eq!(strand.unfinished_tool_intents().len(), 1);
+        strand.record_tool_aborted("c-abt", "bash", false).unwrap();
+        assert!(strand.unfinished_tool_intents().is_empty());
+
+        // 3. Cleared by StoredResult in a subsequent Record::Message
+        strand
+            .record_tool_started("c-res", "read", "lib.rs", true)
+            .unwrap();
+        assert_eq!(strand.unfinished_tool_intents().len(), 1);
+        strand
+            .append(Record::Message {
+                id: new_record_id(),
+                role: Role::Tool,
+                content: String::new(),
+                calls: Vec::new(),
+                results: vec![StoredResult {
+                    call_id: "c-res".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                    images: Vec::new(),
+                }],
+                thinking: None,
+                images: Vec::new(),
+            })
+            .unwrap();
+        assert!(strand.unfinished_tool_intents().is_empty());
+
+        // 4. Cleared by Boundary and Rewind
+        strand
+            .record_tool_started("c-bnd", "edit", "src/main.rs", false)
+            .unwrap();
+        strand
+            .append(Record::Boundary {
+                id: new_record_id(),
+            })
+            .unwrap();
+        assert!(strand.unfinished_tool_intents().is_empty());
+
+        let anchor = new_record_id();
+        strand
+            .record_tool_started("c-rew", "bash", "echo hi", false)
+            .unwrap();
+        strand
+            .append(Record::Rewind {
+                id: new_record_id(),
+                kept_from: anchor,
+            })
+            .unwrap();
+        assert!(strand.unfinished_tool_intents().is_empty());
 
         let _ = std::fs::remove_dir_all(&data);
     }
