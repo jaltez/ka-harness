@@ -1997,6 +1997,7 @@ impl Config {
         }
         if other.telemetry.include_content.is_some() {
             self.telemetry.include_content = other.telemetry.include_content;
+        }
         if other.spec.contract.is_some() {
             self.spec.contract = other.spec.contract;
         }
