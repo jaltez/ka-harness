@@ -757,6 +757,9 @@ pub struct Sandbox {
     pub net_allow_domains: Vec<String>,
     /// PERM-03: denied domains — they win over `net_allow_domains`.
     pub net_deny_domains: Vec<String>,
+    /// Protect `<workspace>/.git/hooks` and `<workspace>/.git/config`
+    /// from writes inside the sandbox via read-only overlays (`None` = `true`).
+    pub protect_git_internals: Option<bool>,
 }
 
 /// `[tui] mouse`: terminal mouse handling.
@@ -834,6 +837,7 @@ impl Sandbox {
             allow_write: self.allow_write.clone(),
             net_allow_domains: self.net_allow_domains.clone(),
             net_deny_domains: self.net_deny_domains.clone(),
+            protect_git_internals: self.protect_git_internals,
         }
     }
 }
@@ -1712,6 +1716,9 @@ impl Config {
                 &mut self.sandbox.net_deny_domains,
                 &other.sandbox.net_deny_domains,
             );
+        }
+        if other.sandbox.protect_git_internals.is_some() {
+            self.sandbox.protect_git_internals = other.sandbox.protect_git_internals;
         }
         if other.guards.auto_review.is_some() {
             self.guards.auto_review = other.guards.auto_review;
@@ -3118,6 +3125,43 @@ mod tests {
         };
         let policy = ka_sandbox::policy_from_config(&plain, &dir).unwrap();
         assert!(!policy.net_domains().unwrap().is_restricted());
+        assert!(
+            matches!(
+                policy,
+                ka_sandbox::Policy::Fs {
+                    protect_git_internals: true,
+                    ..
+                }
+            ),
+            "protect_git_internals defaults to true"
+        );
+        // explicit protect_git_internals = false survives TOML parse + overlay
+        let mut git_cfg = Config::default();
+        git_cfg.overlay(
+            Config::parse_layer(
+                "[sandbox]\nmode = \"fs\"\nprotect_git_internals = false\n",
+                "project",
+            )
+            .unwrap(),
+        );
+        assert_eq!(git_cfg.sandbox.protect_git_internals, Some(false));
+        let git_policy =
+            ka_sandbox::policy_from_config(&git_cfg.sandbox.to_policy_config(), &dir).unwrap();
+        assert!(
+            matches!(
+                git_policy,
+                ka_sandbox::Policy::Fs {
+                    protect_git_internals: false,
+                    ..
+                }
+            ),
+            "protect_git_internals = false propagates through to Policy::Fs"
+        );
+        // strict TOML still rejects unknown keys under [sandbox]
+        assert!(
+            Config::parse_layer("[sandbox]\nunknown_git_key = true\n", "project").is_err(),
+            "unknown [sandbox] keys must fail strict TOML"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

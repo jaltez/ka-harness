@@ -252,6 +252,34 @@ fn split_absolute(target: &str) -> Option<(String, u16, String)> {
     Some((host, port, path))
 }
 
+/// True iff `ip` targets the local host (loopback, unspecified, or
+/// IPv4-mapped loopback/unspecified).
+fn ip_is_loopback_target(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+    }
+}
+
+/// Unconditionally refuse loopback targets bound to a registered ka
+/// control-plane port (CVE-2026-82533), even when `127.0.0.1` or `localhost`
+/// is explicitly allowlisted in `[sandbox] net_allow_domains`.
+fn check_control_port(host: &str, ip: IpAddr, port: u16) -> Result<(), String> {
+    if ip_is_loopback_target(ip) && crate::is_control_port(port) {
+        return Err(format!(
+            "sandbox proxy: {host}:{port} targets a registered ka control-plane port on \
+             loopback ({ip}) — unconditionally refused (CVE-2026-82533)"
+        ));
+    }
+    Ok(())
+}
+
 /// Verify whether a resolved `ip` is permitted for `host` under `filter`.
 /// Private/loopback/link-local IPs are ONLY permitted when `host` itself is
 /// a literal IP address or `localhost` AND explicitly matches `filter.allow`
@@ -280,10 +308,12 @@ pub fn check_resolved_ip(filter: &DomainFilter, host: &str, ip: IpAddr) -> Resul
 /// literal IP or `localhost` AND explicitly in the ALLOW list: deny-only
 /// policies and allowlisted DNS domains never unlock local targets, which
 /// is what keeps the proxy from being turned into an SSRF hop into the ka
-/// process's own machine.
+/// process's own machine. Registered control-plane ports on loopback are
+/// ALWAYS refused, even when `127.0.0.1`/`localhost` is allowlisted.
 pub fn resolve_pinned(filter: &DomainFilter, host: &str, port: u16) -> Result<SocketAddr, String> {
     let trimmed = host.trim();
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        check_control_port(host, ip, port)?;
         check_resolved_ip(filter, host, ip)?;
         return Ok(SocketAddr::new(ip, port));
     }
@@ -292,6 +322,7 @@ pub fn resolve_pinned(filter: &DomainFilter, host: &str, port: u16) -> Result<So
         .map_err(|e| format!("sandbox proxy: cannot resolve {host}: {e}"))?
         .next()
         .ok_or_else(|| format!("sandbox proxy: {host} resolved to no addresses"))?;
+    check_control_port(host, first.ip(), port)?;
     check_resolved_ip(filter, host, first.ip())?;
     Ok(first)
 }
@@ -1329,6 +1360,7 @@ pub(crate) mod tests {
                 allow: vec!["example.com".into()],
                 deny: Vec::new(),
             },
+            protect_git_internals: true,
         };
         let env = proxy_env(&restricted)
             .unwrap()

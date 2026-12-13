@@ -1415,6 +1415,7 @@ async fn run(
             ctx.events.clone(),
             fast_role,
         );
+        router = router.with_egress_tainted(ctx.voice.egress_tainted_slot());
         if code_cfg.interactive_asks == Some(true) {
             router = router.with_ask_bridge(ctx.voice.code_ask_sender());
         }

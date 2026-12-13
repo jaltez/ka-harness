@@ -52,6 +52,12 @@ pub struct VoiceState {
     /// Per-call expansion grants awaiting the executor (call id →
     /// grants), set by a "this run" allow at admit time.
     pub sandbox_pending: HashMap<String, ka_sandbox::Grants>,
+    /// Session-scoped taint flag: set whenever any tool output triggers
+    /// secret redaction or a `Clearance::Read` tool reads an
+    /// outside-workspace or `protected::read_reason` path. While set,
+    /// outbound web hands (`web_fetch`, `web_search`) escalate to an
+    /// unbypassable ask even under `Mode::Allow` or allow rules.
+    pub egress_tainted: bool,
 }
 
 /// Spend/context guard runtime state: thresholds from config, the
@@ -523,6 +529,9 @@ pub struct Voice {
     /// (spawn/strand record/inventory) are the engine's to run once the
     /// turn settles. Drained by the engine after each turn.
     pending_features: parking_lot::Mutex<Vec<Command>>,
+    /// Shared mirror of `state.egress_tainted` so routed `code` scripts
+    /// observe and propagate session taint immediately.
+    egress_tainted_slot: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Voice {
@@ -650,7 +659,37 @@ impl Voice {
             cli_mcp_servers: Vec::new(),
             git_snapshots: None,
             pending_features: parking_lot::Mutex::new(Vec::new()),
+            egress_tainted_slot: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Whether outbound web egress is currently tainted for this session.
+    pub fn is_egress_tainted(&self) -> bool {
+        self.state.egress_tainted
+            || self
+                .egress_tainted_slot
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Mark this session's egress as tainted (secret touched or sensitive /
+    /// outside-workspace read occurred).
+    fn mark_egress_tainted(&mut self) {
+        self.state.egress_tainted = true;
+        self.egress_tainted_slot
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Clear session egress taint (called on fresh session / full rewind).
+    pub fn clear_egress_taint(&mut self) {
+        self.state.egress_tainted = false;
+        self.egress_tainted_slot
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Shared atomic mirror of session egress taint for `CodeRouter`.
+    #[cfg(feature = "code")]
+    pub(crate) fn egress_tainted_slot(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.egress_tainted_slot.clone()
     }
 
     /// Reference to the voice's resolved model catalog (embedded + overlays +
@@ -970,6 +1009,7 @@ impl Voice {
             cli_mcp_servers: Vec::new(),
             git_snapshots: None,
             pending_features: parking_lot::Mutex::new(Vec::new()),
+            egress_tainted_slot: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -1567,6 +1607,7 @@ impl Voice {
     pub fn clear_digest(&mut self) {
         self.digest = None;
         self.last_digest = None;
+        self.clear_egress_taint();
     }
 
     /// Consume a promotion the engine must apply (model switch with
@@ -2248,11 +2289,12 @@ impl Voice {
     }
 
     /// Load resumed history + digest (engine bootstrap). Also resets the
-    /// once-per-strand promotion latch.
+    /// once-per-strand promotion latch and session egress taint.
     pub fn load_history(&mut self, history: Vec<TurnMessage>, digest: Option<String>) {
         self.history = history;
         self.digest = digest;
         self.promoted = false;
+        self.clear_egress_taint();
     }
 
     /// Set the active model selector + ratio (engine forwards each turn
@@ -4498,7 +4540,9 @@ impl Voice {
                                 &edited, &web_guard,
                             )
                             .await;
-                            flushed.lock().insert(idx, (res.1.clone(), res.2.clone()));
+                            flushed
+                                .lock()
+                                .insert(idx, (res.1.clone(), res.2.clone(), res.3));
                             results.push(res);
                         }
                         results
@@ -4555,7 +4599,10 @@ impl Voice {
                         }
                         joined = in_flight.join_next() => match joined {
                             Some(Ok(results)) => {
-                                for (idx, output, steer) in results {
+                                for (idx, output, steer, secret_touched) in results {
+                                    if secret_touched {
+                                        self.mark_egress_tainted();
+                                    }
                                     slots[idx] = Some(output);
                                     // post-tool steering: note now, mode via
                                     // the shared seam below
@@ -4584,7 +4631,10 @@ impl Voice {
                                 if let Some(idxs) = task_idx.remove(&e.id()) {
                                     for idx in idxs {
                                         let harvested = flushed.lock().remove(&idx);
-                                        if let Some((output, steer)) = harvested {
+                                        if let Some((output, steer, secret_touched)) = harvested {
+                                            if secret_touched {
+                                                self.mark_egress_tainted();
+                                            }
                                             slots[idx] = Some(output);
                                             // the completed sibling's
                                             // post-tool steering still
@@ -5283,6 +5333,19 @@ impl Voice {
         if let Some(g) = pending {
             self.state.sandbox_pending.insert(call.id.clone(), g);
         }
+        // Taint-aware egress: any admitted read of a sensitive read path
+        // or a path outside the workspace taints the session so subsequent
+        // (including same-batch) outbound web calls require confirmation.
+        if clearance == Clearance::Read {
+            for target in read_target_args(&call.tool, &call.arguments) {
+                if crate::hands::protected::read_reason(&self.hand_ctx.cwd, &target).is_some()
+                    || is_outside_workspace(&self.hand_ctx.cwd, &target)
+                {
+                    self.mark_egress_tainted();
+                    break;
+                }
+            }
+        }
         Ok(hand)
     }
 
@@ -5526,11 +5589,15 @@ impl Voice {
     }
 
     /// The unbypassable reason a hook pre-approve must NOT skip:
-    /// hardstops for exec calls, protected paths for writes.
+    /// tainted outbound web egress, hardstops for exec calls, protected
+    /// paths for writes, and sensitive read paths for reads.
     /// (Deny-class gate verdicts — deny rules, plan-mode writes
     /// outside .ka/plans/ — are caught at the call site by running
     /// the normal gate first; see admit_call.)
     fn unbypassable_reason(&self, call: &ToolCall, clearance: Clearance) -> Option<String> {
+        if self.is_egress_tainted() && is_outbound_web_tool(&call.tool) {
+            return Some("tainted egress — session read sensitive/secret material".to_string());
+        }
         match clearance {
             Clearance::Exec => {
                 let command = command_of(call);
@@ -5547,7 +5614,16 @@ impl Voice {
                 }
                 None
             }
-            _ => None,
+            Clearance::Read => {
+                for target in read_target_args(&call.tool, &call.arguments) {
+                    if let Some(reason) =
+                        crate::hands::protected::read_reason(&self.hand_ctx.cwd, &target)
+                    {
+                        return Some(reason.to_string());
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -5581,6 +5657,18 @@ impl Voice {
     }
 
     fn gate(&self, clearance: Clearance, call: &ToolCall) -> Gate {
+        // Taint-aware egress escalation (DefCon 2026 class): once the
+        // session has touched secret material or read a sensitive /
+        // outside-workspace path, outbound web calls must always ask
+        // before any allow-rule, session always-allow, or Mode::Allow.
+        if self.is_egress_tainted() && is_outbound_web_tool(&call.tool) {
+            let target = outbound_web_target(call);
+            let question = format!(
+                "TAINTED EGRESS — session read sensitive/secret material; \
+                 allow outbound web request to {target}?"
+            );
+            return self.ask_gate(question, false);
+        }
         // protected paths are hardstop-class: checked before rules so no
         // allow-rule or session always-allow can bypass them, and before
         // mode logic so free mode or readonly plans-dir cannot wave them
@@ -5596,6 +5684,22 @@ impl Voice {
                         };
                     }
                     let question = format!("PROTECTED — {reason}: `{target}`. Proceed anyway?");
+                    return self.ask_gate(question, false);
+                }
+            }
+        }
+        // Sensitive read paths (`/proc/self/environ`, private keys,
+        // credential stores) are equally unbypassable: checked before
+        // rules, session always-allow, and allowed_tools so blanket
+        // `--tools read` or `[[rules]] tool = "read" verdict = "allow"`
+        // can never silently exfiltrate secrets.
+        if clearance == Clearance::Read {
+            for target in read_target_args(&call.tool, &call.arguments) {
+                if let Some(reason) =
+                    crate::hands::protected::read_reason(&self.hand_ctx.cwd, &target)
+                {
+                    let question =
+                        format!("PROTECTED READ — {reason}: `{target}`. Proceed anyway?");
                     return self.ask_gate(question, false);
                 }
             }
@@ -5838,12 +5942,12 @@ async fn execute_approved(
     call: &ToolCall,
     ctx: &HandContext,
     events: &mpsc::Sender<Event>,
-) -> (ToolOutput, Option<crate::fshooks::Steering>) {
+) -> (ToolOutput, Option<crate::fshooks::Steering>, bool) {
     // bash runs long: pump live preview emissions while the child
     // works. Partials are new-since-last-emission output on the same
     // call id (is_error=false, spill=None, redacted, hard-capped);
     // the final CallOutput emission is untouched.
-    let mut output = if call.tool == "bash" {
+    let (mut output, mut secret_touched) = if call.tool == "bash" {
         let tool = call.tool.clone();
         let id = call.id.clone();
         let events = events.clone();
@@ -5862,10 +5966,10 @@ async fn execute_approved(
             });
         };
         crate::hands::BashHand::default()
-            .execute_streaming(&call.arguments, ctx, &progress)
+            .execute_streaming_checked(&call.arguments, ctx, &progress)
             .await
     } else {
-        hand.execute(&call.arguments, ctx).await
+        (hand.execute(&call.arguments, ctx).await, false)
     };
     let mut steering = None;
     // post_tool_use hooks: exit 2 flags the result as an error; clean
@@ -5900,15 +6004,19 @@ async fn execute_approved(
         }
     }
     // one-way secret redaction before anything reaches the model
-    output.content = crate::hands::secrets::redact(&output.content);
-    (output, steering)
+    let (redacted, changed) = crate::hands::secrets::redact_checked(&output.content);
+    if changed {
+        secret_touched = true;
+    }
+    output.content = redacted;
+    (output, steering, secret_touched)
 }
 
 /// Flushed-results map: same-path group members push their
-/// (output, steering) here as they complete so a later panic in the
-/// chain cannot erase already-landed results.
+/// (output, steering, secret_touched) here as they complete so a later
+/// panic in the chain cannot erase already-landed results.
 type FlushedResults = std::sync::Arc<
-    parking_lot::Mutex<HashMap<usize, (ToolOutput, Option<crate::fshooks::Steering>)>>,
+    parking_lot::Mutex<HashMap<usize, (ToolOutput, Option<crate::fshooks::Steering>, bool)>>,
 >;
 
 /// A fresh flushed-results map for one batch.
@@ -5919,7 +6027,7 @@ fn flushed_map() -> FlushedResults {
 /// One admitted call's execution tail — the shared body of the batch
 /// executor, used identically by concurrent singleton tasks and
 /// chained same-path groups: hand execution, edit/write enrichment,
-/// todo/event surfacing. Returns (call index, output, steering).
+/// todo/event surfacing. Returns (call index, output, steering, secret_touched).
 #[allow(clippy::too_many_arguments)]
 async fn run_admitted_call(
     idx: usize,
@@ -5933,8 +6041,9 @@ async fn run_admitted_call(
     verify: &crate::config::Verify,
     edited: &std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
     web_guard: &WebGuard,
-) -> (usize, ToolOutput, Option<crate::fshooks::Steering>) {
-    let (mut output, steer) = execute_approved(&hand, hooks, &call, ctx, events).await;
+) -> (usize, ToolOutput, Option<crate::fshooks::Steering>, bool) {
+    let (mut output, steer, secret_touched) =
+        execute_approved(&hand, hooks, &call, ctx, events).await;
     // PERM-08: prompt-injection scan on web results — heuristic
     // always on, classifier per [guards] injection_check
     if (call.tool == "web_fetch" || call.tool == "web_search") && !output.is_error {
@@ -5993,7 +6102,7 @@ async fn run_admitted_call(
         })
         .await
         .ok();
-    (idx, output, steer)
+    (idx, output, steer, secret_touched)
 }
 
 /// Append LSP diagnostics to a successful edit/write result. The file
@@ -7186,6 +7295,69 @@ pub(crate) fn write_target_args(tool: &str, arguments: &serde_json::Value) -> Ve
     } else {
         vec![primary]
     }
+}
+
+/// Return explicit filesystem target paths for `Clearance::Read` tools
+/// (`read`, `grep`, `glob`, and LSP read tools when targeting a path).
+pub(crate) fn read_target_args(tool: &str, arguments: &serde_json::Value) -> Vec<String> {
+    match tool {
+        "read" | "grep" | "glob" => arguments
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default(),
+        "symbols" | "definition" | "references" | "diagnostics" => arguments
+            .get("file")
+            .or_else(|| arguments.get("path"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+/// True iff `raw` (resolved against `cwd`, expanding `~` and following
+/// symlinks) lands outside `cwd`.
+pub(crate) fn is_outside_workspace(cwd: &std::path::Path, raw: &str) -> bool {
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var("HOME")
+            .map(|h| std::path::Path::new(&h).join(rest))
+            .unwrap_or_else(|_| std::path::PathBuf::from(raw))
+    } else if raw == "~" {
+        std::env::var("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from(raw))
+    } else {
+        std::path::PathBuf::from(raw)
+    };
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    };
+    let resolved = crate::hands::protected::canonicalize_deepest(&abs);
+    let canon_cwd = crate::hands::protected::canonicalize_deepest(cwd);
+    !resolved.starts_with(&canon_cwd)
+}
+
+/// True iff `tool` is an outbound web hand subject to taint-aware egress
+/// escalation.
+pub(crate) fn is_outbound_web_tool(tool: &str) -> bool {
+    matches!(tool, "web_fetch" | "web_search")
+}
+
+/// Target label for an outbound web hand ask prompt (`url` for `web_fetch`,
+/// `query` for `web_search`).
+pub(crate) fn outbound_web_target(call: &ToolCall) -> String {
+    call.arguments
+        .get("url")
+        .or_else(|| call.arguments.get("query"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| call.primary_arg())
 }
 
 /// Loop-guard / sandbox-ask key for one call. Bash's free-text

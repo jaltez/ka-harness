@@ -42,6 +42,14 @@ enum Part {
 /// link the write would follow (a link into `~/.ssh` or `.git/hooks`
 /// must stay protected whether or not its target exists).
 pub(crate) fn canonicalize_deepest(path: &Path) -> PathBuf {
+    canonicalize_walk(path).0
+}
+
+/// Same component-by-component symlink resolution as [`canonicalize_deepest`],
+/// additionally reporting whether any symlink dereference or the final path
+/// traversed a sensitive `/proc` entry (e.g. `/proc/self/fd/3` before the fd
+/// symlink dereferences to its underlying file).
+fn canonicalize_walk(path: &Path) -> (PathBuf, bool) {
     /// Same ceiling as Linux's `ELOOP`; past it we stop following and
     /// keep the literal remainder (a cycle cannot be resolved).
     const MAX_SYMLINK_HOPS: u32 = 40;
@@ -61,6 +69,7 @@ pub(crate) fn canonicalize_deepest(path: &Path) -> PathBuf {
     todo.reverse();
     let mut out = PathBuf::new();
     let mut hops = 0u32;
+    let mut hit_sensitive_proc = false;
     while let Some(part) = todo.pop() {
         match part {
             Part::Root => out.push(std::path::MAIN_SEPARATOR.to_string()),
@@ -75,6 +84,9 @@ pub(crate) fn canonicalize_deepest(path: &Path) -> PathBuf {
                     .unwrap_or(false);
                 if !is_link || hops >= MAX_SYMLINK_HOPS {
                     continue;
+                }
+                if is_sensitive_proc_path(&norm_lower(&out)) {
+                    hit_sensitive_proc = true;
                 }
                 let Ok(target) = std::fs::read_link(&out) else {
                     continue;
@@ -92,7 +104,52 @@ pub(crate) fn canonicalize_deepest(path: &Path) -> PathBuf {
             }
         }
     }
-    out
+    if is_sensitive_proc_path(&norm_lower(&out)) {
+        hit_sensitive_proc = true;
+    }
+    (out, hit_sensitive_proc)
+}
+
+/// True iff `lower` (already normalized with `/` separators and ASCII
+/// lowercased) targets a sensitive Linux `/proc` process inspection entry:
+/// `/proc/self/{environ,cmdline,maps,mem,fd,fd/*}`, the numeric-PID and
+/// `thread-self` / `task/<tid>` equivalents, or `/proc/{self,<pid>}` itself
+/// (which a directory search like `grep` would traverse into `environ`).
+fn is_sensitive_proc_path(lower: &str) -> bool {
+    let Some(rest) = lower.strip_prefix("/proc/") else {
+        return false;
+    };
+    let mut parts = rest.split('/').filter(|s| !s.is_empty());
+    let Some(scope) = parts.next() else {
+        return false;
+    };
+    let is_proc_scope = scope == "self"
+        || scope == "thread-self"
+        || (!scope.is_empty() && scope.bytes().all(|b| b.is_ascii_digit()));
+    if !is_proc_scope {
+        return false;
+    }
+    let Some(mut leaf) = parts.next() else {
+        // Exact `/proc/self` or `/proc/<pid>` directory (grep/glob would walk environ).
+        return true;
+    };
+    if leaf == "task" {
+        let Some(tid) = parts.next() else {
+            return true;
+        };
+        if tid.is_empty() || !tid.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Some(next) = parts.next() else {
+            return true;
+        };
+        leaf = next;
+    }
+    match leaf {
+        "environ" | "cmdline" | "maps" | "mem" => parts.next().is_none(),
+        "fd" => true,
+        _ => false,
+    }
 }
 
 fn norm_lower(path: &Path) -> String {
@@ -265,6 +322,128 @@ pub fn reason(cwd: &Path, raw: &str) -> Option<&'static str> {
     None
 }
 
+/// Why a read of `raw` (as passed to read/grep/glob, resolved against
+/// `cwd`) is sensitive and must never silently bypass confirmation via
+/// blanket allow rules or `Mode::Allow` (DefCon 2026 / CVE-2026-45786
+/// class: `/proc/self/environ` and local secret/key stores).
+/// `None` = ordinary path.
+pub fn read_reason(cwd: &Path, raw: &str) -> Option<&'static str> {
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        std::env::var("HOME")
+            .map(|h| Path::new(&h).join(rest))
+            .unwrap_or_else(|_| PathBuf::from(raw))
+    } else if raw == "~" {
+        std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(raw))
+    } else {
+        PathBuf::from(raw)
+    };
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    };
+    let lexical = normalize(&abs);
+    if is_sensitive_proc_path(&norm_lower(&lexical)) {
+        return Some("Linux process environment/memory (/proc)");
+    }
+    let (path, hit_sensitive_proc) = canonicalize_walk(&abs);
+    if hit_sensitive_proc {
+        return Some("Linux process environment/memory (/proc)");
+    }
+
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| canonicalize_deepest(&PathBuf::from(h)))
+        .unwrap_or_default();
+
+    if !home.as_os_str().is_empty() {
+        let home_target = |rel: &str| canonicalize_deepest(&home.join(rel));
+        // Private SSH keys and authorized_keys — explicitly allow reading
+        // public keys (`*.pub`).
+        let ssh_dir = home_target(".ssh");
+        if path_starts_with_dir_ci(&path, &ssh_dir) {
+            if path_eq_ci(&path, &ssh_dir) {
+                return Some("SSH directory contains private keys");
+            }
+            if let Some(name) = path.file_name().and_then(|f| f.to_str()) {
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".pub") {
+                    return None;
+                }
+                if lower.starts_with("id_")
+                    || lower.ends_with("_rsa")
+                    || lower.ends_with("_ed25519")
+                    || lower.ends_with("_ecdsa")
+                    || lower.ends_with("_dsa")
+                    || lower == "authorized_keys"
+                    || lower.ends_with(".pem")
+                    || lower.ends_with(".key")
+                {
+                    return Some("private SSH key or authorized_keys");
+                }
+            }
+        }
+        // GPG private key store
+        if path_starts_with_dir_ci(&path, &home_target(".gnupg/private-keys-v1.d")) {
+            return Some("GPG private keys");
+        }
+        // Cloud, container, registry, and package-manager credentials
+        if path_eq_ci(&path, &home_target(".aws/credentials")) {
+            return Some("AWS credentials");
+        }
+        if path_eq_ci(&path, &home_target(".netrc")) {
+            return Some("netrc credentials");
+        }
+        if path_eq_ci(&path, &home_target(".docker/config.json")) {
+            return Some("Docker registry credentials");
+        }
+        if path_eq_ci(&path, &home_target(".kube/config")) {
+            return Some("Kubernetes credentials");
+        }
+        if path_eq_ci(&path, &home_target(".npmrc")) {
+            return Some("npm credentials");
+        }
+        if path_eq_ci(&path, &home_target(".pypirc")) {
+            return Some("PyPI credentials");
+        }
+        if path_eq_ci(&path, &home_target(".cargo/credentials"))
+            || path_eq_ci(&path, &home_target(".cargo/credentials.toml"))
+        {
+            return Some("Cargo registry credentials");
+        }
+    }
+
+    // Env-overridden credential locations (GNUPGHOME, CARGO_HOME,
+    // DOCKER_CONFIG, AWS_SHARED_CREDENTIALS_FILE).
+    if let Some(gnupg) = env_dir("GNUPGHOME") {
+        if path_starts_with_dir_ci(&path, &gnupg.join("private-keys-v1.d")) {
+            return Some("GPG private keys");
+        }
+    }
+    if let Some(cargo_home) = env_dir("CARGO_HOME") {
+        if path_eq_ci(&path, &cargo_home.join("credentials"))
+            || path_eq_ci(&path, &cargo_home.join("credentials.toml"))
+        {
+            return Some("Cargo registry credentials");
+        }
+    }
+    if let Some(docker_cfg) = env_dir("DOCKER_CONFIG") {
+        if path_eq_ci(&path, &docker_cfg.join("config.json")) {
+            return Some("Docker registry credentials");
+        }
+    }
+    if let Some(aws_creds) = env_dir("AWS_SHARED_CREDENTIALS_FILE") {
+        if path_eq_ci(&path, &aws_creds) {
+            return Some("AWS credentials");
+        }
+    }
+
+    None
+}
+
 /// Whether a bash redirection token targets a protected path. Works on
 /// the raw token (op prefix stripped by the caller's context is fine):
 /// distinctive substrings after `~` expansion (ASCII case-insensitive).
@@ -398,5 +577,74 @@ mod tests {
             "link/../.bashrc resolves to ~/.bashrc, not <cwd>/.bashrc"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_reason_protects_proc_and_credentials_but_allows_pub_keys() {
+        let cwd = Path::new("/w/proj");
+        let blocked = [
+            "/proc/self/environ",
+            "/proc/12345/environ",
+            "/proc/self/cmdline",
+            "/proc/self/maps",
+            "/proc/self/mem",
+            "/proc/self/fd/0",
+            "/proc/self/fd/3",
+            "~/.ssh/id_ed25519",
+            "~/.ssh/id_rsa",
+            "~/.ssh/deploy_rsa",
+            "~/.ssh/work_ed25519",
+            "~/.ssh/authorized_keys",
+            "~/.gnupg/private-keys-v1.d/deadbeef.key",
+            "~/.aws/credentials",
+            "~/.netrc",
+            "~/.docker/config.json",
+            "~/.kube/config",
+            "~/.npmrc",
+            "~/.pypirc",
+            "~/.cargo/credentials",
+            "~/.cargo/credentials.toml",
+        ];
+        for path in blocked {
+            assert!(
+                read_reason(cwd, path).is_some(),
+                "sensitive read path must be protected: {path}"
+            );
+        }
+
+        let allowed = [
+            "~/.ssh/id_ed25519.pub",
+            "~/.ssh/id_rsa.pub",
+            "~/.ssh/deploy_rsa.pub",
+            "~/.ssh/config",
+            "src/main.rs",
+            "Cargo.toml",
+        ];
+        for path in allowed {
+            assert_eq!(
+                read_reason(cwd, path),
+                None,
+                "non-secret path must not be blocked: {path}"
+            );
+        }
+
+        // Symlink inside workspace into /proc/self/environ or /proc/self/fd/0
+        #[cfg(unix)]
+        {
+            let base = std::env::temp_dir().join(format!("ka-read-canon-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            std::os::unix::fs::symlink("/proc/self/environ", base.join("envlink")).unwrap();
+            assert!(
+                read_reason(&base, "envlink").is_some(),
+                "symlink to /proc/self/environ must stay protected"
+            );
+            std::os::unix::fs::symlink("/proc/self/fd/0", base.join("fdlink")).unwrap();
+            assert!(
+                read_reason(&base, "fdlink").is_some(),
+                "symlink to /proc/self/fd/0 must stay protected"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

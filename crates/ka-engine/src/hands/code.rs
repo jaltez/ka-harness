@@ -43,6 +43,7 @@
 //! intentionally not re-implemented here.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ka_protocol::{Event, Mode};
@@ -109,6 +110,8 @@ pub struct CodeRouter {
     /// `post_tool_use`): the same veto and feedback a model-issued
     /// call gets.
     hooks: Arc<Vec<Hook>>,
+    /// Session-scoped egress taint flag shared with the parent `Voice`.
+    egress_tainted: Arc<AtomicBool>,
 }
 
 /// One gate verdict for a routed call.
@@ -120,6 +123,9 @@ enum Decision {
     /// surfaces as a note and resolves to a denial string.
     Ask {
         question: String,
+        /// Hardstop / protected path / tainted egress asks cannot be
+        /// downgraded by a `pre_tool_use` hook pre-approve.
+        unbypassable: bool,
     },
 }
 
@@ -154,6 +160,7 @@ impl CodeRouter {
             events,
             ask_bridge: None,
             fast_role,
+            egress_tainted: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -164,6 +171,13 @@ impl CodeRouter {
         tx: tokio::sync::mpsc::Sender<crate::voice::CodeAskRequest>,
     ) -> Self {
         self.ask_bridge = Some(tx);
+        self
+    }
+
+    /// Share the parent voice's session-scoped egress taint flag so script
+    /// reads and outbound web calls observe the same taint boundary.
+    pub(crate) fn with_egress_tainted(mut self, slot: Arc<AtomicBool>) -> Self {
+        self.egress_tainted = slot;
         self
     }
 
@@ -346,16 +360,41 @@ impl CodeRouter {
                 }
             }
         }
+        let clearance = hand.clearance_for(&args);
         let verdict = if hook_allowed {
             match self.gate(&*hand, name, &args, hctx) {
-                Decision::Ask { .. } => Decision::Allow,
+                Decision::Ask {
+                    unbypassable: false,
+                    ..
+                } => Decision::Allow,
                 other => other,
             }
         } else {
             self.gate(&*hand, name, &args, hctx)
         };
+        let record_read_taint = || {
+            if clearance == Clearance::Read {
+                for target in crate::voice::read_target_args(name, &args) {
+                    if super::protected::read_reason(&hctx.cwd, &target).is_some()
+                        || crate::voice::is_outside_workspace(&hctx.cwd, &target)
+                    {
+                        self.egress_tainted.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        };
+        let finish_output = |mut output: ToolOutput| -> ToolOutput {
+            let (redacted, changed) = super::secrets::redact_checked(&output.content);
+            if changed {
+                self.egress_tainted.store(true, Ordering::Release);
+            }
+            output.content = redacted;
+            output
+        };
         match verdict {
             Decision::Allow => {
+                record_read_taint();
                 let mut output = hand.execute(&args, hctx).await;
                 // post_tool_use hooks: exit 2 flags the result as an
                 // error, clean stdout may append feedback — the same
@@ -377,10 +416,10 @@ impl CodeRouter {
                         }
                     }
                 }
-                output
+                finish_output(output)
             }
             Decision::Deny(reason) => ToolOutput::err(format!("denied: {reason}")),
-            Decision::Ask { question } => {
+            Decision::Ask { question, .. } => {
                 // Interactive ask-bubbling when wired to a live surface:
                 // suspend the script's promise while the user answers Allow/Deny.
                 if let Some(tx) = &self.ask_bridge {
@@ -394,6 +433,7 @@ impl CodeRouter {
                         .is_ok()
                     {
                         if let Ok(true) = reply_rx.await {
+                            record_read_taint();
                             let mut output = hand.execute(&args, hctx).await;
                             if hooks_on {
                                 match self.hooks(HookEvent::PostToolUse, name, &args, hctx).await {
@@ -412,7 +452,7 @@ impl CodeRouter {
                                     }
                                 }
                             }
-                            return output;
+                            return finish_output(output);
                         }
                         return ToolOutput::err(format!("denied by user: {question}"));
                     }
@@ -469,16 +509,36 @@ impl CodeRouter {
         };
         let primary = call.primary_arg();
         let clearance = hand.clearance_for(args);
+        // Taint-aware egress escalation: once sensitive/secret material
+        // has been read in this session, outbound web calls must always
+        // ask before allow-rules or Mode::Allow.
+        if self.egress_tainted.load(Ordering::Acquire) && crate::voice::is_outbound_web_tool(name) {
+            let target = crate::voice::outbound_web_target(&call);
+            return self.ask_unbypassable(format!(
+                "TAINTED EGRESS — session read sensitive/secret material; \
+                 allow outbound web request to {target}?"
+            ));
+        }
         // protected paths outrank every posture below, including
         // readonly mode (which must not wave protected paths through
         // via symlinks or traversal).
         if clearance == Clearance::Write {
             for target in crate::voice::write_target_args(name, args) {
                 if let Some(reason) = super::protected::reason(&hctx.cwd, &target) {
-                    return self.ask(
-                        format!("PROTECTED — {reason}: `{target}`. Proceed anyway?"),
-                        false,
-                    );
+                    return self.ask_unbypassable(format!(
+                        "PROTECTED — {reason}: `{target}`. Proceed anyway?"
+                    ));
+                }
+            }
+        }
+        // Sensitive read paths (`/proc/self/environ`, private keys,
+        // credential stores) cannot be bypassed by QuickJS scripts either.
+        if clearance == Clearance::Read {
+            for target in crate::voice::read_target_args(name, args) {
+                if let Some(reason) = super::protected::read_reason(&hctx.cwd, &target) {
+                    return self.ask_unbypassable(format!(
+                        "PROTECTED READ — {reason}: `{target}`. Proceed anyway?"
+                    ));
                 }
             }
         }
@@ -560,10 +620,10 @@ impl CodeRouter {
                 if let Some(stop) = super::bashp::hardstop(command, &analysis) {
                     // hardstops keep asking in every posture — and a
                     // script can never answer one
-                    return self.ask(
-                        format!("HARDSTOP — {}: `{command}`. Proceed anyway?", stop.reason),
-                        false,
-                    );
+                    return self.ask_unbypassable(format!(
+                        "HARDSTOP — {}: `{command}`. Proceed anyway?",
+                        stop.reason
+                    ));
                 }
                 if name == "bash" && super::bashp::all_readonly(&analysis) {
                     return Decision::Allow;
@@ -593,7 +653,20 @@ impl CodeRouter {
         if *self.mode.read() == Mode::DontAsk {
             return Decision::Deny(format!("dontAsk mode denies: {question}"));
         }
-        Decision::Ask { question }
+        Decision::Ask {
+            question,
+            unbypassable: false,
+        }
+    }
+
+    fn ask_unbypassable(&self, question: String) -> Decision {
+        if *self.mode.read() == Mode::DontAsk {
+            return Decision::Deny(format!("dontAsk mode denies: {question}"));
+        }
+        Decision::Ask {
+            question,
+            unbypassable: true,
+        }
     }
 
     /// `ka.models.classify`: one capped fast-role completion mapping

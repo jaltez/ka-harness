@@ -97,6 +97,14 @@ pub fn redact(text: &str) -> String {
     redact_presorted(text, &SECRETS)
 }
 
+/// Redact known secrets in `text` and report whether any redaction
+/// occurred (`true` when the returned text differs from `text`).
+pub fn redact_checked(text: &str) -> (String, bool) {
+    let out = redact(text);
+    let changed = out != text;
+    (out, changed)
+}
+
 /// Redaction core against explicit pairs plus well-known secret
 /// patterns (testable without env mutation).
 pub fn redact_from(text: &str, pairs: &[(String, String)]) -> String {

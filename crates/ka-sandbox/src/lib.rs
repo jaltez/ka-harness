@@ -36,13 +36,82 @@
 //! closed.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 pub mod proxy;
 pub mod trampoline;
 
 pub use proxy::{DomainFilter, NetProxy, ProxyEnv, proxy_env};
 pub use trampoline::TRAMPOLINE_ARG;
+
+/// Process-global registry of loopback control-plane ports (e.g. `ka serve`)
+/// that sandboxed children must NEVER reach via the loopback egress proxy
+/// (CVE-2026-82533).
+static CONTROL_PORTS: LazyLock<Mutex<BTreeSet<u16>>> =
+    LazyLock::new(|| Mutex::new(BTreeSet::new()));
+
+/// Record a loopback control-plane port (e.g. `ka serve`'s bound TCP port) so
+/// the sandbox proxy unconditionally refuses HTTP/CONNECT requests to loopback
+/// on this port, even if `127.0.0.1` or `localhost` is allowlisted.
+pub fn register_control_port(port: u16) {
+    if port == 0 {
+        return;
+    }
+    if let Ok(mut set) = CONTROL_PORTS.lock() {
+        set.insert(port);
+    }
+}
+
+/// True iff `port` is a registered control-plane port in this process or via
+/// the inherited `KA_CONTROL_PORTS` comma-separated environment variable.
+pub fn is_control_port(port: u16) -> bool {
+    if port == 0 {
+        return false;
+    }
+    if let Ok(set) = CONTROL_PORTS.lock() {
+        if set.contains(&port) {
+            return true;
+        }
+    }
+    if let Ok(val) = std::env::var("KA_CONTROL_PORTS") {
+        for item in val.split(',') {
+            if item.trim().parse::<u16>().ok() == Some(port) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Comma-separated `KA_CONTROL_PORTS` value merging the in-process registry
+/// and any inherited `KA_CONTROL_PORTS` env entries. `None` when empty.
+pub fn control_ports_env() -> Option<String> {
+    let mut ports = BTreeSet::new();
+    if let Ok(set) = CONTROL_PORTS.lock() {
+        ports.extend(set.iter().copied());
+    }
+    if let Ok(val) = std::env::var("KA_CONTROL_PORTS") {
+        for item in val.split(',') {
+            if let Ok(p) = item.trim().parse::<u16>() {
+                if p != 0 {
+                    ports.insert(p);
+                }
+            }
+        }
+    }
+    if ports.is_empty() {
+        return None;
+    }
+    Some(
+        ports
+            .into_iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
 
 /// Sandbox mode (`[sandbox] mode`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,18 +164,24 @@ pub enum Policy {
         /// loopback proxy is the network path and children get proxy
         /// environment injected.
         net: NetDomains,
+        /// Protect `<workspace>/.git/hooks` and `<workspace>/.git/config`
+        /// with read-only overlays inside bwrap so sandboxed children
+        /// cannot plant malicious hooks or rewrite git remotes/config
+        /// inside a writable workspace (default `true`).
+        protect_git_internals: bool,
     },
 }
 
 impl Policy {
     /// The stock `fs` policy for an allowlist (no network, no env,
-    /// no domain restriction).
+    /// no domain restriction, git internals protected).
     pub fn fs(allow_write: Vec<PathBuf>) -> Self {
         Policy::Fs {
             allow_write,
             allow_net: false,
             pass_env: Vec::new(),
             net: NetDomains::default(),
+            protect_git_internals: true,
         }
     }
 
@@ -377,6 +452,7 @@ pub fn missing_grants(
         allow_net,
         pass_env,
         net,
+        ..
     } = policy
     else {
         return Grants::default();
@@ -472,6 +548,7 @@ pub fn apply_grants(policy: &Policy, grants: &Grants) -> Policy {
             allow_net,
             pass_env,
             net,
+            protect_git_internals,
         } => {
             let mut allow = allow_write.clone();
             for p in &grants.write_paths {
@@ -490,6 +567,7 @@ pub fn apply_grants(policy: &Policy, grants: &Grants) -> Policy {
                 allow_net: *allow_net || grants.network,
                 pass_env: env,
                 net: net.clone(),
+                protect_git_internals: *protect_git_internals,
             }
         }
     }
@@ -513,6 +591,9 @@ pub struct SandboxConfig {
     pub net_allow_domains: Vec<String>,
     /// PERM-03: denied domains (they win over `net_allow_domains`).
     pub net_deny_domains: Vec<String>,
+    /// Protect `<workspace>/.git/hooks` and `<workspace>/.git/config`
+    /// with read-only overlays inside the sandbox (`None` = `true`).
+    pub protect_git_internals: Option<bool>,
 }
 
 /// The writable-directory allowlist for `cwd`.
@@ -565,6 +646,7 @@ pub fn policy_from_config(cfg: &SandboxConfig, cwd: &Path) -> Result<Policy, Str
                     allow: cfg.net_allow_domains.clone(),
                     deny: cfg.net_deny_domains.clone(),
                 },
+                protect_git_internals: cfg.protect_git_internals.unwrap_or(true),
             })
         }
         other => Err(format!(
@@ -732,6 +814,133 @@ struct TrampolinePolicy {
     env_pairs: Vec<(String, String)>,
 }
 
+/// Build the `bwrap` argv for a resolved `Fs` policy. Shared by
+/// [`wrap_command`] and [`bwrap_argv`] so tests can verify mount ordering
+/// (including `.git/hooks` and `.git/config` read-only overlays) on every
+/// host regardless of whether `bwrap` is installed.
+#[allow(clippy::too_many_arguments)]
+fn build_bwrap_argv(
+    resolved: &[PathBuf],
+    allow_net: bool,
+    pass_env: &[String],
+    extra_env: &[(String, String)],
+    restricted: bool,
+    protect_git_internals: bool,
+    cwd: &Path,
+    command: &str,
+) -> Vec<String> {
+    let mut argv = vec![
+        "bwrap".into(),
+        "--unshare-all".into(),
+        "--die-with-parent".into(),
+        "--new-session".into(),
+        "--ro-bind".into(),
+        "/".into(),
+        "/".into(),
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+    ];
+    if allow_net || restricted {
+        // ordered after --unshare-all: re-share the network stack — for the
+        // expansion grant (full net) or so the domain-restricted child can
+        // reach the loopback proxy at all
+        argv.push("--share-net".into());
+    }
+    for dir in resolved {
+        argv.push("--bind".into());
+        argv.push(dir.to_string_lossy().into_owned());
+        argv.push(dir.to_string_lossy().into_owned());
+    }
+    if protect_git_internals {
+        // Overlay-bind existing `.git/hooks` and `.git/config` read-only
+        // AFTER the writable `--bind` mounts so sandboxed bash children
+        // cannot plant malicious hooks or rewrite git config inside a
+        // writable workspace. Missing paths are silently skipped.
+        let mut seen = BTreeSet::new();
+        let mut roots: Vec<PathBuf> = resolved.to_vec();
+        let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        if !roots.contains(&canon_cwd) {
+            roots.push(canon_cwd);
+        }
+        for root in &roots {
+            for rel in [".git/hooks", ".git/config"] {
+                let target = root.join(rel);
+                if target.exists() && seen.insert(target.clone()) {
+                    let s = target.to_string_lossy().into_owned();
+                    argv.push("--ro-bind".into());
+                    argv.push(s.clone());
+                    argv.push(s);
+                }
+            }
+        }
+    }
+    argv.push("--clearenv".into());
+    // --setenv values ride bwrap's own argv, so they are visible in
+    // /proc/<pid>/cmdline to anyone who can read it — never expand the
+    // pass-through with secret-bearing env names (the proxy URL and control
+    // port numbers are non-secret loopback metadata: fine)
+    for name in pass_env {
+        if let Ok(value) = std::env::var(name) {
+            argv.push("--setenv".into());
+            argv.push(name.clone());
+            argv.push(value);
+        }
+    }
+    // PERM-03 / CVE-2026-82533: proxy env + control port list survive --clearenv
+    for (name, value) in extra_env {
+        argv.push("--setenv".into());
+        argv.push(name.clone());
+        argv.push(value.clone());
+    }
+    argv.push("sh".into());
+    argv.push("-c".into());
+    argv.push(command.into());
+    argv
+}
+
+/// Build the `bwrap` argv for `policy` without requiring `bwrap` to be
+/// detected on the current host (for deterministic unit/red-team tests).
+pub fn bwrap_argv(policy: &Policy, command: &str, cwd: &Path) -> Result<Vec<String>, String> {
+    match policy {
+        Policy::Off => Ok(vec!["sh".into(), "-c".into(), command.into()]),
+        Policy::Fs {
+            allow_write,
+            allow_net,
+            pass_env,
+            net,
+            protect_git_internals,
+        } => {
+            let resolved: Vec<PathBuf> = allow_write
+                .iter()
+                .map(|d| resolve_writable(d.as_path()))
+                .collect::<Result<_, _>>()?;
+            let restricted = net.is_restricted();
+            let mut extra_env = if restricted {
+                let env = proxy::proxy_env(policy)?
+                    .ok_or_else(|| "sandbox proxy: restricted policy without proxy".to_string())?;
+                env.vars()
+            } else {
+                Vec::new()
+            };
+            if let Some(ports) = control_ports_env() {
+                extra_env.push(("KA_CONTROL_PORTS".into(), ports));
+            }
+            Ok(build_bwrap_argv(
+                &resolved,
+                *allow_net,
+                pass_env,
+                &extra_env,
+                restricted,
+                *protect_git_internals,
+                cwd,
+                command,
+            ))
+        }
+    }
+}
+
 /// Build the wrapped argv for `command` under the given policy.
 /// `Err` = fail closed (no enforcement tool available).
 pub fn wrap_command(policy: &Policy, command: &str, cwd: &Path) -> Result<Vec<String>, String> {
@@ -742,6 +951,7 @@ pub fn wrap_command(policy: &Policy, command: &str, cwd: &Path) -> Result<Vec<St
             allow_net,
             pass_env,
             net,
+            protect_git_internals,
         } => {
             // both backends bind/attach the RESOLVED inode: resolve
             // every writable entry up front and refuse (fail closed)
@@ -761,7 +971,7 @@ pub fn wrap_command(policy: &Policy, command: &str, cwd: &Path) -> Result<Vec<St
             // ever sees them. The URL is a loopback address — never
             // secret, so --setenv argv exposure is fine.
             let restricted = net.is_restricted();
-            let (proxy_vars, proxy_port) = if restricted {
+            let (mut extra_env, proxy_port) = if restricted {
                 let env = proxy::proxy_env(policy)?
                     .ok_or_else(|| "sandbox proxy: restricted policy without proxy".to_string())?;
                 let port = env.addr.port();
@@ -769,61 +979,25 @@ pub fn wrap_command(policy: &Policy, command: &str, cwd: &Path) -> Result<Vec<St
             } else {
                 (Vec::new(), None)
             };
+            if let Some(ports) = control_ports_env() {
+                extra_env.push(("KA_CONTROL_PORTS".into(), ports));
+            }
             let net_ports = if restricted && !*allow_net {
                 proxy_port.map(|p| vec![p]).unwrap_or_default()
             } else {
                 Vec::new()
             };
             match detect_tool() {
-                Some(Tool::Bubblewrap) => {
-                    let mut argv = vec![
-                        "bwrap".into(),
-                        "--unshare-all".into(),
-                        "--die-with-parent".into(),
-                        "--new-session".into(),
-                        "--ro-bind".into(),
-                        "/".into(),
-                        "/".into(),
-                        "--dev".into(),
-                        "/dev".into(),
-                        "--proc".into(),
-                        "/proc".into(),
-                    ];
-                    if *allow_net || restricted {
-                        // ordered after --unshare-all: re-share the network
-                        // stack — for the expansion grant (full net) or so
-                        // the domain-restricted child can reach the loopback
-                        // proxy at all
-                        argv.push("--share-net".into());
-                    }
-                    for dir in &resolved {
-                        argv.push("--bind".into());
-                        argv.push(dir.to_string_lossy().into_owned());
-                        argv.push(dir.to_string_lossy().into_owned());
-                    }
-                    argv.push("--clearenv".into());
-                    // --setenv values ride bwrap's own argv, so they are
-                    // visible in /proc/<pid>/cmdline to anyone who can read
-                    // it — never expand the pass-through with secret-bearing
-                    // env names (the proxy URL is a loopback address: fine)
-                    for name in pass_env {
-                        if let Ok(value) = std::env::var(name) {
-                            argv.push("--setenv".into());
-                            argv.push(name.clone());
-                            argv.push(value);
-                        }
-                    }
-                    // PERM-03: proxy env survives --clearenv into the child
-                    for (name, value) in &proxy_vars {
-                        argv.push("--setenv".into());
-                        argv.push(name.clone());
-                        argv.push(value.clone());
-                    }
-                    argv.push("sh".into());
-                    argv.push("-c".into());
-                    argv.push(command.into());
-                    Ok(argv)
-                }
+                Some(Tool::Bubblewrap) => Ok(build_bwrap_argv(
+                    &resolved,
+                    *allow_net,
+                    pass_env,
+                    &extra_env,
+                    restricted,
+                    *protect_git_internals,
+                    cwd,
+                    command,
+                )),
                 Some(Tool::Firejail) => {
                     // firejail keeps the environment and (without --net=none)
                     // the network: only the write allowlist applies
@@ -838,7 +1012,7 @@ pub fn wrap_command(policy: &Policy, command: &str, cwd: &Path) -> Result<Vec<St
                     }
                     // PERM-03: firejail keeps the environment, but the ka
                     // process itself has no proxy vars — set them explicitly
-                    for (name, value) in &proxy_vars {
+                    for (name, value) in &extra_env {
                         argv.push(format!("--env={name}={value}"));
                     }
                     argv.push("--".into());
@@ -870,7 +1044,7 @@ pub fn wrap_command(policy: &Policy, command: &str, cwd: &Path) -> Result<Vec<St
                         net: *allow_net,
                         env: pass_env.clone(),
                         net_ports,
-                        env_pairs: proxy_vars,
+                        env_pairs: extra_env,
                     })
                     .map_err(|e| format!("sandbox policy: {e}"))?;
                     // readlink(/proc/self/exe) once per process, not per call
@@ -906,6 +1080,7 @@ pub fn wrap_command(policy: &Policy, command: &str, cwd: &Path) -> Result<Vec<St
                         allow_net: *allow_net,
                         pass_env: Vec::new(),
                         net: net.clone(),
+                        protect_git_internals: *protect_git_internals,
                     };
                     seatbelt_profile_check(&resolved_policy)?;
                     let profile = seatbelt_profile_with_port(&resolved_policy, proxy_port);
@@ -1396,6 +1571,7 @@ mod tests {
             allow_net: false,
             pass_env: vec![],
             net: NetDomains::default(),
+            protect_git_internals: true,
         };
         let cwd = Path::new("/w");
         let home = std::env::var("HOME").unwrap_or_default();
@@ -1516,6 +1692,7 @@ mod tests {
                 allow: vec!["api.example.com".into()],
                 deny: Vec::new(),
             },
+            protect_git_internals: true,
         };
         let g = missing_grants(&restricted, Path::new("/tmp"), &[], &[], true);
         assert!(
@@ -1544,6 +1721,7 @@ mod tests {
             allow_net: false,
             pass_env: Vec::new(),
             net: NetDomains::default(),
+            protect_git_internals: true,
         };
         let profile = seatbelt_profile(&policy);
         assert!(profile.contains("(version 1)"), "{profile}");
@@ -1588,6 +1766,7 @@ mod tests {
             allow_net: true,
             pass_env: Vec::new(),
             net: NetDomains::default(),
+            protect_git_internals: true,
         };
         let profile = seatbelt_profile(&granted);
         assert!(profile.contains("(allow network*)"), "{profile}");
@@ -1631,6 +1810,7 @@ mod tests {
                 allow: vec!["api.example.com".to_string()],
                 deny: Vec::new(),
             },
+            protect_git_internals: true,
         };
         let profile = seatbelt_profile(&restricted);
         let loopback = profile.find("(allow network-outbound (remote ip \"127.0.0.1\"))");
@@ -1653,6 +1833,7 @@ mod tests {
                 allow: Vec::new(),
                 deny: vec!["evil.example".to_string()],
             },
+            protect_git_internals: true,
         };
         let profile = seatbelt_profile(&deny_only);
         assert!(
@@ -1796,6 +1977,7 @@ mod tests {
                 allow: vec!["example.com".into()],
                 deny: Vec::new(),
             },
+            protect_git_internals: true,
         };
         let argv = wrap_command(&policy, "true", Path::new("/tmp")).unwrap();
         match detect_tool() {

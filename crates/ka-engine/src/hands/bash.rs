@@ -107,9 +107,24 @@ impl BashHand {
     where
         P: Fn(String) + Send + Sync,
     {
+        Box::pin(async move { self.execute_streaming_checked(args, ctx, progress).await.0 })
+    }
+
+    /// Like [`Self::execute_streaming`], also reporting whether secret
+    /// redaction modified the child's output (`true` = secret was touched,
+    /// used by taint-aware egress escalation).
+    pub fn execute_streaming_checked<'a, P>(
+        &'a self,
+        args: &'a Value,
+        ctx: &'a HandContext,
+        progress: &'a P,
+    ) -> Pin<Box<dyn Future<Output = (ToolOutput, bool)> + Send + 'a>>
+    where
+        P: Fn(String) + Send + Sync,
+    {
         Box::pin(async move {
             let Some(command) = args.get("command").and_then(Value::as_str) else {
-                return ToolOutput::err("bash: missing required 'command'");
+                return (ToolOutput::err("bash: missing required 'command'"), false);
             };
             let timeout_ms = args
                 .get("timeout_ms")
@@ -129,9 +144,12 @@ impl BashHand {
             let (spill_path, _ptr) = match ctx.spill.slot() {
                 Ok(s) => s,
                 Err(e) => {
-                    return ToolOutput::err(format!(
-                        "bash: cannot create output spill: {e}\n{command}"
-                    ));
+                    return (
+                        ToolOutput::err(format!(
+                            "bash: cannot create output spill: {e}\n{command}"
+                        )),
+                        false,
+                    );
                 }
             };
             restrict_spill_perms(&spill_path);
@@ -152,7 +170,7 @@ impl BashHand {
             // configured enforcement tool is missing)
             let argv = match ka_sandbox::wrap_command(&ctx.sandbox, &script, &cwd) {
                 Ok(a) => a,
-                Err(e) => return ToolOutput::err(e),
+                Err(e) => return (ToolOutput::err(e), false),
             };
             let mut cmd = Command::new(&argv[0]);
             cmd.args(&argv[1..]).current_dir(&cwd);
@@ -177,11 +195,21 @@ impl BashHand {
                     }
                 }
                 Ok(None) => {}
-                Err(e) => return ToolOutput::err(format!("bash: sandbox proxy: {e}\n{command}")),
+                Err(e) => {
+                    return (
+                        ToolOutput::err(format!("bash: sandbox proxy: {e}\n{command}")),
+                        false,
+                    );
+                }
             };
+            // CVE-2026-82533: propagate registered loopback control-plane
+            // ports to child processes so nested proxies enforce isolation.
+            if let Some(ports) = ka_sandbox::control_ports_env() {
+                cmd.env("KA_CONTROL_PORTS", ports);
+            }
             let mut child = match child_spawn(&mut cmd) {
                 Ok(c) => c,
-                Err(e) => return ToolOutput::err(format!("bash spawn: {e}")),
+                Err(e) => return (ToolOutput::err(format!("bash spawn: {e}")), false),
             };
             let pid = child.id();
             let _started = Instant::now();
@@ -224,9 +252,12 @@ impl BashHand {
                 // hard timeout: the still-armed drop guard kills the tree
                 Err(_) => {
                     ctx.ledger.lock().invalidate_all();
-                    ToolOutput::err(format!(
-                        "bash: timed out after {timeout_ms}ms (killed):\n{command}"
-                    ))
+                    (
+                        ToolOutput::err(format!(
+                            "bash: timed out after {timeout_ms}ms (killed):\n{command}"
+                        )),
+                        false,
+                    )
                 }
                 Ok(Phase::Promote) => {
                     // the command keeps running detached; ka may even exit
@@ -235,21 +266,24 @@ impl BashHand {
                         ctx.jobs
                             .register(command.to_string(), started_ms, spill_path.clone(), pid);
                     ctx.ledger.lock().invalidate_all();
-                    ToolOutput {
-                        content: format!(
-                            "backgrounded as job {id} — keeps running detached; poll with jobs"
-                        ),
-                        is_error: false,
-                        spill: None,
-                        images: Vec::new(),
-                    }
+                    (
+                        ToolOutput {
+                            content: format!(
+                                "backgrounded as job {id} — keeps running detached; poll with jobs"
+                            ),
+                            is_error: false,
+                            spill: None,
+                            images: Vec::new(),
+                        },
+                        false,
+                    )
                 }
                 Ok(Phase::Exited) => {
                     guard.disarm();
                     ctx.ledger.lock().invalidate_all();
                     let raw_text = std::fs::read_to_string(&spill_path).unwrap_or_default();
-                    let text = super::secrets::redact(&raw_text);
-                    if text != raw_text {
+                    let (text, secret_redacted) = super::secrets::redact_checked(&raw_text);
+                    if secret_redacted {
                         let _ = std::fs::write(&spill_path, &text);
                         restrict_spill_perms(&spill_path);
                     }
@@ -296,7 +330,7 @@ impl BashHand {
                         None => "(no exit status)\n".to_string(),
                     };
                     let header = format!("{exit_note}$ {command}\n{digest}");
-                    if capped.spilled {
+                    let output = if capped.spilled {
                         let pointer = capped.pointer.clone().unwrap_or_default();
                         ToolOutput {
                             content: format!(
@@ -314,7 +348,8 @@ impl BashHand {
                             spill: None,
                             images: Vec::new(),
                         }
-                    }
+                    };
+                    (output, secret_redacted)
                 }
             }
         })
@@ -695,6 +730,7 @@ mod tests {
                 allow: vec!["example.com".into()],
                 deny: Vec::new(),
             },
+            protect_git_internals: true,
         };
         // the proxy env must reach the child even when [shell] env_set
         // tried to set its own proxy: the policy wins (applied last)

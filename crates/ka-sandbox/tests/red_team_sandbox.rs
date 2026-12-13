@@ -15,7 +15,8 @@ use std::time::Duration;
 
 use ka_sandbox::proxy::{DomainFilter, NetProxy, check_resolved_ip, ip_is_local, resolve_pinned};
 use ka_sandbox::{
-    NetDomains, Policy, Tool, detect_tool_for_os, seatbelt_argv, seatbelt_profile,
+    NetDomains, Policy, SandboxConfig, Tool, bwrap_argv, detect_tool_for_os, is_control_port,
+    policy_from_config, register_control_port, seatbelt_argv, seatbelt_profile,
     seatbelt_profile_check, seatbelt_profile_with_port,
 };
 
@@ -424,6 +425,7 @@ fn seatbelt_profile_rule_order_and_hardening() {
             allow: vec!["api.example.com".to_string()],
             deny: Vec::new(),
         },
+        protect_git_internals: true,
     };
 
     let profile = seatbelt_profile(&restricted);
@@ -502,4 +504,172 @@ fn windows_fail_closed_and_landlock_priority_over_firejail() {
         Some(Tool::Seatbelt)
     );
     assert_eq!(detect_tool_for_os(false, false, false, false, false), None);
+}
+
+#[test]
+fn proxy_unconditionally_refuses_registered_control_port() {
+    // Bind a mock control-plane listener on loopback and register its port.
+    let ctrl_listener = match TcpListener::bind("127.0.0.1:0") {
+        Ok(l) => l,
+        Err(e) => panic!("bind control listener: {e}"),
+    };
+    let ctrl_port = match ctrl_listener.local_addr() {
+        Ok(a) => a.port(),
+        Err(e) => panic!("control local_addr: {e}"),
+    };
+    register_control_port(ctrl_port);
+    assert!(
+        is_control_port(ctrl_port),
+        "registered port must report true in is_control_port"
+    );
+
+    // Even when 127.0.0.1, localhost, and ::1 are explicitly allowlisted,
+    // the proxy MUST unconditionally refuse requests to the control port.
+    let f = filter(&["127.0.0.1", "localhost", "::1"], &[]);
+    let proxy = match NetProxy::spawn(f.clone()) {
+        Ok(p) => p,
+        Err(e) => panic!("NetProxy::spawn: {e}"),
+    };
+
+    // Plain HTTP absolute-form to 127.0.0.1 and localhost -> 403
+    for host in ["127.0.0.1", "localhost"] {
+        let req = format!(
+            "GET http://{host}:{ctrl_port}/health HTTP/1.1\r\n\
+             Host: {host}:{ctrl_port}\r\n\r\n"
+        );
+        let resp = roundtrip(proxy.addr(), &req);
+        assert!(
+            resp.contains("403 Forbidden"),
+            "HTTP to registered control port via {host} must be 403 even when allowlisted: {resp}"
+        );
+        assert!(
+            resp.contains("control-plane"),
+            "403 body should identify control-plane refusal: {resp}"
+        );
+
+        let connect_req = format!("CONNECT {host}:{ctrl_port} HTTP/1.1\r\n\r\n");
+        let connect_resp = roundtrip(proxy.addr(), &connect_req);
+        assert!(
+            connect_resp.contains("403 Forbidden"),
+            "CONNECT to registered control port via {host} must be 403 even when allowlisted: {connect_resp}"
+        );
+    }
+
+    // Direct resolve_pinned check also rejects 127.0.0.1 / ::1 / 0.0.0.0 on the control port.
+    for target in ["127.0.0.1", "::1", "0.0.0.0", "localhost"] {
+        assert!(
+            resolve_pinned(&f, target, ctrl_port).is_err(),
+            "resolve_pinned must refuse {target}:{ctrl_port}"
+        );
+    }
+
+    // Sanity check: an UNREGISTERED loopback port with the same allowlist still works.
+    let (other_port, _rx) = spawn_capture_server("GET /ok ");
+    let ok_req = format!(
+        "GET http://127.0.0.1:{other_port}/ok HTTP/1.1\r\n\
+         Host: 127.0.0.1:{other_port}\r\n\r\n"
+    );
+    let ok_resp = roundtrip(proxy.addr(), &ok_req);
+    assert!(
+        ok_resp.contains("captured-ok"),
+        "unregistered allowlisted loopback port should still succeed: {ok_resp}"
+    );
+    drop(ctrl_listener);
+}
+
+#[test]
+fn bwrap_argv_overlays_git_internals_read_only_after_workspace_bind() {
+    let base = std::env::temp_dir().join(format!("ka-bwrap-git-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let hooks = base.join(".git/hooks");
+    if let Err(e) = std::fs::create_dir_all(&hooks) {
+        panic!("create .git/hooks: {e}");
+    }
+    let git_cfg = base.join(".git/config");
+    if let Err(e) = std::fs::write(&git_cfg, "[core]\n\trepositoryformatversion = 0\n") {
+        panic!("write .git/config: {e}");
+    }
+    let canon_ws = std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
+    let canon_hooks = canon_ws.join(".git/hooks").to_string_lossy().into_owned();
+    let canon_cfg = canon_ws.join(".git/config").to_string_lossy().into_owned();
+    let canon_ws_str = canon_ws.to_string_lossy().into_owned();
+
+    let find_triple = |argv: &[String], flag: &str, path: &str| -> Option<usize> {
+        argv.windows(3)
+            .position(|w| w[0] == flag && w[1] == path && w[2] == path)
+    };
+
+    // 1. Default SandboxConfig (protect_git_internals defaults to true) emits
+    // --ro-bind overlays for .git/hooks and .git/config AFTER the workspace --bind.
+    let cfg = SandboxConfig {
+        mode: Some("fs".into()),
+        ..Default::default()
+    };
+    let policy = match policy_from_config(&cfg, &base) {
+        Ok(p) => p,
+        Err(e) => panic!("policy_from_config: {e}"),
+    };
+    let argv = match bwrap_argv(&policy, "true", &base) {
+        Ok(a) => a,
+        Err(e) => panic!("bwrap_argv: {e}"),
+    };
+    let Some(ws_bind_pos) = find_triple(&argv, "--bind", &canon_ws_str) else {
+        panic!("missing workspace --bind in bwrap argv: {argv:?}");
+    };
+    let Some(hooks_ro_pos) = find_triple(&argv, "--ro-bind", &canon_hooks) else {
+        panic!("missing .git/hooks --ro-bind overlay in bwrap argv: {argv:?}");
+    };
+    let Some(cfg_ro_pos) = find_triple(&argv, "--ro-bind", &canon_cfg) else {
+        panic!("missing .git/config --ro-bind overlay in bwrap argv: {argv:?}");
+    };
+    assert!(
+        hooks_ro_pos > ws_bind_pos,
+        ".git/hooks --ro-bind must come AFTER workspace --bind: {argv:?}"
+    );
+    assert!(
+        cfg_ro_pos > ws_bind_pos,
+        ".git/config --ro-bind must come AFTER workspace --bind: {argv:?}"
+    );
+
+    // 2. When protect_git_internals = false, no .git overlays are added.
+    let unprotected_cfg = SandboxConfig {
+        mode: Some("fs".into()),
+        protect_git_internals: Some(false),
+        ..Default::default()
+    };
+    let unprotected = match policy_from_config(&unprotected_cfg, &base) {
+        Ok(p) => p,
+        Err(e) => panic!("policy_from_config unprotected: {e}"),
+    };
+    let unprotected_argv = match bwrap_argv(&unprotected, "true", &base) {
+        Ok(a) => a,
+        Err(e) => panic!("bwrap_argv unprotected: {e}"),
+    };
+    assert!(
+        find_triple(&unprotected_argv, "--ro-bind", &canon_hooks).is_none(),
+        "protect_git_internals=false must omit .git/hooks --ro-bind: {unprotected_argv:?}"
+    );
+    assert!(
+        find_triple(&unprotected_argv, "--ro-bind", &canon_cfg).is_none(),
+        "protect_git_internals=false must omit .git/config --ro-bind: {unprotected_argv:?}"
+    );
+
+    // 3. A workspace WITHOUT .git/hooks or .git/config succeeds cleanly without failing.
+    let no_git = std::env::temp_dir().join(format!("ka-bwrap-nogit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&no_git);
+    if let Err(e) = std::fs::create_dir_all(&no_git) {
+        panic!("create no_git dir: {e}");
+    }
+    let no_git_policy = Policy::fs(vec![no_git.clone()]);
+    let no_git_argv = match bwrap_argv(&no_git_policy, "true", &no_git) {
+        Ok(a) => a,
+        Err(e) => panic!("bwrap_argv without .git must not fail: {e}"),
+    };
+    assert!(
+        !no_git_argv.iter().any(|a| a.contains(".git/hooks")),
+        "missing .git/hooks must not be added to argv: {no_git_argv:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&no_git);
 }

@@ -148,6 +148,37 @@ fn is_loopback_origin(origin: &str) -> bool {
     is_loopback_host(authority)
 }
 
+/// True iff `ip` is a loopback address (including IPv4-mapped IPv6
+/// loopback `::ffff:127.0.0.0/8`).
+fn is_loopback_peer(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+/// Validate an unauthenticated loopback request: verify the actual TCP peer
+/// IP first (so forged `Host: 127.0.0.1` from non-loopback peers is rejected
+/// with 403), then enforce `Host` (DNS rebinding) and `Origin` (CSRF) checks.
+fn check_unauth_loopback_request(
+    peer_ip: std::net::IpAddr,
+    host: Option<&str>,
+    origin: Option<&str>,
+) -> Result<(), &'static str> {
+    if !is_loopback_peer(peer_ip) {
+        return Err(r#"{"error":"forbidden peer"}"#);
+    }
+    if host.is_some_and(|h| !is_loopback_host(h)) {
+        return Err(r#"{"error":"forbidden host"}"#);
+    }
+    if origin.is_some_and(|o| !is_loopback_origin(o)) {
+        return Err(r#"{"error":"forbidden origin"}"#);
+    }
+    Ok(())
+}
+
 struct Session {
     created_order: u64,
     commands: mpsc::Sender<Command>,
@@ -219,6 +250,9 @@ pub async fn run(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("bind {addr}: {e}"))?;
+    if let Ok(local) = listener.local_addr() {
+        ka_sandbox::register_control_port(local.port());
+    }
     eprintln!("ka serve listening on {addr}");
     serve(listener, token, configs.to_vec(), None).await;
     Ok(ExitCode::SUCCESS)
@@ -240,13 +274,18 @@ async fn serve(
     configs: Vec<std::path::PathBuf>,
     base: Option<ka_engine::config::Config>,
 ) {
+    // CVE-2026-82533: record the bound control-plane port so sandboxed
+    // bash children cannot curl loopback to drive this server.
+    if let Ok(local) = listener.local_addr() {
+        ka_sandbox::register_control_port(local.port());
+    }
     let configs = Arc::new(configs);
     let base = Arc::new(base);
     let sessions: Arc<Mutex<std::collections::HashMap<String, Arc<Session>>>> = Arc::default();
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let mut next_id = 0u64;
     loop {
-        let Ok((socket, _)) = listener.accept().await else {
+        let Ok((socket, peer_addr)) = listener.accept().await else {
             return;
         };
         let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
@@ -266,6 +305,7 @@ async fn serve(
         next_id += 1;
         tokio::spawn(handle_connection(
             socket,
+            peer_addr,
             Arc::clone(&sessions),
             token.clone(),
             Arc::clone(&configs),
@@ -369,8 +409,10 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Request> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     mut socket: tokio::net::TcpStream,
+    peer_addr: std::net::SocketAddr,
     sessions: Arc<Mutex<std::collections::HashMap<String, Arc<Session>>>>,
     token: Option<String>,
     configs: Arc<Vec<std::path::PathBuf>>,
@@ -393,18 +435,15 @@ async fn handle_connection(
             return;
         }
     } else {
-        // Unauthenticated loopback mode: defend against DNS rebinding (Host)
-        // and cross-origin browser-to-localhost CSRF (Origin).
-        if req.host.as_deref().is_some_and(|h| !is_loopback_host(h)) {
-            respond(&mut socket, 403, r#"{"error":"forbidden host"}"#).await;
-            return;
-        }
-        if req
-            .origin
-            .as_deref()
-            .is_some_and(|o| !is_loopback_origin(o))
-        {
-            respond(&mut socket, 403, r#"{"error":"forbidden origin"}"#).await;
+        // Unauthenticated loopback mode: verify the actual TCP peer IP
+        // (not just the Host header) and defend against DNS rebinding
+        // (Host) and cross-origin browser-to-localhost CSRF (Origin).
+        if let Err(body) = check_unauth_loopback_request(
+            peer_addr.ip(),
+            req.host.as_deref(),
+            req.origin.as_deref(),
+        ) {
+            respond(&mut socket, 403, body).await;
             return;
         }
     }
@@ -1435,5 +1474,89 @@ mod tests {
             "features baseline must ride the inventory: {text}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CVE-2026-82533: unauthenticated loopback mode verifies the actual
+    /// TCP peer IP, rejecting non-loopback peers even when Host/Origin
+    /// headers are forged as `127.0.0.1`.
+    #[test]
+    fn unauth_loopback_rejects_non_loopback_peer_even_with_forged_host() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        // Non-loopback IPv4/IPv6 peers with forged loopback Host & Origin -> 403.
+        let non_loopback_peers = [
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv4Addr::new(192, 168, 1, 50).to_ipv6_mapped()),
+        ];
+        for peer in non_loopback_peers {
+            let err = super::check_unauth_loopback_request(
+                peer,
+                Some("127.0.0.1:8417"),
+                Some("http://127.0.0.1:8417"),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("forbidden peer"),
+                "non-loopback peer {peer} must be rejected even with forged Host: {err}"
+            );
+        }
+
+        // Loopback peers (v4, v6, IPv4-mapped v6) with valid Host/Origin pass.
+        for peer in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
+        ] {
+            assert!(
+                super::check_unauth_loopback_request(
+                    peer,
+                    Some("127.0.0.1:8417"),
+                    Some("http://127.0.0.1:8417"),
+                )
+                .is_ok(),
+                "loopback peer {peer} with loopback Host/Origin should pass"
+            );
+            assert!(
+                super::check_unauth_loopback_request(peer, Some("evil.example"), None).is_err(),
+                "loopback peer with non-loopback Host must still be rejected"
+            );
+            assert!(
+                super::check_unauth_loopback_request(
+                    peer,
+                    Some("127.0.0.1"),
+                    Some("https://evil.example"),
+                )
+                .is_err(),
+                "loopback peer with cross-origin Origin must still be rejected"
+            );
+        }
+    }
+
+    /// CVE-2026-82533: starting `serve` registers its bound TCP port in
+    /// `ka_sandbox::is_control_port` so sandboxed bash children cannot curl it.
+    #[tokio::test]
+    async fn serve_registers_bound_port_as_sandbox_control_port() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(
+            !ka_sandbox::is_control_port(addr.port()),
+            "fresh ephemeral port should not yet be registered"
+        );
+        let task = tokio::spawn(super::serve(
+            listener,
+            None,
+            Vec::new(),
+            Some(ka_engine::config::Config::default()),
+        ));
+        let (status, _) = http_get(addr, "/health", None).await;
+        assert_eq!(status, 200);
+        assert!(
+            ka_sandbox::is_control_port(addr.port()),
+            "serve must register its bound port in ka_sandbox::is_control_port"
+        );
+        task.abort();
     }
 }
