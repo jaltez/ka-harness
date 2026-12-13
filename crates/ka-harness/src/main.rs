@@ -655,6 +655,23 @@ enum RulesCommand {
         #[arg(long = "config")]
         configs: Vec<PathBuf>,
     },
+    /// Run a batch of rule/guard test cases from a TOML file (exit 0 all pass, 1 any fail)
+    Test {
+        /// Path to TOML file with [[cases]]
+        file: PathBuf,
+        /// Extra strict-TOML config layer (repeatable)
+        #[arg(long = "config")]
+        configs: Vec<PathBuf>,
+        /// Do not isolate from ~/.config/ka/ka.toml (default: isolated for CI reproducibility)
+        #[arg(long)]
+        no_isolate: bool,
+        /// Also execute configured pre_tool_use hooks for each case
+        #[arg(long)]
+        hooks: bool,
+        /// Emit JSON report instead of human-readable table
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// `ka session …`: one-session management backed by the strand store.
@@ -785,6 +802,7 @@ mod mcp_serve;
 mod race;
 mod recipes;
 mod replay;
+mod rules_test;
 mod schedule;
 mod serve;
 mod session_import;
@@ -2176,6 +2194,49 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 }
             }
             Ok(ExitCode::SUCCESS)
+        }
+        Some(CliCommand::Rules {
+            cmd:
+                RulesCommand::Test {
+                    file,
+                    configs,
+                    no_isolate,
+                    hooks,
+                    json,
+                },
+        }) => {
+            let suite = rules_test::parse_suite_file(&file)?;
+            let isolated = suite.isolate && !no_isolate;
+            let hooks_enabled = suite.run_hooks || hooks;
+            let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+            let cfg = rules_test::load_test_config(
+                &file,
+                suite.config.as_deref(),
+                &configs,
+                &cwd,
+                isolated,
+                None,
+            )?;
+            let report = rules_test::evaluate_suite(
+                &file.display().to_string(),
+                &suite,
+                &cfg,
+                &cwd,
+                isolated,
+                hooks_enabled,
+            );
+            if json {
+                let out = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("json serialize: {e}"))?;
+                println!("{out}");
+            } else {
+                print!("{}", rules_test::format_human(&report));
+            }
+            if report.all_passed() {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::FAILURE)
+            }
         }
         Some(CliCommand::Passport { cmd }) => run_passport(cmd).await,
         Some(CliCommand::Attach {
