@@ -175,12 +175,16 @@ async fn speak_responses(
             // provider executes it server-side
             .filter(|t| !(native_search && t.name == "web_search"))
             .map(|t| {
-                json!({
+                let mut tool = json!({
                     "type": "function",
                     "name": t.name,
                     "description": t.description,
                     "parameters": t.parameters,
-                })
+                });
+                if dialect.flags.strict_tools {
+                    tool["strict"] = json!(true);
+                }
+                tool
             })
             .collect();
         if native_search {

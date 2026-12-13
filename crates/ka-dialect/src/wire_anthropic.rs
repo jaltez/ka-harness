@@ -151,6 +151,9 @@ async fn speak_anthropic(
             // provider executes it server-side
             .filter(|t| !(native_search && t.name == "web_search"))
             .map(|t| {
+                // Plain Messages API (`2023-06-01`) rejects unknown tool keys
+                // such as `"strict"` without a structured-outputs beta header;
+                // `flags.strict_tools` is intentionally omitted on this wire.
                 json!({
                     "name": t.name,
                     "description": t.description,

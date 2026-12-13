@@ -157,6 +157,19 @@ pub struct Price {
     pub output_per_mtok: f64,
 }
 
+/// Preferred tool-call schema dialect for the `edit` hand.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolDialect {
+    /// ka's default edit schema (exact-match + hash-anchored ops + atomic `edits` batch).
+    #[default]
+    Native,
+    /// Flat Claude-style edit schema (`file_path`, `old_string`, `new_string`, `replace_all`).
+    ClaudeEdit,
+    /// Codex-style patch schema (`patch` string with `*** Begin Patch` / unified diff + fallback).
+    CodexPatch,
+}
+
 /// Per-model behavioral flags — the growing dialect system.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -189,6 +202,12 @@ pub struct Flags {
     /// on the `anthropic_messages` and `openai_responses` wires only.
     #[serde(default)]
     pub server_search: bool,
+    /// Preferred `edit` tool schema dialect (`native` | `claude_edit` | `codex_patch`).
+    #[serde(default)]
+    pub tool_dialect: ToolDialect,
+    /// Opt-in constrained tool decoding (`"strict": true` on wires that support it).
+    #[serde(default)]
+    pub strict_tools: bool,
 }
 
 /// One model's wire profile.
@@ -315,6 +334,12 @@ mod embedded_data {
             let structured = (row.bits & (1 << 8)) != 0;
             let tools = (row.bits & (1 << 9)) != 0;
             let server_search = (row.bits & (1 << 10)) != 0;
+            let tool_dialect = match (row.bits >> 11) & 0b11 {
+                1 => super::ToolDialect::ClaudeEdit,
+                2 => super::ToolDialect::CodexPatch,
+                _ => super::ToolDialect::Native,
+            };
+            let strict_tools = (row.bits & (1 << 13)) != 0;
 
             let es = row.efforts_start as usize;
             let efforts: Vec<String> = EFFORT_IDS[es..es + row.efforts_len as usize]
@@ -367,6 +392,8 @@ mod embedded_data {
                         structured,
                         tools,
                         server_search,
+                        tool_dialect,
+                        strict_tools,
                     },
                 },
             );
@@ -1024,5 +1051,74 @@ mod tests {
         assert!(tagged.effort.is_none());
         assert!(parse_selector("nopath").unwrap_err() == SelectorError::MissingVendor);
         assert!(parse_selector("/model").unwrap_err() == SelectorError::EmptyPart);
+    }
+
+    #[test]
+    fn tool_dialect_and_strict_tools_parse_strictly() {
+        let toml = r#"
+[dialects."acme/default"]
+wire = "openai_chat"
+
+[dialects."acme/claude"]
+wire = "anthropic_messages"
+[dialects."acme/claude".flags]
+tool_dialect = "claude_edit"
+
+[dialects."acme/codex"]
+wire = "openai_responses"
+[dialects."acme/codex".flags]
+tool_dialect = "codex_patch"
+strict_tools = true
+"#;
+        let c = Catalog::parse(toml).unwrap();
+        let def = c.get("acme/default").unwrap();
+        assert_eq!(def.flags.tool_dialect, ToolDialect::Native);
+        assert!(!def.flags.strict_tools);
+
+        let claude = c.get("acme/claude").unwrap();
+        assert_eq!(claude.flags.tool_dialect, ToolDialect::ClaudeEdit);
+        assert!(!claude.flags.strict_tools);
+
+        let codex = c.get("acme/codex").unwrap();
+        assert_eq!(codex.flags.tool_dialect, ToolDialect::CodexPatch);
+        assert!(codex.flags.strict_tools);
+
+        // Unknown variant rejected strictly
+        let bad_variant = r#"
+[dialects."acme/bad"]
+wire = "openai_chat"
+[dialects."acme/bad".flags]
+tool_dialect = "vim_macro"
+"#;
+        let err = Catalog::parse(bad_variant).unwrap_err().to_string();
+        assert!(err.contains("vim_macro"), "got: {err}");
+
+        // Typo in strict_tools key rejected strictly
+        let bad_key = r#"
+[dialects."acme/bad"]
+wire = "openai_chat"
+[dialects."acme/bad".flags]
+strict_tool = true
+"#;
+        let err2 = Catalog::parse(bad_key).unwrap_err().to_string();
+        assert!(err2.contains("strict_tool"), "got: {err2}");
+    }
+
+    #[test]
+    fn curated_tool_dialects_match_embedded_catalog() {
+        let c = Catalog::embedded();
+        for id in [
+            "anthropic/claude-sonnet-5",
+            "claude-plan/claude-sonnet-5",
+            "claude-plan/claude-opus-4",
+            "deepseek/deepseek-flash",
+        ] {
+            let d = c.get(id).unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(d.flags.tool_dialect, ToolDialect::ClaudeEdit, "{id}");
+            assert!(!d.flags.strict_tools, "{id}: strict_tools is opt-in");
+        }
+        let oai = c.get("openai/gpt-5.1").unwrap();
+        assert_eq!(oai.flags.tool_dialect, ToolDialect::Native);
+        assert!(!oai.flags.strict_tools);
     }
 }

@@ -6654,9 +6654,23 @@ fn persist_delta(
         }
         delta.push(record);
     }
+    let repair_records: Vec<ka_strand::Record> = voice
+        .take_tool_repairs()
+        .into_iter()
+        .map(|(tool, call_id, repairs)| ka_strand::Record::Custom {
+            id: ka_strand::new_record_id(),
+            ns: ka_strand::TOOL_REPAIR_NS.to_string(),
+            data: serde_json::json!({
+                "tool": tool,
+                "call_id": call_id,
+                "repairs": repairs,
+            }),
+        })
+        .collect();
     let records: Vec<ka_strand::Record> = first
         .into_iter()
         .chain(edit_records)
+        .chain(repair_records)
         .chain(digest.iter().map(|(record, _)| record.clone()))
         .chain(delta.iter().cloned())
         .collect();
@@ -10350,6 +10364,139 @@ mod tests {
             shape(&replayed),
             ["user:first", "user:second", "assistant", "tool:trimmed"]
         );
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[tokio::test]
+    async fn persist_delta_records_tool_repair_custom_record_in_strand() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let data = std::env::temp_dir().join(format!(
+            "ka-engine-tool-repair-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let target = data.join("note.txt");
+        std::fs::write(&target, "old line\n").unwrap();
+
+        struct RepairSpeaker(AtomicUsize);
+        impl Speaker for RepairSpeaker {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                let step = self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    match step {
+                        0 => {
+                            out.send(StreamEvent::Call(ToolCall {
+                                id: "r1".into(),
+                                tool: "read".into(),
+                                arguments: serde_json::json!({ "path": "note.txt" }),
+                            }))
+                            .await
+                            .ok();
+                        }
+                        1 => {
+                            out.send(StreamEvent::Call(ToolCall {
+                                id: "e1".into(),
+                                tool: "edit".into(),
+                                arguments: serde_json::json!({
+                                    "file_path": "note.txt",
+                                    "oldText": "old line",
+                                    "newText": "new line",
+                                    "requireUnique": true
+                                }),
+                            }))
+                            .await
+                            .ok();
+                        }
+                        _ => {
+                            out.send(StreamEvent::Text("updated".into())).await.ok();
+                        }
+                    }
+                    out.send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage::default(),
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+
+        let catalog = ka_dialect::Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 100000\n",
+        )
+        .unwrap();
+        let mut voice =
+            crate::voice::Voice::new(catalog, data.clone(), ka_protocol::Mode::Allow, 5)
+                .with_speaker(
+                    ka_dialect::Wire::OpenaiChat,
+                    Arc::new(RepairSpeaker(AtomicUsize::new(0))),
+                );
+        voice
+            .snapshot_sink()
+            .lock()
+            .set_strand("tool-repair-strand-test");
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let mut steers = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut guards = crate::voice::GuardRuntime::default();
+        let _ = voice
+            .turn(
+                "test/m",
+                "update note".into(),
+                &mut cmd_rx,
+                &evt_tx,
+                &mut steers,
+                &mut queue,
+                &mut guards,
+                None,
+                Vec::new(),
+            )
+            .await;
+        while let Ok(evt) = evt_rx.try_recv() {
+            if matches!(evt, Event::TurnFinished { .. }) {
+                break;
+            }
+        }
+
+        let mut strand = ka_strand::StrandFile::create(&data, None).unwrap();
+        let mut state = EngineState::from(Config::default());
+        persist_delta(&mut voice, &mut state, &mut strand, None);
+        let path = strand.path().unwrap().to_path_buf();
+        drop(strand);
+
+        let reopened = ka_strand::StrandFile::open(&path).unwrap();
+        let repair_rec = reopened.records().iter().find_map(|r| match r {
+            ka_strand::Record::Custom { ns, data, .. } if ns == ka_strand::TOOL_REPAIR_NS => {
+                Some(data.clone())
+            }
+            _ => None,
+        });
+        let repair_rec = repair_rec.expect("x.ka.tool_repair record persisted in strand");
+        assert_eq!(repair_rec["tool"], "edit");
+        assert_eq!(repair_rec["call_id"], "e1");
+        let list: Vec<&str> = repair_rec["repairs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(list.contains(&"alias:file_path->path"), "{list:?}");
+        assert!(list.contains(&"alias:oldText->old"), "{list:?}");
+        assert!(list.contains(&"alias:newText->new"), "{list:?}");
+        assert!(list.contains(&"stripped:requireUnique"), "{list:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new line\n");
         let _ = std::fs::remove_dir_all(&data);
     }
 

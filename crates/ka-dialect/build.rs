@@ -159,37 +159,55 @@ fn generate() -> Result<(), String> {
 
         let priced = opt_bool(tbl, "priced", selector)?.unwrap_or(false);
 
-        let (reasoning_field, replay_reasoning, max_tokens_field, structured, tools, server_search) =
-            if let Some(f_v) = tbl.get("flags") {
-                let ft = f_v
-                    .as_table()
-                    .ok_or_else(|| format!("{selector}: flags must be a table"))?;
-                for k in ft.keys() {
-                    if !matches!(
-                        k.as_str(),
-                        "reasoning_field"
-                            | "replay_reasoning"
-                            | "max_tokens_field"
-                            | "structured"
-                            | "tools"
-                            | "server_search"
-                    ) {
-                        return Err(format!("{selector}: unknown flags key {k:?}"));
-                    }
+        let (
+            reasoning_field,
+            replay_reasoning,
+            max_tokens_field,
+            structured,
+            tools,
+            server_search,
+            tool_dialect,
+            strict_tools,
+        ) = if let Some(f_v) = tbl.get("flags") {
+            let ft = f_v
+                .as_table()
+                .ok_or_else(|| format!("{selector}: flags must be a table"))?;
+            for k in ft.keys() {
+                if !matches!(
+                    k.as_str(),
+                    "reasoning_field"
+                        | "replay_reasoning"
+                        | "max_tokens_field"
+                        | "structured"
+                        | "tools"
+                        | "server_search"
+                        | "tool_dialect"
+                        | "strict_tools"
+                ) {
+                    return Err(format!("{selector}: unknown flags key {k:?}"));
                 }
-                (
-                    opt_str_id(ft, "reasoning_field", selector, &mut pool)?,
-                    opt_bool(ft, "replay_reasoning", selector)?.unwrap_or(false),
-                    opt_str_id(ft, "max_tokens_field", selector, &mut pool)?,
-                    // When `[flags]` table is present, serde uses `default_true` for `structured`.
-                    opt_bool(ft, "structured", selector)?.unwrap_or(true),
-                    opt_bool(ft, "tools", selector)?.unwrap_or(false),
-                    opt_bool(ft, "server_search", selector)?.unwrap_or(false),
-                )
-            } else {
-                // When `[flags]` table is absent, serde uses `Flags::default()` (`structured: false`).
-                (u16::MAX, false, u16::MAX, false, false, false)
+            }
+            let tool_dialect: u8 = match opt_str(ft, "tool_dialect", selector)? {
+                None | Some("native") => 0,
+                Some("claude_edit") => 1,
+                Some("codex_patch") => 2,
+                Some(other) => return Err(format!("{selector}: unknown tool_dialect {other:?}")),
             };
+            (
+                opt_str_id(ft, "reasoning_field", selector, &mut pool)?,
+                opt_bool(ft, "replay_reasoning", selector)?.unwrap_or(false),
+                opt_str_id(ft, "max_tokens_field", selector, &mut pool)?,
+                // When `[flags]` table is present, serde uses `default_true` for `structured`.
+                opt_bool(ft, "structured", selector)?.unwrap_or(true),
+                opt_bool(ft, "tools", selector)?.unwrap_or(false),
+                opt_bool(ft, "server_search", selector)?.unwrap_or(false),
+                tool_dialect,
+                opt_bool(ft, "strict_tools", selector)?.unwrap_or(false),
+            )
+        } else {
+            // When `[flags]` table is absent, serde uses `Flags::default()` (`structured: false`).
+            (u16::MAX, false, u16::MAX, false, false, false, 0, false)
+        };
 
         let packed_bits: u16 = u16::from(wire)
             | (u16::from(cache) << 2)
@@ -198,7 +216,9 @@ fn generate() -> Result<(), String> {
             | (u16::from(replay_reasoning) << 7)
             | (u16::from(structured) << 8)
             | (u16::from(tools) << 9)
-            | (u16::from(server_search) << 10);
+            | (u16::from(server_search) << 10)
+            | (u16::from(tool_dialect) << 11)
+            | (u16::from(strict_tools) << 13);
 
         let mut row_code = String::with_capacity(200);
         let _ = write!(

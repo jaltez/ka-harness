@@ -1435,6 +1435,10 @@ pub const RECAP_NS: &str = "x.ka.recap";
 /// (`append_branch_summary`). Engine-reserved `x.ka.*` prefix.
 pub const BRANCH_SUMMARY_NS: &str = "x.ka.branch_summary";
 
+/// Namespace of tool-argument repair telemetry (`x.ka.tool_repair`).
+/// Engine-reserved `x.ka.*` prefix.
+pub const TOOL_REPAIR_NS: &str = "x.ka.tool_repair";
+
 /// Append one engine-namespaced custom record to the strand at `path`.
 /// Shared by the session-flag appenders below; validation matches
 /// [`retitle`] (a real file carrying a strand header).

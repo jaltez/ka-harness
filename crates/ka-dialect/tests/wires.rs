@@ -1824,3 +1824,81 @@ async fn refusal_streams_fail_non_retryable_on_every_wire() {
     .await;
     assert_refused(&events);
 }
+
+#[tokio::test]
+async fn strict_tools_flag_emits_strict_on_openai_wires_only() {
+    let make_req = |dialect: Dialect, native_search: bool| {
+        let mut req = request(dialect, "");
+        req.native_search = native_search;
+        req.tools = vec![ka_dialect::speaker::ToolSpec {
+            name: "edit".into(),
+            description: "edit file".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        }];
+        req
+    };
+
+    // openai_chat with strict_tools = true emits function.strict = true
+    let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+    let dialect = dialect_for(
+        "openai_chat",
+        addr,
+        "[dialects.\"test/m\".flags]\nstrict_tools = true\n",
+    );
+    let _ = collect(&OpenaiChat::new(), make_req(dialect, false)).await;
+    let raw = captured.lock().clone().unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(body["tools"][0]["function"]["strict"], true);
+
+    // openai_chat default (strict_tools = false) omits strict
+    let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+    let dialect = dialect_for("openai_chat", addr, "");
+    let _ = collect(&OpenaiChat::new(), make_req(dialect, false)).await;
+    let raw = captured.lock().clone().unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert!(body["tools"][0]["function"].get("strict").is_none());
+
+    // openai_responses with strict_tools = true emits strict = true on function tools,
+    // and leaves server web_search untouched
+    let (addr, captured) = serve_sse(RESPONSES_BASIC).await;
+    let dialect = dialect_for(
+        "openai_responses",
+        addr,
+        "[dialects.\"test/m\".flags]\nstrict_tools = true\nserver_search = true\n",
+    );
+    let _ = collect(&OpenaiResponses::new(), make_req(dialect, true)).await;
+    let raw = captured.lock().clone().unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let tools = body["tools"].as_array().unwrap();
+    let func_tool = tools
+        .iter()
+        .find(|t| t["type"] == "function" && t["name"] == "edit")
+        .expect("edit function tool");
+    assert_eq!(func_tool["strict"], true);
+    let search_tool = tools
+        .iter()
+        .find(|t| t["type"] == "web_search")
+        .expect("server web_search tool");
+    assert!(search_tool.get("strict").is_none());
+
+    // anthropic_messages omits strict even when strict_tools = true
+    let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+    let dialect = dialect_for(
+        "anthropic_messages",
+        addr,
+        "[dialects.\"test/m\".flags]\nstrict_tools = true\n",
+    );
+    let _ = collect(&AnthropicMessages::new(), make_req(dialect, false)).await;
+    let raw = captured.lock().clone().unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert!(body["tools"][0].get("strict").is_none());
+}

@@ -114,18 +114,23 @@ async fn speak_openai(
             .tools
             .iter()
             .map(|t| {
+                let mut function = json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.parameters,
+                });
+                if dialect.flags.strict_tools {
+                    function["strict"] = json!(true);
+                }
                 json!({
                     "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    }
+                    "function": function,
                 })
             })
             .collect();
         body["tools"] = Value::Array(tools);
     }
+
     if let Some(schema) = &req.schema {
         body["response_format"] = json!({
             "type": "json_schema",

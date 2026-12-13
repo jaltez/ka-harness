@@ -1,6 +1,9 @@
 # ka dialect catalog — seed rows shipped in the binary.
 # Rows default to placeholder pricing (priced = false — surfaces never show
 # costs from unverified rows); vendor-verified rows set priced = true.
+# Optional [flags] tool knobs:
+#   tool_dialect = "native" | "claude_edit" | "codex_patch" (default "native")
+#   strict_tools = true | false (opt-in constrained decoding, default false)
 
 [dialects."anthropic/claude-sonnet-5"]
 wire = "anthropic_messages"
@@ -18,6 +21,7 @@ input_per_mtok = 3.0
 output_per_mtok = 15.0
 [dialects."anthropic/claude-sonnet-5".flags]
 reasoning_field = "thinking"
+tool_dialect = "claude_edit"
 [dialects."anthropic/claude-sonnet-5".effort_budgets]
 low = 2048
 medium = 8192
@@ -90,6 +94,8 @@ priced = true
 [dialects."deepseek/deepseek-flash".price]
 input_per_mtok = 0.30
 output_per_mtok = 1.20
+[dialects."deepseek/deepseek-flash".flags]
+tool_dialect = "claude_edit"
 
 # z.ai GLM-5.3 family: thinking is always on (thinking.type accepts only
 # "enabled"); depth is controlled by reasoning_effort (low/high/max,
@@ -198,6 +204,7 @@ ratio = 3.6
 priced = false
 [dialects."claude-plan/claude-sonnet-5".flags]
 reasoning_field = "thinking"
+tool_dialect = "claude_edit"
 [dialects."claude-plan/claude-sonnet-5".effort_budgets]
 low = 2048
 medium = 8192
@@ -217,6 +224,8 @@ ratio = 3.6
 priced = false
 [dialects."claude-plan/claude-opus-4".flags]
 reasoning_field = "thinking"
+tool_dialect = "claude_edit"
+
 [dialects."claude-plan/claude-opus-4".effort_budgets]
 low = 2048
 medium = 8192

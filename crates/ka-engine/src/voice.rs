@@ -430,7 +430,7 @@ pub struct Voice {
     /// and reused across steps/retries. Invalidated at turn start and
     /// wherever the visible hand set can change (`set_turn_tools`,
     /// `set_feature`, `restore_feature_snapshot`).
-    specs_cache: parking_lot::Mutex<Option<Vec<ToolSpec>>>,
+    specs_cache: parking_lot::Mutex<Option<(ka_dialect::ToolDialect, Vec<ToolSpec>)>>,
     /// Shared session tables behind the always-on hands (cron,
     /// monitors, checkpoints, tool catalogs). Cloned into the engine's
     /// `Ctx` so the tick loops and `tool_search` see live state.
@@ -504,6 +504,11 @@ pub struct Voice {
     /// during the turn: `(history_index_at_apply_time, Option<new_content>)`.
     /// Drained by `persist_delta` into `Record::ContextEdit` records.
     pending_strand_edits: Vec<(usize, Option<String>)>,
+    /// Tool-argument repair telemetry collected during the turn:
+    /// `(tool_name, call_id, repairs)`. Drained by `persist_delta` into
+    /// `Record::Custom { ns: "x.ka.tool_repair", .. }` records so repairs
+    /// are never silent in the strand log.
+    pending_tool_repairs: Vec<(String, String, Vec<String>)>,
     /// Persisted rows an in-turn digest has drained from the front of
     /// `history` since `set_persisted_len`. Queued strand edits are
     /// indexed into the engine's untruncated `record_ids`, so an edit
@@ -651,6 +656,7 @@ impl Voice {
             routing_debug_phase: false,
             persisted_len: 0,
             pending_strand_edits: Vec::new(),
+            pending_tool_repairs: Vec::new(),
             context_edit_backup: None,
             digest_drained: 0,
             hidden_images: std::collections::BTreeSet::new(),
@@ -1001,6 +1007,7 @@ impl Voice {
             routing_debug_phase: false,
             persisted_len: 0,
             pending_strand_edits: Vec::new(),
+            pending_tool_repairs: Vec::new(),
             context_edit_backup: None,
             digest_drained: 0,
             hidden_images: std::collections::BTreeSet::new(),
@@ -1239,6 +1246,29 @@ impl Voice {
     pub fn take_strand_edits(&mut self) -> Vec<(usize, Option<String>)> {
         self.rollback_context_edit();
         std::mem::take(&mut self.pending_strand_edits)
+    }
+
+    /// Drain tool-argument repair telemetry records accumulated since the last
+    /// drain (persisted by `engine::persist_delta` under `x.ka.tool_repair`).
+    pub fn take_tool_repairs(&mut self) -> Vec<(String, String, Vec<String>)> {
+        std::mem::take(&mut self.pending_tool_repairs)
+    }
+
+    async fn record_tool_repair(
+        &mut self,
+        tool: &str,
+        call_id: &str,
+        repairs: &[String],
+        events: &mpsc::Sender<Event>,
+    ) {
+        self.pending_tool_repairs
+            .push((tool.to_string(), call_id.to_string(), repairs.to_vec()));
+        events
+            .send(Event::Note {
+                message: format!("repaired {tool} args: {}", repairs.join(", ")),
+            })
+            .await
+            .ok();
     }
 
     /// Undo a model context edit the provider never accepted: history,
@@ -3306,15 +3336,17 @@ impl Voice {
         self
     }
 
-    fn specs(&self) -> Vec<ToolSpec> {
-        // built once per hand set and cached: the per-call build clones
-        // every description/schema, which steps and retries used to
-        // pay again on every round-trip. Invalidation points: turn
-        // start, push_hand, set_turn_tools, set_feature,
-        // set_feature_slot, restore_feature_snapshot.
+    fn specs(&self, tool_dialect: ka_dialect::ToolDialect) -> Vec<ToolSpec> {
+        // built once per (hand set, tool_dialect) and cached: the per-call
+        // build clones every description/schema, which steps and retries used
+        // to pay again on every round-trip. Invalidation points: turn start,
+        // push_hand, set_turn_tools, set_feature, set_feature_slot,
+        // restore_feature_snapshot, or a fallback hop to a different dialect.
         let mut cache = self.specs_cache.lock();
-        if let Some(cached) = cache.as_ref() {
-            return cached.clone();
+        if let Some((cached_dialect, cached)) = cache.as_ref() {
+            if *cached_dialect == tool_dialect {
+                return cached.clone();
+            }
         }
         // two filters stack: session feature toggles hide disabled
         // capabilities outright, the positive allowlist ([features]
@@ -3325,7 +3357,13 @@ impl Voice {
             .hands
             .iter()
             .filter_map(|h| {
-                let def = h.def();
+                let base = h.def();
+                let def = if base.name == "edit" && tool_dialect != ka_dialect::ToolDialect::Native
+                {
+                    crate::hands::edit::EditHand::def_for_dialect(tool_dialect)
+                } else {
+                    base
+                };
                 if (def.name == "context" && !self.model_edit)
                     || !features.tool_visible(&def.name)
                     || !self
@@ -3351,7 +3389,7 @@ impl Voice {
                 description: s.description.clone(),
             })
             .collect();
-        *cache = Some(specs.clone());
+        *cache = Some((tool_dialect, specs.clone()));
         specs
     }
 
@@ -3662,7 +3700,7 @@ impl Voice {
         // the offered hands are the source of truth for what the prompt
         // may tell the model to reach (specs rebuild per request; this
         // prompt is built once per turn)
-        let visible_specs = self.specs();
+        let visible_specs = self.specs(dialect.flags.tool_dialect);
         let bash_visible = visible_specs.iter().any(|s| s.name == "bash");
         let pathfinder_visible = visible_specs.iter().any(|s| s.name == "pathfinder");
         if !self.cli_mcp_servers.is_empty() {
@@ -3777,7 +3815,7 @@ impl Voice {
                 dialect: dialect.clone(),
                 system: system.clone(),
                 messages: self.speak_messages(),
-                tools: self.specs(),
+                tools: self.specs(dialect.flags.tool_dialect),
                 token: token.clone(),
                 cache_key: None,
                 session_id: self.session_id.clone(),
@@ -4923,6 +4961,17 @@ impl Voice {
         steers: &mut Vec<String>,
         queue: &mut VecDeque<String>,
     ) -> Result<std::sync::Arc<dyn Hand>, ToolOutput> {
+        // Normalize edit dialect aliases and strip hallucinated trailing keys
+        // before loop-gating, hooks, protected-path checks, and execution —
+        // recording every repair so nothing is repaired silently.
+        if call.tool == "edit" && self.hands.iter().any(|h| h.def().name == "edit") {
+            let (normalized, repairs) = crate::hands::edit::normalize_edit_args(&call.arguments);
+            if !repairs.is_empty() {
+                call.arguments = normalized;
+                self.record_tool_repair(&call.tool, &call.id, &repairs, events)
+                    .await;
+            }
+        }
         // loop-guard key (bash's `description` is a label, not behaviour)
         let sig = loop_signature(&call.tool, &call.arguments);
         *self.state.loop_counts.entry(sig.clone()).or_insert(0) += 1;
@@ -6899,6 +6948,14 @@ fn primary_argument(call: &ToolCall) -> String {
     let path = arg("path");
     if !path.is_empty() {
         return path;
+    }
+    if call.tool == "edit" {
+        if let Some(first) = crate::hands::edit::target_paths(&call.arguments)
+            .into_iter()
+            .next()
+        {
+            return first;
+        }
     }
     arg("pattern")
 }
@@ -10923,7 +10980,7 @@ mod tests {
             ka_protocol::Mode::Allow,
             5,
         );
-        let specs = voice.specs();
+        let specs = voice.specs(ka_dialect::ToolDialect::Native);
         let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         for mutating in ["bash", "edit", "write", "jobs"] {
             assert!(
@@ -12943,5 +13000,194 @@ mod tests {
             }
         }
         assert_eq!((started, closed), (1, 1), "every started call is closed");
+    }
+
+    #[tokio::test]
+    async fn voice_advertises_dialect_edit_schema_and_records_repair_telemetry() {
+        use ka_dialect::speaker::{SpeakRequest, StreamEvent, ToolCall};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir =
+            std::env::temp_dir().join(format!("ka-voice-tool-dialect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("demo.txt");
+        std::fs::write(&target, "hello world\n").unwrap();
+
+        struct DialectSpeaker {
+            step: AtomicUsize,
+            seen_edit_params: Arc<parking_lot::Mutex<Vec<serde_json::Value>>>,
+        }
+        impl Speaker for DialectSpeaker {
+            fn speak<'a>(
+                &'a self,
+                req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> ka_dialect::speaker::SpeakFuture<'a> {
+                if let Some(edit) = req.tools.iter().find(|t| t.name == "edit") {
+                    self.seen_edit_params.lock().push(edit.parameters.clone());
+                }
+                let step = self.step.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    match step {
+                        0 => {
+                            out.send(StreamEvent::Call(ToolCall {
+                                id: "c_read".into(),
+                                tool: "read".into(),
+                                arguments: serde_json::json!({ "path": "demo.txt" }),
+                            }))
+                            .await
+                            .ok();
+                        }
+                        1 => {
+                            out.send(StreamEvent::Call(ToolCall {
+                                id: "c_edit".into(),
+                                tool: "edit".into(),
+                                arguments: serde_json::json!({
+                                    "file_path": "demo.txt",
+                                    "old_string": "hello",
+                                    "new_string": "goodbye",
+                                    "requireUnique": true,
+                                    "in_file": "demo.txt"
+                                }),
+                            }))
+                            .await
+                            .ok();
+                        }
+                        _ => {
+                            out.send(StreamEvent::Text("done".into())).await.ok();
+                        }
+                    }
+                    out.send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage::default(),
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+
+        let catalog = Catalog::parse(
+            r#"
+[dialects."test/claude"]
+wire = "anthropic_messages"
+base_url = "http://127.0.0.1:1"
+context = 100000
+[dialects."test/claude".flags]
+tool_dialect = "claude_edit"
+
+[dialects."test/codex"]
+wire = "openai_responses"
+base_url = "http://127.0.0.1:1"
+context = 100000
+[dialects."test/codex".flags]
+tool_dialect = "codex_patch"
+"#,
+        )
+        .unwrap();
+
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let speaker = Arc::new(DialectSpeaker {
+            step: AtomicUsize::new(0),
+            seen_edit_params: seen.clone(),
+        });
+        let mut voice = Voice::new(catalog, dir.clone(), ka_protocol::Mode::Allow, 5)
+            .with_speaker(Wire::AnthropicMessages, speaker.clone())
+            .with_speaker(Wire::OpenaiResponses, speaker);
+        voice.snapshot_sink().lock().set_strand("tool-dialect-test");
+
+        let (_cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let mut steers = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut guards = GuardRuntime::default();
+        let _ = voice
+            .turn(
+                "test/claude",
+                "edit demo".into(),
+                &mut cmd_rx,
+                &evt_tx,
+                &mut steers,
+                &mut queue,
+                &mut guards,
+                None,
+                Vec::new(),
+            )
+            .await;
+
+        let mut notes = Vec::new();
+        while let Some(evt) = evt_rx.recv().await {
+            match evt {
+                Event::Note { message } => notes.push(message),
+                Event::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+
+        // 1. Advertised schema matched ClaudeEdit dialect
+        let params = seen.lock();
+        assert!(!params.is_empty());
+        assert!(params[0]["properties"].get("file_path").is_some());
+        assert!(params[0]["properties"].get("old_string").is_some());
+        assert!(params[0]["properties"].get("ops").is_none());
+        drop(params);
+
+        // 2. Edit executed cleanly through canonical read-ledger path
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "goodbye world\n");
+
+        // 3. Visible repair telemetry surfaced as Note AND queued for strand
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("repaired edit args") && n.contains("stripped:requireUnique")),
+            "expected repair note, got: {notes:?}"
+        );
+        let queued = voice.take_tool_repairs();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].0, "edit");
+        assert_eq!(queued[0].1, "c_edit");
+        assert!(queued[0].2.contains(&"alias:file_path->path".to_string()));
+        assert!(queued[0].2.contains(&"stripped:requireUnique".to_string()));
+        assert!(queued[0].2.contains(&"stripped:in_file".to_string()));
+
+        // 4. Switching dialect to CodexPatch advertises the patch schema
+        let codex_specs = voice.specs(ka_dialect::ToolDialect::CodexPatch);
+        let codex_edit = codex_specs.iter().find(|s| s.name == "edit").unwrap();
+        assert!(codex_edit.parameters["properties"].get("patch").is_some());
+        assert!(
+            codex_edit.parameters["properties"]
+                .get("file_path")
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_patch_targeting_protected_path_triggers_protected_gate() {
+        let dir = std::env::temp_dir().join(format!("ka-voice-patch-prot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let catalog = Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 100000\n",
+        )
+        .unwrap();
+        let voice = Voice::new(catalog, dir.clone(), ka_protocol::Mode::Allow, 5);
+        let call = ToolCall {
+            id: "c1".into(),
+            tool: "edit".into(),
+            arguments: serde_json::json!({
+                "patch": "*** Begin Patch\n*** Update File: .git/config\n@@\n-[core]\n+[core] # hacked\n*** End Patch\n"
+            }),
+        };
+        let gate = voice.gate(crate::hands::Clearance::Write, &call);
+        assert!(
+            matches!(gate, Gate::Ask { reviewable: false, ref question } if question.contains("PROTECTED") && question.contains(".git/config")),
+            "codex patch targeting .git/config must hit protected gate: {gate:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

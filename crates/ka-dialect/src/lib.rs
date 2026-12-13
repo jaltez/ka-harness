@@ -15,7 +15,10 @@ pub mod wire_anthropic;
 pub mod wire_openai;
 pub mod wire_responses;
 
-pub use dialects::{Catalog, Dialect, Discovery, Selector, SelectorError, Wire, parse_selector};
+pub use dialects::{
+    Catalog, Dialect, Discovery, Selector, SelectorError, ToolDialect, Wire, parse_selector,
+};
+
 pub use discovery::{FoundModel, discover_lmstudio, discover_ollama, discover_openai_compatible};
 pub use speaker::{
     ImagePart, SpeakFuture, SpeakRequest, Speaker, StreamEvent, ToolCall, ToolResult, ToolSpec,
