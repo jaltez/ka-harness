@@ -183,7 +183,9 @@ impl FeatureToggles {
         for spec in &self.disabled {
             let hit = match spec {
                 FeatureSpec::Tool(name) => tool == name,
-                FeatureSpec::Agents => tool == "delegate" || tool == "tasks",
+                FeatureSpec::Agents => {
+                    tool == "delegate" || tool == "tasks" || tool == "external_agent"
+                }
                 FeatureSpec::Web => tool == "web_search" || tool == "web_fetch",
                 FeatureSpec::Lsp => tool.starts_with("lsp_"),
                 FeatureSpec::Debug => tool == "debug",

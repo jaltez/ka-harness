@@ -27,6 +27,22 @@ const OUT_CHANNEL_CAP: usize = 512;
 /// Maximum concurrent active sessions per ACP process.
 const MAX_SESSIONS: usize = 16;
 
+/// Baseline ACP protocol version (v1 wire contract).
+const ACP_PROTOCOL_V1: u64 = 1;
+
+/// ACP v2 preview protocol version (fully v1-wire compatible).
+const ACP_PROTOCOL_V2: u64 = 2;
+
+/// Negotiate the ACP protocol version from `initialize` params.
+/// Accepts `1` or `2` (clamping newer client versions to `2` and defaulting
+/// omitted/invalid versions to `1` for full v1 backwards compatibility).
+fn negotiate_protocol_version(params: &Value) -> u64 {
+    match params.get("protocolVersion").and_then(Value::as_u64) {
+        Some(v) if v >= ACP_PROTOCOL_V2 => ACP_PROTOCOL_V2,
+        _ => ACP_PROTOCOL_V1,
+    }
+}
+
 enum BoundedLine {
     Line(String),
     TooLong,
@@ -182,12 +198,29 @@ where
                 }
             }
             Some(m) if m == "initialize" => {
+                let negotiated = negotiate_protocol_version(&msg["params"]);
                 let _ = out_tx
                     .send(rpc_result(
                         id,
                         json!({
-                            "protocolVersion": 1,
-                            "agentCapabilities": {"loadSession": true},
+                            "protocolVersion": negotiated,
+                            "supportedProtocolVersions": [ACP_PROTOCOL_V1, ACP_PROTOCOL_V2],
+                            "agentInfo": {
+                                "name": "ka",
+                                "version": env!("CARGO_PKG_VERSION"),
+                            },
+                            "agentCapabilities": {
+                                "loadSession": true,
+                                "promptCapabilities": {
+                                    "embeddedContext": false,
+                                    "image": false,
+                                    "audio": false,
+                                },
+                                "acpV2Preview": {
+                                    "supported": true,
+                                    "harnessHosting": true,
+                                },
+                            },
                             "authMethods": [],
                         }),
                     ))
@@ -912,5 +945,64 @@ mod tests {
         );
         assert!(!text.contains("\"error\""), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ACP `initialize` negotiates both `protocolVersion: 1` and
+    /// `protocolVersion: 2` gracefully while advertising v1 + v2 preview
+    /// capabilities and keeping v1 wire compatibility intact.
+    #[tokio::test]
+    async fn initialize_accepts_protocol_v1_and_v2() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (mut to_server, server_stdin) = tokio::io::duplex(64 * 1024);
+        let (from_server, server_stdout) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let _ = run_loop(server_stdin, server_stdout, &[]).await;
+        });
+
+        let mut reader = BufReader::new(from_server);
+        let mut line = String::new();
+
+        // v1 request
+        to_server
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n",
+            )
+            .await
+            .unwrap();
+        to_server.flush().await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let v1: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v1["id"], json!(1));
+        assert_eq!(v1["result"]["protocolVersion"], json!(1));
+        assert_eq!(v1["result"]["supportedProtocolVersions"], json!([1, 2]));
+        assert_eq!(
+            v1["result"]["agentCapabilities"]["loadSession"],
+            json!(true)
+        );
+        assert_eq!(
+            v1["result"]["agentCapabilities"]["acpV2Preview"]["supported"],
+            json!(true)
+        );
+
+        // v2 request
+        to_server
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":2}}\n",
+            )
+            .await
+            .unwrap();
+        to_server.flush().await.unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let v2: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v2["id"], json!(2));
+        assert_eq!(v2["result"]["protocolVersion"], json!(2));
+        assert_eq!(v2["result"]["supportedProtocolVersions"], json!([1, 2]));
+        assert_eq!(
+            v2["result"]["agentCapabilities"]["acpV2Preview"]["harnessHosting"],
+            json!(true)
+        );
     }
 }

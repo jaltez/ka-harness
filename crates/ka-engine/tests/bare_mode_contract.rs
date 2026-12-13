@@ -608,3 +608,53 @@ async fn safe_mode_keeps_llm_guards_dark_and_gate_posture_on() {
     conventions::set_bare_mode(false);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn safe_mode_hides_external_agent_hand() {
+    use ka_engine::config::ExternalAgentConfig;
+    use ka_protocol::Event;
+
+    let guard = BareModeGuard::new(true);
+    let dir = std::env::temp_dir().join(format!("ka-bare-ext-acp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mk_cfg = || ka_engine::Config {
+        cwd: Some(dir.to_string_lossy().into_owned()),
+        external_agents: vec![ExternalAgentConfig {
+            name: "codex".to_string(),
+            command: "echo".to_string(),
+            args: Vec::new(),
+            timeout_secs: Some(30),
+            description: Some("external reviewer".to_string()),
+            allow_permissions: None,
+        }],
+        ..Default::default()
+    };
+
+    let inventory_tools = |cfg| async move {
+        let mut handle = ka_engine::spawn(cfg);
+        drop(handle.commands);
+        while let Some(evt) = handle.events.recv().await {
+            if let Event::Inventory { tools, .. } = evt {
+                return tools;
+            }
+        }
+        Vec::new()
+    };
+
+    let bare_tools = inventory_tools(mk_cfg()).await;
+    assert!(
+        !bare_tools.iter().any(|t| t == "external_agent"),
+        "external_agent must NOT register in --safe-mode: {bare_tools:?}"
+    );
+
+    guard.set(false);
+    let normal_tools = inventory_tools(mk_cfg()).await;
+    assert!(
+        normal_tools.iter().any(|t| t == "external_agent"),
+        "external_agent must register when bare_mode is off: {normal_tools:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1581,6 +1581,7 @@ async fn mcp_cache_registers_tools_without_waiting_on_the_server() {
         oauth_scopes: Vec::new(),
         bearer_token_env: None,
         headers_helper: None,
+        protocol_mode: None,
     };
     // legacy-shape cache: a dotted name written before sanitization —
     // load must re-derive `demo__fetch`.
@@ -1664,6 +1665,7 @@ async fn mcp_cache_miss_reports_the_dead_server() {
             oauth_scopes: Vec::new(),
             bearer_token_env: None,
             headers_helper: None,
+            protocol_mode: None,
         }],
         ..Default::default()
     };

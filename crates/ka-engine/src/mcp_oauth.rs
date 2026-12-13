@@ -1159,6 +1159,7 @@ mod tests {
             oauth_scopes: vec!["mcp".into()],
             bearer_token_env: None,
             headers_helper: None,
+            protocol_mode: None,
         };
         let key = server_key(&cfg);
         let tokens = TokenSet {
@@ -1568,6 +1569,7 @@ mod tests {
             oauth_scopes: vec!["mcp:read".into()],
             bearer_token_env: None,
             headers_helper: None,
+            protocol_mode: None,
         }
     }
 

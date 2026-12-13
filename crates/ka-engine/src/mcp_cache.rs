@@ -180,6 +180,7 @@ mod tests {
             oauth_scopes: Vec::new(),
             bearer_token_env: None,
             headers_helper: None,
+            protocol_mode: None,
         }
     }
 

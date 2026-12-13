@@ -485,6 +485,56 @@ pub const DEFAULT_CODE_TIMEOUT_MS: u64 = 10_000;
 /// Default QuickJS heap cap for one `code` script run (megabytes).
 pub const DEFAULT_CODE_MEMORY_MB: u32 = 16;
 
+/// Default timeout in seconds for one opt-in external ACP agent turn (120 s).
+pub const DEFAULT_EXTERNAL_AGENT_TIMEOUT_SECS: u64 = 120;
+/// Hard cap for `[[external_agents]] timeout_secs` (3600 s).
+pub const MAX_EXTERNAL_AGENT_TIMEOUT_SECS: u64 = 3600;
+
+/// One opt-in external ACP coding agent (`[[external_agents]]` in `ka.toml`).
+///
+/// Enables cross-vendor delegation over stdio ACP JSON-RPC 2.0 via the
+/// `external_agent` hand (`Clearance::Exec`). Strictly off in `--safe-mode`
+/// and never registered when `external_agents` is empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAgentConfig {
+    /// Logical agent name addressed as `external_agent(agent="<name>", ...)`.
+    pub name: String,
+    /// Executable command or path speaking ACP JSON-RPC 2.0 over stdio.
+    pub command: String,
+    /// Arguments passed to the executable (e.g. `["acp"]`).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Per-turn wall-clock timeout in seconds (default 120, max 3600).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Optional model-facing description of this external agent's strengths.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Explicitly allow `allow_once` replies to `session/request_permission`
+    /// requests from this agent (default `false` — unexpected permission
+    /// requests are auto-denied fail-closed).
+    #[serde(default)]
+    pub allow_permissions: Option<bool>,
+}
+
+impl ExternalAgentConfig {
+    /// Effective per-turn timeout (default 120 s, clamped to 1..=3600 s).
+    pub fn effective_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(
+            self.timeout_secs
+                .unwrap_or(DEFAULT_EXTERNAL_AGENT_TIMEOUT_SECS)
+                .clamp(1, MAX_EXTERNAL_AGENT_TIMEOUT_SECS),
+        )
+    }
+
+    /// Whether unexpected `session/request_permission` requests may be
+    /// approved (`allow_once`); defaults to `false` (fail-closed deny).
+    pub fn permissions_allowed(&self) -> bool {
+        self.allow_permissions.unwrap_or(false)
+    }
+}
+
 /// Delegate & team settings ([delegate]; EXT-12). The `delegate` hand
 /// itself needs no config; this table currently carries only the agent
 /// teams cap.
@@ -1617,6 +1667,10 @@ pub struct Config {
     /// Local-only harness hit-counter settings (`[metrics]`).
     #[serde(default)]
     pub metrics: MetricsConfig,
+    /// Opt-in external ACP coding agents (`[[external_agents]]`), exposed via
+    /// the `external_agent` hand (strictly off in `--safe-mode`).
+    #[serde(default)]
+    pub external_agents: Vec<ExternalAgentConfig>,
 }
 
 impl Config {
@@ -1867,6 +1921,26 @@ impl Config {
                     "[classifier] domains: unknown domain {domain:?} (expected one of: {})",
                     CLASSIFIER_DOMAINS.join(", ")
                 ));
+            }
+        }
+        // [[external_agents]]: require non-empty name & command, and bounded timeout
+        for agent in &self.external_agents {
+            if agent.name.trim().is_empty() {
+                return Err("[[external_agents]]: name must not be empty".to_string());
+            }
+            if agent.command.trim().is_empty() {
+                return Err(format!(
+                    "[[external_agents]] {}: command must not be empty",
+                    agent.name
+                ));
+            }
+            if let Some(secs) = agent.timeout_secs {
+                if secs == 0 || secs > MAX_EXTERNAL_AGENT_TIMEOUT_SECS {
+                    return Err(format!(
+                        "[[external_agents]] {}: timeout_secs {secs} is out of range (1-{MAX_EXTERNAL_AGENT_TIMEOUT_SECS})",
+                        agent.name
+                    ));
+                }
             }
         }
         Ok(())
@@ -2280,6 +2354,22 @@ impl Config {
         }
         if other.metrics.local_log.is_some() {
             self.metrics.local_log = other.metrics.local_log;
+        }
+        if !other.external_agents.is_empty() {
+            // union by name; upper layer wins on collision (same as [[mcp]])
+            let names: Vec<&str> = other
+                .external_agents
+                .iter()
+                .map(|a| a.name.as_str())
+                .collect();
+            let lower = self
+                .external_agents
+                .drain(..)
+                .filter(|a| !names.contains(&a.name.as_str()))
+                .collect::<Vec<_>>();
+            let mut merged = other.external_agents;
+            merged.extend(lower);
+            self.external_agents = merged;
         }
     }
 
@@ -5143,5 +5233,90 @@ expires_after_model = "openai/gpt-5.4"
             .is_err()
         );
         assert!(Config::parse_layer("[metrics]\nremote_url = \"https://x\"\n", "bad").is_err());
+    }
+
+    #[test]
+    fn external_agents_strict_toml_validation_and_overlay() {
+        let mut base = Config::parse_layer(
+            r#"
+[[external_agents]]
+name = "codex"
+command = "codex"
+args = ["acp"]
+timeout_secs = 90
+description = "OpenAI Codex reviewer"
+"#,
+            "user",
+        )
+        .unwrap();
+        assert_eq!(base.external_agents.len(), 1);
+        assert_eq!(base.external_agents[0].name, "codex");
+        assert_eq!(base.external_agents[0].args, ["acp"]);
+        assert_eq!(
+            base.external_agents[0].effective_timeout(),
+            std::time::Duration::from_secs(90)
+        );
+        assert!(!base.external_agents[0].permissions_allowed());
+
+        // Upper layer overrides matching name and preserves distinct agents
+        let upper = Config::parse_layer(
+            r#"
+[[external_agents]]
+name = "codex"
+command = "/usr/local/bin/codex"
+timeout_secs = 180
+
+[[external_agents]]
+name = "claude"
+command = "claude"
+args = ["--acp"]
+"#,
+            "project",
+        )
+        .unwrap();
+        base.overlay(upper);
+        assert_eq!(base.external_agents.len(), 2);
+        let codex = base
+            .external_agents
+            .iter()
+            .find(|a| a.name == "codex")
+            .unwrap();
+        assert_eq!(codex.command, "/usr/local/bin/codex");
+        assert_eq!(codex.timeout_secs, Some(180));
+
+        // Strict TOML rejects unknown fields
+        let bad_key = Config::parse_layer(
+            r#"
+[[external_agents]]
+name = "pi"
+command = "pi"
+bogus_key = true
+"#,
+            "u",
+        );
+        assert!(bad_key.is_err(), "unknown key must fail strict TOML parse");
+
+        // Validation rejects empty name, empty command, and out-of-range timeout
+        assert!(
+            Config::parse_layer("[[external_agents]]\nname = \"\"\ncommand = \"x\"\n", "u")
+                .is_err()
+        );
+        assert!(
+            Config::parse_layer("[[external_agents]]\nname = \"a\"\ncommand = \"\"\n", "u")
+                .is_err()
+        );
+        assert!(
+            Config::parse_layer(
+                "[[external_agents]]\nname = \"a\"\ncommand = \"x\"\ntimeout_secs = 0\n",
+                "u"
+            )
+            .is_err()
+        );
+
+        let schema = Config::schema_json().unwrap();
+        assert!(
+            schema.contains("\"external_agents\""),
+            "schema missing external_agents"
+        );
     }
 }

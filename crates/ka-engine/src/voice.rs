@@ -601,6 +601,10 @@ pub struct Voice {
     /// `CodeRouter`, receiver drained inside `in_flight` select!).
     code_ask_tx: mpsc::Sender<CodeAskRequest>,
     code_ask_rx: mpsc::Receiver<CodeAskRequest>,
+    /// Interactive ask bridge for SEP-2322 MRTR mid-call MCP elicitation
+    /// (`resultType: "input_required"`).
+    elicit_ask_tx: crate::mcp::MrtrAskBridge,
+    elicit_ask_rx: mpsc::Receiver<crate::mcp::MrtrAskRequest>,
     /// Adaptive effort routing (`[routing]`): explore / edit / debug levels.
     routing_explore_effort: Option<String>,
     routing_edit_effort: Option<String>,
@@ -692,6 +696,7 @@ impl Voice {
         }
         let jobs = tables.jobs.clone();
         let (code_ask_tx, code_ask_rx) = mpsc::channel(8);
+        let (elicit_ask_tx, elicit_ask_rx) = mpsc::channel(8);
         Self {
             catalog,
             speakers: Default::default(),
@@ -778,6 +783,8 @@ impl Voice {
             frozen_workspace_summary: None,
             code_ask_tx,
             code_ask_rx,
+            elicit_ask_tx,
+            elicit_ask_rx,
             routing_explore_effort: None,
             routing_edit_effort: None,
             routing_debug_effort: None,
@@ -863,6 +870,11 @@ impl Voice {
     /// Sender end of the interactive ask bridge for `code` scripts.
     pub fn code_ask_sender(&self) -> mpsc::Sender<CodeAskRequest> {
         self.code_ask_tx.clone()
+    }
+
+    /// Sender end of the interactive ask bridge for SEP-2322 MRTR MCP elicitation.
+    pub fn elicit_ask_sender(&self) -> crate::mcp::MrtrAskBridge {
+        self.elicit_ask_tx.clone()
     }
 
     /// Register an extra tool (MCP hands arrive after async discovery).
@@ -1049,6 +1061,7 @@ impl Voice {
         let todos = crate::hands::todo::slot();
         let tables = crate::hands::Tables::new();
         let (code_ask_tx, code_ask_rx) = mpsc::channel(8);
+        let (elicit_ask_tx, elicit_ask_rx) = mpsc::channel(8);
         let mut hands =
             crate::hands::registry_with_pathfinder(slot.clone(), todos.clone(), tables.clone());
         // Research voices are read-only by contract even when the
@@ -1143,6 +1156,8 @@ impl Voice {
             frozen_workspace_summary: None,
             code_ask_tx,
             code_ask_rx,
+            elicit_ask_tx,
+            elicit_ask_rx,
             routing_explore_effort: None,
             routing_edit_effort: None,
             routing_debug_effort: None,
@@ -5185,6 +5200,10 @@ impl Voice {
                 pump_pending!();
                 let mut mode_change: Option<ka_protocol::Mode> = None;
                 let mut pending_code_ask: Option<(AskId, oneshot::Sender<bool>)> = None;
+                let mut pending_elicit_ask: Option<(
+                    AskId,
+                    oneshot::Sender<crate::mcp::MrtrAskReply>,
+                )> = None;
                 while !in_flight.is_empty() {
                     tokio::select! {
                         biased;
@@ -5194,6 +5213,9 @@ impl Voice {
                             None | Some(Command::Abort) => {
                                 if let Some((_, reply)) = pending_code_ask.take() {
                                     let _ = reply.send(false);
+                                }
+                                if let Some((_, reply)) = pending_elicit_ask.take() {
+                                    let _ = reply.send(crate::mcp::MrtrAskReply::Cancel);
                                 }
                                 aborted = true;
                                 break;
@@ -5205,6 +5227,12 @@ impl Voice {
                                     } else {
                                         pending_code_ask = Some((ask_id, reply));
                                     }
+                                } else if let Some((ask_id, reply)) = pending_elicit_ask.take() {
+                                    if ask_id == question {
+                                        let _ = reply.send(crate::mcp::MrtrAskReply::Choice(choice));
+                                    } else {
+                                        pending_elicit_ask = Some((ask_id, reply));
+                                    }
                                 }
                             }
                             Some(Command::Steer { text }) => steers.push(text),
@@ -5212,7 +5240,7 @@ impl Voice {
                             Some(Command::SetMode { mode }) => mode_change = Some(mode),
                             Some(_) => {}
                         },
-                        Some(req) = self.code_ask_rx.recv(), if pending_code_ask.is_none() => {
+                        Some(req) = self.code_ask_rx.recv(), if pending_code_ask.is_none() && pending_elicit_ask.is_none() => {
                             self.state.ask_counter += 1;
                             let id = AskId(format!("code-ask-{}", self.state.ask_counter));
                             events
@@ -5230,6 +5258,31 @@ impl Voice {
                                 .await
                                 .ok();
                             pending_code_ask = Some((id, req.reply));
+                        }
+                        Some(req) = self.elicit_ask_rx.recv(), if pending_code_ask.is_none() && pending_elicit_ask.is_none() => {
+                            if self.mode == ka_protocol::Mode::DontAsk
+                                || self.prompt_policy == crate::config::PromptPolicy::Deny
+                            {
+                                let _ = req.reply.send(crate::mcp::MrtrAskReply::Unavailable);
+                            } else {
+                                self.state.ask_counter += 1;
+                                let id = AskId(format!(
+                                    "mcp-mrtr-{}-{}",
+                                    req.server, self.state.ask_counter
+                                ));
+                                events
+                                    .send(Event::Ask {
+                                        id: id.clone(),
+                                        questions: vec![AskQuestion {
+                                            text: format!("mcp {}: {}", req.server, req.ask.question),
+                                            options: req.ask.options,
+                                            detail: None,
+                                        }],
+                                    })
+                                    .await
+                                    .ok();
+                                pending_elicit_ask = Some((id, req.reply));
+                            }
                         }
                         joined = in_flight.join_next() => match joined {
                             Some(Ok(results)) => {

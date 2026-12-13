@@ -21,6 +21,7 @@ pub use bash::BashHand;
 pub mod bashp;
 pub mod debug;
 pub mod edit;
+pub mod external_acp;
 pub mod generate_image;
 pub mod git;
 pub mod git_snapshots;

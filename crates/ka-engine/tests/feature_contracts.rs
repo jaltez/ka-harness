@@ -3109,6 +3109,7 @@ fn ext04_tool_filter_disabled_wins() {
         oauth_scopes: Vec::new(),
         bearer_token_env: None,
         headers_helper: None,
+        protocol_mode: None,
     };
     let c = cfg(&["read_a", "read_b"], &["read_b"]);
     assert!(c.tool_enabled("read_a", "srv__read_a"));
@@ -3152,6 +3153,7 @@ fn ext04_approval_ask_bypass_resolution() {
         oauth_scopes: Vec::new(),
         bearer_token_env: None,
         headers_helper: None,
+        protocol_mode: None,
     };
     let mk = |approval| {
         let mut v = Voice::new(

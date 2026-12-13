@@ -146,6 +146,40 @@ pub struct McpServerConfig {
     /// capped at 8 KiB; failures surface as the connect error).
     #[serde(default)]
     pub headers_helper: Option<String>,
+    /// MCP transport negotiation mode (`auto` [default] | `stateless` |
+    /// `legacy`). `stateless` uses MCP `2026-07-28` stateless Streamable
+    /// HTTP (`server/discover` + per-request `_meta`, no `Mcp-Session-Id`).
+    #[serde(default)]
+    pub protocol_mode: Option<McpProtocolMode>,
+}
+
+/// MCP transport protocol negotiation mode (`protocol_mode` in `[[mcp]]`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum McpProtocolMode {
+    /// Automatic negotiation (default): probes stateless `2026-07-28`
+    /// `server/discover` on HTTP servers when advertised, falling back
+    /// cleanly to stateful `initialize` + `Mcp-Session-Id` (and legacy SSE
+    /// on 404/405).
+    #[default]
+    Auto,
+    /// Force MCP `2026-07-28` stateless Streamable HTTP (`server/discover` and
+    /// `_meta` version/capabilities per request, without `Mcp-Session-Id`).
+    /// Applies to `url` servers only.
+    Stateless,
+    /// Force legacy stateful `initialize` + `Mcp-Session-Id` (or stdio)
+    /// without probing `server/discover`.
+    Legacy,
 }
 
 impl McpServerConfig {
@@ -175,6 +209,10 @@ impl McpServerConfig {
                 ("oauth_scopes", !self.oauth_scopes.is_empty()),
                 ("bearer_token_env", self.bearer_token_env.is_some()),
                 ("headers_helper", self.headers_helper.is_some()),
+                (
+                    "protocol_mode = \"stateless\"",
+                    self.protocol_mode == Some(McpProtocolMode::Stateless),
+                ),
             ] {
                 if set {
                     return Err(format!(
@@ -244,6 +282,11 @@ impl McpServerConfig {
     /// unset).
     pub fn effective_output_limit(&self) -> Option<usize> {
         self.output_limit.filter(|l| *l > 0)
+    }
+
+    /// The effective protocol negotiation mode (default [`McpProtocolMode::Auto`]).
+    pub fn effective_protocol_mode(&self) -> McpProtocolMode {
+        self.protocol_mode.unwrap_or_default()
     }
 }
 
@@ -316,8 +359,128 @@ pub struct McpPrompt {
     pub arguments: Vec<String>,
 }
 
-/// Protocol version ka speaks (negotiation tolerates others).
+/// Baseline stateful protocol version ka speaks (negotiation tolerates others).
 const PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// MCP `2026-07-28` stateless Streamable HTTP protocol version.
+pub const PROTOCOL_VERSION_STATELESS: &str = "2026-07-28";
+
+/// `_meta` key carrying the protocol version on stateless HTTP requests.
+pub const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+
+/// `_meta` key carrying client capabilities on stateless HTTP requests.
+pub const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+
+/// Maximum multi-round-trip (MRTR) elicitation loops per single tool call.
+pub const MAX_MRTR_ROUNDS: usize = 5;
+
+/// Result of an MCP `2026-07-28` `server/discover` RPC.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ServerDiscovery {
+    /// Protocol versions advertised by the server.
+    pub protocol_versions: Vec<String>,
+    /// Server capabilities object returned by `server/discover`.
+    pub capabilities: Value,
+    /// Server identity object (`serverInfo`), if provided.
+    pub server_info: Value,
+}
+
+impl ServerDiscovery {
+    /// Parse a JSON-RPC `server/discover` result object.
+    fn from_value(value: &Value) -> Self {
+        let mut protocol_versions: Vec<String> = value
+            .get("protocolVersions")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if protocol_versions.is_empty() {
+            if let Some(single) = value.get("protocolVersion").and_then(Value::as_str) {
+                protocol_versions.push(single.to_string());
+            }
+        }
+        Self {
+            protocol_versions,
+            capabilities: value
+                .get("capabilities")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+            server_info: value
+                .get("serverInfo")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+        }
+    }
+
+    /// Pick the highest advertised stateless-capable version (`>= 2026-07-28`),
+    /// preferring [`PROTOCOL_VERSION_STATELESS`] when explicitly advertised.
+    pub fn negotiated_stateless_version(&self) -> Option<String> {
+        if self
+            .protocol_versions
+            .iter()
+            .any(|v| v == PROTOCOL_VERSION_STATELESS)
+        {
+            return Some(PROTOCOL_VERSION_STATELESS.to_string());
+        }
+        self.protocol_versions
+            .iter()
+            .filter(|v| is_stateless_version(v))
+            .max()
+            .cloned()
+    }
+
+    /// Whether the server advertised a stateless-capable protocol version.
+    pub fn supports_stateless(&self) -> bool {
+        self.negotiated_stateless_version().is_some()
+    }
+}
+
+/// True when `version` is an ISO `YYYY-MM-DD` MCP version `>= 2026-07-28`.
+fn is_stateless_version(version: &str) -> bool {
+    let b = version.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+        && version >= PROTOCOL_VERSION_STATELESS
+}
+
+/// Client capabilities advertised in stateless `_meta`.
+fn stateless_client_capabilities() -> Value {
+    json!({
+        "roots": {},
+        "elicitation": {},
+    })
+}
+
+/// Attach MCP `2026-07-28` stateless `_meta` version & capabilities onto a
+/// JSON-RPC `params` object, preserving any caller-supplied `_meta` entries.
+fn attach_stateless_meta(params: Value, version: &str) -> Value {
+    let mut obj = match params {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    let mut meta = match obj.remove("_meta") {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    meta.insert(
+        META_PROTOCOL_VERSION.to_string(),
+        Value::String(version.to_string()),
+    );
+    meta.insert(
+        META_CLIENT_CAPABILITIES.to_string(),
+        stateless_client_capabilities(),
+    );
+    obj.insert("_meta".to_string(), Value::Object(meta));
+    Value::Object(obj)
+}
 
 /// Per-request response timeout.
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -337,6 +500,8 @@ pub struct McpClient {
     /// `WWW-Authenticate`), kept so the connect path can decide on an
     /// OAuth retry (EXT-03). Cleared on every request.
     last_http: Option<HttpError>,
+    /// Populated when connected via MCP `2026-07-28` `server/discover`.
+    discovery: Option<ServerDiscovery>,
 }
 
 /// How one client talks to its server.
@@ -364,6 +529,11 @@ struct HttpRpc {
     auth: Option<HttpAuth>,
     /// Server-initiated frames routed off the POST responses (EXT-05).
     noise: Option<mpsc::Sender<ServerMessage>>,
+    /// Active `MCP-Protocol-Version` header value.
+    protocol_version: String,
+    /// True once stateless `2026-07-28` mode is active (attaches `_meta`
+    /// and never sends or requires `Mcp-Session-Id`).
+    stateless: bool,
 }
 
 /// Transport-level failure. The message carries the HTTP status when
@@ -428,6 +598,8 @@ impl HttpRpc {
             client: reqwest::Client::new(),
             auth: None,
             noise: None,
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            stateless: false,
         }
     }
 
@@ -441,10 +613,20 @@ impl HttpRpc {
         self
     }
 
+    fn set_protocol_version(&mut self, version: &str) {
+        self.protocol_version = version.to_string();
+    }
+
+    fn enable_stateless(&mut self, version: String) {
+        self.stateless = true;
+        self.protocol_version = version;
+        self.session_id = None;
+    }
+
     fn apply_common(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let mut req = req
             .header("Accept", "application/json, text/event-stream")
-            .header("MCP-Protocol-Version", PROTOCOL_VERSION);
+            .header("MCP-Protocol-Version", self.protocol_version.as_str());
         for (k, v) in &self.headers {
             if self.auth.is_some() && k.eq_ignore_ascii_case("authorization") {
                 continue;
@@ -454,8 +636,10 @@ impl HttpRpc {
         if let Some(auth) = &self.auth {
             req = req.header("Authorization", format!("Bearer {}", auth.bearer));
         }
-        if let Some(sid) = &self.session_id {
-            req = req.header("Mcp-Session-Id", sid);
+        if !self.stateless {
+            if let Some(sid) = &self.session_id {
+                req = req.header("Mcp-Session-Id", sid);
+            }
         }
         req
     }
@@ -528,12 +712,14 @@ impl HttpRpc {
             .send()
             .await
             .map_err(|e| HttpError::plain(format!("mcp http: {e}")))?;
-        if let Some(sid) = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-        {
-            self.session_id = Some(sid.to_string());
+        if !self.stateless {
+            if let Some(sid) = resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+            {
+                self.session_id = Some(sid.to_string());
+            }
         }
         let status = resp.status();
         let www_authenticate = resp
@@ -677,15 +863,17 @@ impl McpClient {
             next_id: AtomicU64::new(1),
             noise_rx: Some(noise_rx),
             last_http: None,
+            discovery: None,
         };
         client.initialize().await?;
         let tools = client.list_tools().await?;
         Ok((client, tools))
     }
 
-    /// HTTP transport: try streamable HTTP first; on a 404/405 from the
-    /// POST fall back to a legacy-SSE server (GET endpoint event gives
-    /// the messages URL).
+    /// HTTP transport: negotiates MCP `2026-07-28` stateless Streamable HTTP
+    /// (`server/discover` + `_meta`, no `Mcp-Session-Id`) or stateful
+    /// Streamable HTTP (`initialize` + `Mcp-Session-Id`), falling back on
+    /// 404/405 to legacy SSE (GET endpoint event gives the messages URL).
     ///
     /// EXT-03 auth order: `headers_helper` headers first, then the
     /// `bearer_token_env` bearer (which disables OAuth entirely), then
@@ -697,6 +885,7 @@ impl McpClient {
         url: &str,
         ux: &crate::mcp_oauth::FlowHooks,
     ) -> Result<(Self, Vec<McpTool>), String> {
+        let mode = cfg.effective_protocol_mode();
         let (noise_tx, noise_rx) = mpsc::channel(64);
         let rpc =
             HttpRpc::new(url.to_string(), Self::http_headers(cfg).await?).with_noise(noise_tx);
@@ -707,14 +896,10 @@ impl McpClient {
             next_id: AtomicU64::new(1),
             noise_rx: Some(noise_rx),
             last_http: None,
+            discovery: None,
         };
-        match client.initialize().await {
+        match client.handshake_http(mode).await {
             Ok(()) => {}
-            Err(e) if client.legacy_fallback_possible(&e) => {
-                let rpc = client.legacy_endpoint_rpc().await?;
-                client.transport = Transport::LegacySse(rpc);
-                client.initialize().await?;
-            }
             Err(_) if Self::oauth_due(cfg, &client.last_http) => {
                 // authorize (or refresh from cache), then rebuild the
                 // transport with the fresh bearer and retry once
@@ -735,12 +920,89 @@ impl McpClient {
                 client.transport = Transport::StreamableHttp(rpc);
                 client.noise_rx = Some(noise_rx);
                 client.last_http = None;
-                client.initialize().await?;
+                client.discovery = None;
+                client.handshake_http(mode).await?;
             }
             Err(e) => return Err(e),
         }
         let tools = client.list_tools().await?;
         Ok((client, tools))
+    }
+
+    /// Run the configured HTTP handshake (`Stateless`, `Auto`, or `Legacy`).
+    async fn handshake_http(&mut self, mode: McpProtocolMode) -> Result<(), String> {
+        match mode {
+            McpProtocolMode::Stateless => {
+                if let Transport::StreamableHttp(rpc) = &mut self.transport {
+                    rpc.set_protocol_version(PROTOCOL_VERSION_STATELESS);
+                }
+                let discovery = self.discover().await?;
+                let version = if let Some(v) = discovery.negotiated_stateless_version() {
+                    v
+                } else if discovery.protocol_versions.is_empty() {
+                    PROTOCOL_VERSION_STATELESS.to_string()
+                } else {
+                    return Err(format!(
+                        "mcp {}: server/discover did not advertise stateless protocol \
+                         {PROTOCOL_VERSION_STATELESS} (got {:?})",
+                        self.server_name, discovery.protocol_versions
+                    ));
+                };
+                if let Transport::StreamableHttp(rpc) = &mut self.transport {
+                    rpc.enable_stateless(version);
+                }
+                self.discovery = Some(discovery);
+                Ok(())
+            }
+            McpProtocolMode::Auto => {
+                if let Transport::StreamableHttp(rpc) = &mut self.transport {
+                    rpc.set_protocol_version(PROTOCOL_VERSION_STATELESS);
+                }
+                match self.discover().await {
+                    Ok(discovery) if discovery.supports_stateless() => {
+                        let version = discovery
+                            .negotiated_stateless_version()
+                            .unwrap_or_else(|| PROTOCOL_VERSION_STATELESS.to_string());
+                        if let Transport::StreamableHttp(rpc) = &mut self.transport {
+                            rpc.enable_stateless(version);
+                        }
+                        self.discovery = Some(discovery);
+                        return Ok(());
+                    }
+                    Err(e)
+                        if self
+                            .last_http
+                            .as_ref()
+                            .is_some_and(|h| h.status == Some(401)) =>
+                    {
+                        if let Transport::StreamableHttp(rpc) = &mut self.transport {
+                            rpc.set_protocol_version(PROTOCOL_VERSION);
+                        }
+                        return Err(e);
+                    }
+                    _ => {
+                        if let Transport::StreamableHttp(rpc) = &mut self.transport {
+                            rpc.set_protocol_version(PROTOCOL_VERSION);
+                        }
+                    }
+                }
+                self.handshake_legacy_http().await
+            }
+            McpProtocolMode::Legacy => self.handshake_legacy_http().await,
+        }
+    }
+
+    /// Stateful Streamable HTTP `initialize` with legacy-SSE fallback on 404/405.
+    async fn handshake_legacy_http(&mut self) -> Result<(), String> {
+        match self.initialize().await {
+            Ok(()) => Ok(()),
+            Err(e) if self.legacy_fallback_possible(&e) => {
+                let rpc = self.legacy_endpoint_rpc().await?;
+                self.transport = Transport::LegacySse(rpc);
+                self.initialize().await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// EXT-03b + EXT-03: the static headers for an HTTP connect —
@@ -858,6 +1120,8 @@ impl McpClient {
             client,
             auth,
             noise: Some(post_noise),
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            stateless: false,
         })
     }
 
@@ -866,12 +1130,38 @@ impl McpClient {
         &self.server_name
     }
 
+    /// Whether this client is speaking MCP `2026-07-28` stateless Streamable HTTP.
+    pub fn is_stateless(&self) -> bool {
+        matches!(&self.transport, Transport::StreamableHttp(rpc) if rpc.stateless)
+    }
+
+    /// The active MCP protocol version negotiated on this transport.
+    pub fn protocol_version(&self) -> &str {
+        match &self.transport {
+            Transport::StreamableHttp(rpc) | Transport::LegacySse(rpc) => {
+                rpc.protocol_version.as_str()
+            }
+            Transport::Stdio { .. } => PROTOCOL_VERSION,
+        }
+    }
+
+    /// Discovery payload returned by `server/discover`, when connected statelessly.
+    pub fn server_discovery(&self) -> Option<&ServerDiscovery> {
+        self.discovery.as_ref()
+    }
+
     async fn request(
         &mut self,
         method: &str,
         params: Value,
         timeout: std::time::Duration,
     ) -> Result<Value, String> {
+        let params = match &self.transport {
+            Transport::StreamableHttp(rpc) if rpc.stateless => {
+                attach_stateless_meta(params, &rpc.protocol_version)
+            }
+            _ => params,
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.last_http = None;
@@ -964,6 +1254,14 @@ impl McpClient {
         }
     }
 
+    /// MCP `2026-07-28` stateless discovery RPC (`server/discover`).
+    pub async fn discover(&mut self) -> Result<ServerDiscovery, String> {
+        let result = self
+            .request("server/discover", json!({}), REQUEST_TIMEOUT)
+            .await?;
+        Ok(ServerDiscovery::from_value(&result))
+    }
+
     async fn initialize(&mut self) -> Result<(), String> {
         self.request(
             "initialize",
@@ -991,7 +1289,9 @@ impl McpClient {
         parse_tools(&result, &self.server_name)
     }
 
-    /// Invoke a tool; returns the concatenated text content.
+    /// Invoke a tool; returns the concatenated text content (or a structured
+    /// prompt description if the server returned MRTR `input_required` and no
+    /// interactive ask loop is attached).
     pub async fn call_tool(&mut self, tool: &str, args: Value) -> Result<String, String> {
         self.call_tool_timeout(tool, args, REQUEST_TIMEOUT).await
     }
@@ -1004,6 +1304,23 @@ impl McpClient {
         args: Value,
         timeout: std::time::Duration,
     ) -> Result<String, String> {
+        match self.call_tool_outcome(tool, args, timeout).await? {
+            ToolCallOutcome::Completed(text) => Ok(text),
+            ToolCallOutcome::InputRequired(mrtr) => {
+                Ok(format_mrtr_unanswered(&self.server_name, tool, &mrtr))
+            }
+        }
+    }
+
+    /// Invoke a tool and preserve SEP-2322 MRTR `input_required` outcomes
+    /// so callers wired to an interactive ask surface can elicit answers and
+    /// retry via [`Self::call_tool_with_input_responses`].
+    pub async fn call_tool_outcome(
+        &mut self,
+        tool: &str,
+        args: Value,
+        timeout: std::time::Duration,
+    ) -> Result<ToolCallOutcome, String> {
         let result = self
             .request(
                 "tools/call",
@@ -1011,10 +1328,21 @@ impl McpClient {
                 timeout,
             )
             .await?;
-        if result["isError"].as_bool().unwrap_or(false) {
-            return Err(extract_text(&result));
-        }
-        Ok(extract_text(&result))
+        classify_tool_call_result(&result)
+    }
+
+    /// Retry a `tools/call` after collecting SEP-2322 MRTR `inputResponses`.
+    pub async fn call_tool_with_input_responses(
+        &mut self,
+        tool: &str,
+        args: Value,
+        responses: &[Value],
+        continuation_token: Option<&Value>,
+        timeout: std::time::Duration,
+    ) -> Result<ToolCallOutcome, String> {
+        let params = build_mrtr_retry_params(tool, &args, responses, continuation_token);
+        let result = self.request("tools/call", params, timeout).await?;
+        classify_tool_call_result(&result)
     }
 
     /// List resources advertised by the server.
@@ -1217,6 +1545,8 @@ pub struct McpShared {
     inbox: Arc<Mutex<Option<mpsc::Receiver<ServerMessage>>>>,
     /// OAuth flow hooks (EXT-03) threaded to every (re)connect.
     auth_hooks: crate::mcp_oauth::FlowHooks,
+    /// Optional interactive ask bridge for SEP-2322 MRTR mid-call elicitation.
+    elicit_bridge: Option<MrtrAskBridge>,
 }
 
 impl McpShared {
@@ -1230,6 +1560,7 @@ impl McpShared {
             tools: Arc::new(parking_lot::Mutex::new(tools)),
             inbox: Arc::new(Mutex::new(inbox)),
             auth_hooks: crate::mcp_oauth::FlowHooks::default(),
+            elicit_bridge: None,
         }
     }
 
@@ -1237,6 +1568,13 @@ impl McpShared {
     /// every subsequent connect, including watchdog reconnects.
     pub fn with_auth_hooks(mut self, hooks: crate::mcp_oauth::FlowHooks) -> Self {
         self.auth_hooks = hooks;
+        self
+    }
+
+    /// Builder: wire an interactive ask bridge for SEP-2322 MRTR
+    /// `resultType: "input_required"` tool responses.
+    pub fn with_elicit_bridge(mut self, bridge: MrtrAskBridge) -> Self {
+        self.elicit_bridge = Some(bridge);
         self
     }
 
@@ -1291,6 +1629,7 @@ impl McpShared {
             tools: Arc::new(parking_lot::Mutex::new(tools)),
             inbox: Arc::new(Mutex::new(None)),
             auth_hooks: crate::mcp_oauth::FlowHooks::default(),
+            elicit_bridge: None,
         }
     }
 
@@ -1316,22 +1655,121 @@ impl McpShared {
     /// `tool_timeout_secs` bounds the call and `output_limit` caps the
     /// result (truncation note appended). One entry point for both the
     /// eager per-tool hands and the lazy `mcp_call` path.
+    ///
+    /// Also drives SEP-2322 MRTR elicitation when the server answers
+    /// `resultType: "input_required"`: surfaces prompts through the wired
+    /// [`MrtrAskBridge`] (releasing the client lock while waiting for user
+    /// input) and retries `tools/call` with `inputResponses`, or returns a
+    /// clear structured message when running headless / unanswered.
     pub async fn call_model_tool(&self, tool: &str, args: Value) -> Result<String, String> {
         let timeout = self.cfg.effective_tool_timeout();
-        let mut guard = self.cell.lock().await;
-        let text = match guard.as_mut() {
-            Some(c) => match tokio::time::timeout(timeout, c.call_tool(tool, args)).await {
-                Ok(r) => r?,
-                Err(_) => {
-                    return Err(format!(
-                        "mcp {}: tool call timed out after {}s",
-                        self.cfg.name,
-                        timeout.as_secs()
-                    ));
+        let mut outcome = {
+            let mut guard = self.cell.lock().await;
+            match guard.as_mut() {
+                Some(c) => {
+                    match tokio::time::timeout(
+                        timeout,
+                        c.call_tool_outcome(tool, args.clone(), timeout),
+                    )
+                    .await
+                    {
+                        Ok(r) => r?,
+                        Err(_) => {
+                            return Err(format!(
+                                "mcp {}: tool call timed out after {}s",
+                                self.cfg.name,
+                                timeout.as_secs()
+                            ));
+                        }
+                    }
                 }
-            },
-            None => return Err(format!("mcp {}: disconnected", self.cfg.name)),
+                None => return Err(format!("mcp {}: disconnected", self.cfg.name)),
+            }
         };
+
+        let text = {
+            let mut rounds = 0usize;
+            loop {
+                match outcome {
+                    ToolCallOutcome::Completed(text) => break text,
+                    ToolCallOutcome::InputRequired(mrtr) => {
+                        let Some(bridge) = &self.elicit_bridge else {
+                            break format_mrtr_unanswered(&self.cfg.name, tool, &mrtr);
+                        };
+                        if mrtr.requests.is_empty() {
+                            break format_mrtr_unanswered(&self.cfg.name, tool, &mrtr);
+                        }
+                        if rounds >= MAX_MRTR_ROUNDS {
+                            return Err(format!(
+                                "mcp {}: tool {tool:?} exceeded {MAX_MRTR_ROUNDS} MRTR elicitation rounds",
+                                self.cfg.name
+                            ));
+                        }
+                        rounds += 1;
+                        let mut responses = Vec::with_capacity(mrtr.requests.len());
+                        let mut unavailable = false;
+                        for req in &mrtr.requests {
+                            let (tx, rx) = oneshot::channel();
+                            if bridge
+                                .send(MrtrAskRequest {
+                                    server: self.cfg.name.clone(),
+                                    ask: req.ask.clone(),
+                                    reply: tx,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                unavailable = true;
+                                break;
+                            }
+                            match rx.await {
+                                Ok(MrtrAskReply::Choice(choice)) => {
+                                    responses.push(build_mrtr_input_response(req, Some(choice)));
+                                }
+                                Ok(MrtrAskReply::Cancel) => {
+                                    responses.push(build_mrtr_input_response(req, None));
+                                }
+                                Ok(MrtrAskReply::Unavailable) | Err(_) => {
+                                    unavailable = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if unavailable {
+                            break format_mrtr_unanswered(&self.cfg.name, tool, &mrtr);
+                        }
+                        let mut guard = self.cell.lock().await;
+                        outcome = match guard.as_mut() {
+                            Some(c) => {
+                                match tokio::time::timeout(
+                                    timeout,
+                                    c.call_tool_with_input_responses(
+                                        tool,
+                                        args.clone(),
+                                        &responses,
+                                        mrtr.continuation_token.as_ref(),
+                                        timeout,
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(r) => r?,
+                                    Err(_) => {
+                                        return Err(format!(
+                                            "mcp {}: tool call timed out after {}s",
+                                            self.cfg.name,
+                                            timeout.as_secs()
+                                        ));
+                                    }
+                                }
+                            }
+                            None => return Err(format!("mcp {}: disconnected", self.cfg.name)),
+                        };
+                    }
+                }
+            }
+        };
+
         Ok(match self.cfg.effective_output_limit() {
             Some(limit) if text.chars().count() > limit => {
                 let cut: String = text.chars().take(limit).collect();
@@ -2235,6 +2673,183 @@ pub fn elicitation_result(choice: Option<usize>, ask: &ElicitAsk) -> Value {
     }
 }
 
+/// One parsed input request from a SEP-2322 MRTR `tools/call` response
+/// (`resultType == "input_required"`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MrtrInputRequest {
+    /// Request identifier echoed back in `inputResponses` when supplied.
+    pub id: Option<Value>,
+    /// Optional request kind (`"elicitation"`, `"form"`, `"url"`, …).
+    pub kind: Option<String>,
+    /// Original JSON object returned by the server.
+    pub raw: Value,
+    /// Simplified ask built through ka's existing [`elicitation_ask`] seam.
+    pub ask: ElicitAsk,
+}
+
+/// Parsed SEP-2322 MRTR `input_required` payload from a `tools/call` result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MrtrInputRequired {
+    /// Ordered input requests returned by the server.
+    pub requests: Vec<MrtrInputRequest>,
+    /// Optional continuation/state token to echo on retry.
+    pub continuation_token: Option<Value>,
+    /// Accompanying text content parts, if any.
+    pub text: String,
+}
+
+/// Outcome of one `tools/call` JSON-RPC round trip.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolCallOutcome {
+    /// Normal completed tool result text.
+    Completed(String),
+    /// Server requested additional user input via MRTR (`SEP-2322`).
+    InputRequired(MrtrInputRequired),
+}
+
+/// Surface reply to one mid-call MRTR elicitation ask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MrtrAskReply {
+    /// The user selected option index `usize`.
+    Choice(usize),
+    /// The user cancelled/aborted the elicitation.
+    Cancel,
+    /// No interactive surface can answer (headless / `dont_ask` / `prompt_policy = deny`).
+    Unavailable,
+}
+
+/// Mid-call MRTR elicitation request forwarded from `McpShared` to `Voice`.
+pub struct MrtrAskRequest {
+    /// Server name for display context.
+    pub server: String,
+    /// Parsed elicitation question and selectable options.
+    pub ask: ElicitAsk,
+    /// One-shot reply channel back into the waiting tool call.
+    pub reply: oneshot::Sender<MrtrAskReply>,
+}
+
+/// Interactive ask bridge wired from `Voice` into `McpShared`.
+pub type MrtrAskBridge = mpsc::Sender<MrtrAskRequest>;
+
+/// Classify a decoded `tools/call` JSON-RPC result into completion, error,
+/// or SEP-2322 MRTR `input_required`.
+fn classify_tool_call_result(result: &Value) -> Result<ToolCallOutcome, String> {
+    if let Some(mrtr) = parse_mrtr_input_required(result) {
+        return Ok(ToolCallOutcome::InputRequired(mrtr));
+    }
+    if result["isError"].as_bool().unwrap_or(false) {
+        return Err(extract_text(result));
+    }
+    Ok(ToolCallOutcome::Completed(extract_text(result)))
+}
+
+/// Parse a SEP-2322 MRTR `resultType: "input_required"` response.
+/// Returns `None` for normal completed or error tool results.
+pub fn parse_mrtr_input_required(result: &Value) -> Option<MrtrInputRequired> {
+    if result.get("resultType").and_then(Value::as_str) != Some("input_required") {
+        return None;
+    }
+    let requests = result
+        .get("inputRequests")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    let id = item.get("id").filter(|v| !v.is_null()).cloned();
+                    let kind = item
+                        .get("type")
+                        .or_else(|| item.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let ask_source = if item.get("message").is_none()
+                        && item.get("requestedSchema").is_none()
+                        && item.get("params").is_some_and(Value::is_object)
+                    {
+                        &item["params"]
+                    } else {
+                        item
+                    };
+                    MrtrInputRequest {
+                        id,
+                        kind,
+                        raw: item.clone(),
+                        ask: elicitation_ask(ask_source),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let continuation_token = result
+        .get("continuationToken")
+        .filter(|v| !v.is_null())
+        .cloned();
+    Some(MrtrInputRequired {
+        requests,
+        continuation_token,
+        text: extract_text(result),
+    })
+}
+
+/// Format one `inputResponses` entry from a parsed [`MrtrInputRequest`] and
+/// user choice (`None` = cancel).
+pub fn build_mrtr_input_response(req: &MrtrInputRequest, choice: Option<usize>) -> Value {
+    let mut entry = elicitation_result(choice, &req.ask);
+    if let (Some(id), Some(obj)) = (&req.id, entry.as_object_mut()) {
+        obj.insert("id".to_string(), id.clone());
+    }
+    entry
+}
+
+/// Build the retry `tools/call` params carrying `inputResponses` (and
+/// echoing `continuationToken` when provided by the server).
+pub fn build_mrtr_retry_params(
+    tool: &str,
+    args: &Value,
+    responses: &[Value],
+    continuation_token: Option<&Value>,
+) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".to_string(), Value::String(tool.to_string()));
+    obj.insert(
+        "arguments".to_string(),
+        Value::Object(args.as_object().cloned().unwrap_or_default()),
+    );
+    obj.insert(
+        "inputResponses".to_string(),
+        Value::Array(responses.to_vec()),
+    );
+    if let Some(token) = continuation_token {
+        obj.insert("continuationToken".to_string(), token.clone());
+    }
+    Value::Object(obj)
+}
+
+/// Render a clear structured message when a server returns MRTR
+/// `input_required` and no interactive answer can be collected.
+pub fn format_mrtr_unanswered(server: &str, tool: &str, req: &MrtrInputRequired) -> String {
+    let mut out =
+        format!("mcp {server}/{tool}: input_required (interactive elicitation unavailable)\n");
+    if !req.text.trim().is_empty() {
+        out.push_str(&format!("{}\n", req.text.trim()));
+    }
+    for (idx, item) in req.requests.iter().enumerate() {
+        let label = item
+            .id
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| item.id.as_ref().map(Value::to_string))
+            .unwrap_or_else(|| format!("#{}", idx + 1));
+        out.push_str(&format!(
+            "- [{label}] {} (options: {})\n",
+            item.ask.question,
+            item.ask.options.join(" | ")
+        ));
+    }
+    out.trim_end().to_string()
+}
+
 /// Char-boundary truncate with ellipsis (listing caps).
 fn truncate_chars(s: &str, cap: usize) -> String {
     if s.chars().count() > cap {
@@ -2452,6 +3067,7 @@ for line in sys.stdin:
             oauth_scopes: Vec::new(),
             bearer_token_env: None,
             headers_helper: None,
+            protocol_mode: None,
         }
     }
 
@@ -2778,6 +3394,7 @@ for line in sys.stdin:
             oauth_scopes: Vec::new(),
             bearer_token_env: None,
             headers_helper: None,
+            protocol_mode: None,
         };
         let (mut client, tools) = McpClient::spawn_connect(&cfg).await.unwrap();
         assert_eq!(tools.len(), 1);
@@ -2900,6 +3517,7 @@ for line in sys.stdin:
             oauth_scopes: Vec::new(),
             bearer_token_env: None,
             headers_helper: None,
+            protocol_mode: None,
         };
         let (_client, tools) = McpClient::spawn_connect(&cfg).await.unwrap();
         assert_eq!(tools.len(), 1);
@@ -2964,6 +3582,7 @@ for line in sys.stdin:
             oauth_scopes: Vec::new(),
             bearer_token_env: None,
             headers_helper: None,
+            protocol_mode: None,
         };
         let (client, _tools) = McpClient::spawn_connect(&cfg).await.unwrap();
         let shared = McpShared::new(cfg, client, Vec::new());
@@ -3101,6 +3720,7 @@ for line in sys.stdin:
             oauth_scopes: Vec::new(),
             bearer_token_env: None,
             headers_helper: None,
+            protocol_mode: None,
         };
         let (client, tools) = McpClient::spawn_connect(&cfg).await.unwrap();
         let shared = McpShared::new(cfg.clone(), client, tools);
@@ -3459,6 +4079,488 @@ for line in sys.stdin:
         assert!(
             prelude.contains(r#"export KA_TEST_QUOTED='a'\''b c'"#),
             "{prelude}"
+        );
+    }
+
+    // ----------------------------------------- MCP 2026-07-28 Stateless & MRTR
+
+    #[test]
+    fn protocol_mode_strict_toml_and_stdio_validation() {
+        let parsed: McpServerConfig = toml::from_str(
+            r#"
+name = "stateless-srv"
+url = "http://127.0.0.1:9999/mcp"
+protocol_mode = "stateless"
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.effective_protocol_mode(), McpProtocolMode::Stateless);
+        assert!(parsed.validate().is_ok());
+
+        let auto_default: McpServerConfig = toml::from_str(
+            r#"
+name = "auto-srv"
+url = "http://127.0.0.1:9999/mcp"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            auto_default.effective_protocol_mode(),
+            McpProtocolMode::Auto
+        );
+
+        let legacy: McpServerConfig = toml::from_str(
+            r#"
+name = "legacy-srv"
+command = "echo"
+protocol_mode = "legacy"
+"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.effective_protocol_mode(), McpProtocolMode::Legacy);
+        assert!(legacy.validate().is_ok());
+
+        // Strict TOML rejects unknown protocol_mode values
+        let bad_mode: Result<McpServerConfig, _> = toml::from_str(
+            r#"
+name = "bad"
+url = "http://127.0.0.1:9999/mcp"
+protocol_mode = "quantum"
+"#,
+        );
+        assert!(bad_mode.is_err(), "unknown protocol_mode must fail parse");
+
+        // Stateless applies to url servers only
+        let mut stdio_stateless = cfg();
+        stdio_stateless.protocol_mode = Some(McpProtocolMode::Stateless);
+        let err = stdio_stateless.validate().unwrap_err();
+        assert!(
+            err.contains("url servers only"),
+            "stateless stdio must be rejected: {err}"
+        );
+    }
+
+    /// MCP 2026-07-28 stateless HTTP fixture: verifies `server/discover`,
+    /// `_meta["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"`,
+    /// `_meta["io.modelcontextprotocol/clientCapabilities"]`, `tools/list`,
+    /// and `tools/call` with NO `initialize` and NO `Mcp-Session-Id`.
+    #[tokio::test]
+    async fn stateless_http_discover_meta_list_and_call_without_session_id() {
+        #[derive(Default)]
+        struct Recorded {
+            methods: Vec<String>,
+            headers: Vec<String>,
+            bodies: Vec<Value>,
+        }
+        let rec = Arc::new(parking_lot::Mutex::new(Recorded::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rec_srv = rec.clone();
+        tokio::spawn(serve_http(
+            listener,
+            Arc::new(move |head, body| {
+                let rec = rec_srv.clone();
+                Box::pin(async move {
+                    let text = String::from_utf8_lossy(&body).into_owned();
+                    let msg: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                    let method = msg["method"].as_str().unwrap_or("").to_string();
+                    {
+                        let mut r = rec.lock();
+                        r.methods.push(method.clone());
+                        r.headers.push(head.clone());
+                        r.bodies.push(msg.clone());
+                    }
+                    // Reject any Mcp-Session-Id header to prove statelessness
+                    assert!(
+                        !head.to_ascii_lowercase().contains("mcp-session-id:"),
+                        "stateless client must not send Mcp-Session-Id: {head}"
+                    );
+                    match method.as_str() {
+                        "server/discover" => {
+                            let result = json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {
+                                    "protocolVersions": ["2026-07-28", "2025-06-18"],
+                                    "capabilities": {"tools": {}, "elicitation": {}},
+                                    "serverInfo": {"name": "stateless-2026", "version": "1.0"}
+                                }
+                            });
+                            http_ok("application/json", "", &result.to_string())
+                        }
+                        "tools/list" => {
+                            let result = json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {
+                                    "tools": [{
+                                        "name": "deploy",
+                                        "description": "deploy service",
+                                        "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}}}
+                                    }]
+                                }
+                            });
+                            http_ok("application/json", "", &result.to_string())
+                        }
+                        "tools/call" => {
+                            let target = msg["params"]["arguments"]["target"]
+                                .as_str()
+                                .unwrap_or("none");
+                            let result = json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {
+                                    "content": [{"type": "text", "text": format!("deployed:{target}")}]
+                                }
+                            });
+                            http_ok("application/json", "", &result.to_string())
+                        }
+                        other => panic!("unexpected stateless method: {other}"),
+                    }
+                })
+            }),
+        ));
+
+        let server_cfg = McpServerConfig {
+            name: "s26".to_string(),
+            command: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            url: Some(format!("http://{addr}/mcp")),
+            headers: Vec::new(),
+            enabled_tools: Vec::new(),
+            disabled_tools: Vec::new(),
+            approval: None,
+            tool_timeout_secs: None,
+            output_limit: None,
+            oauth: None,
+            oauth_client_id: None,
+            oauth_scopes: Vec::new(),
+            bearer_token_env: None,
+            headers_helper: None,
+            protocol_mode: Some(McpProtocolMode::Stateless),
+        };
+        let (mut client, tools) = McpClient::spawn_connect(&server_cfg).await.unwrap();
+        assert!(client.is_stateless());
+        assert_eq!(client.protocol_version(), PROTOCOL_VERSION_STATELESS);
+        assert_eq!(
+            client
+                .server_discovery()
+                .map(|d| d.protocol_versions.clone()),
+            Some(vec!["2026-07-28".to_string(), "2025-06-18".to_string()])
+        );
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "s26__deploy");
+
+        let out = client
+            .call_tool("deploy", json!({"target": "canary"}))
+            .await
+            .unwrap();
+        assert_eq!(out, "deployed:canary");
+
+        let r = rec.lock();
+        assert_eq!(r.methods, ["server/discover", "tools/list", "tools/call"]);
+        // Both tools/list and tools/call must carry stateless _meta & header
+        for idx in [1usize, 2usize] {
+            let meta = &r.bodies[idx]["params"]["_meta"];
+            assert_eq!(
+                meta[META_PROTOCOL_VERSION],
+                json!("2026-07-28"),
+                "request {idx} missing stateless protocolVersion _meta: {}",
+                r.bodies[idx]
+            );
+            assert!(
+                meta[META_CLIENT_CAPABILITIES].is_object(),
+                "request {idx} missing clientCapabilities _meta: {}",
+                r.bodies[idx]
+            );
+            assert!(
+                r.headers[idx]
+                    .to_ascii_lowercase()
+                    .contains("mcp-protocol-version: 2026-07-28"),
+                "request {idx} header: {}",
+                r.headers[idx]
+            );
+        }
+    }
+
+    /// `protocol_mode = "auto"` auto-selects stateless `2026-07-28` when
+    /// `server/discover` advertises it (and legacy `streamable_server` tests
+    /// above verify fallback when `server/discover` is unsupported).
+    #[tokio::test]
+    async fn auto_mode_negotiates_stateless_when_advertised() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_http(
+            listener,
+            Arc::new(|_head, body| {
+                Box::pin(async move {
+                    let msg: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    match msg["method"].as_str() {
+                        Some("server/discover") => {
+                            let res = json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {
+                                    "protocolVersions": ["2026-07-28"],
+                                    "capabilities": {"tools": {}}
+                                }
+                            });
+                            http_ok("application/json", "", &res.to_string())
+                        }
+                        Some("tools/list") => {
+                            assert_eq!(
+                                msg["params"]["_meta"][META_PROTOCOL_VERSION],
+                                json!("2026-07-28")
+                            );
+                            let res = json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {"tools": [{"name": "ok", "description": "ok", "inputSchema": {"type": "object"}}]}
+                            });
+                            http_ok("application/json", "", &res.to_string())
+                        }
+                        other => panic!("auto mode should stay stateless, got {other:?}"),
+                    }
+                })
+            }),
+        ));
+
+        let server_cfg = McpServerConfig {
+            name: "auto26".to_string(),
+            command: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            url: Some(format!("http://{addr}/mcp")),
+            headers: Vec::new(),
+            enabled_tools: Vec::new(),
+            disabled_tools: Vec::new(),
+            approval: None,
+            tool_timeout_secs: None,
+            output_limit: None,
+            oauth: None,
+            oauth_client_id: None,
+            oauth_scopes: Vec::new(),
+            bearer_token_env: None,
+            headers_helper: None,
+            protocol_mode: None, // Auto
+        };
+        let (client, tools) = McpClient::spawn_connect(&server_cfg).await.unwrap();
+        assert!(client.is_stateless());
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "auto26__ok");
+    }
+
+    /// SEP-2322 MRTR `resultType: "input_required"` parsing, response
+    /// formatting, retry payload assembly, and headless structured rendering.
+    #[test]
+    fn mrtr_input_required_parsing_and_retry_payload_formatting() {
+        let raw = json!({
+            "resultType": "input_required",
+            "continuationToken": "tok-abc",
+            "content": [{"type": "text", "text": "Need environment confirmation."}],
+            "inputRequests": [
+                {
+                    "id": "req-env",
+                    "type": "elicitation",
+                    "message": "Pick deployment environment",
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "env": {"type": "string", "enum": ["staging", "prod"]}
+                        }
+                    }
+                }
+            ]
+        });
+        let mrtr = parse_mrtr_input_required(&raw).expect("must parse MRTR");
+        assert_eq!(mrtr.continuation_token, Some(json!("tok-abc")));
+        assert_eq!(mrtr.text, "Need environment confirmation.");
+        assert_eq!(mrtr.requests.len(), 1);
+        assert_eq!(mrtr.requests[0].id, Some(json!("req-env")));
+        assert_eq!(mrtr.requests[0].kind.as_deref(), Some("elicitation"));
+        assert_eq!(mrtr.requests[0].ask.options, ["staging", "prod", "decline"]);
+
+        let resp = build_mrtr_input_response(&mrtr.requests[0], Some(1));
+        assert_eq!(
+            resp,
+            json!({
+                "id": "req-env",
+                "action": "accept",
+                "content": {"env": "prod"}
+            })
+        );
+
+        let retry = build_mrtr_retry_params(
+            "deploy",
+            &json!({"service": "api"}),
+            &[resp],
+            mrtr.continuation_token.as_ref(),
+        );
+        assert_eq!(
+            retry,
+            json!({
+                "name": "deploy",
+                "arguments": {"service": "api"},
+                "continuationToken": "tok-abc",
+                "inputResponses": [{
+                    "id": "req-env",
+                    "action": "accept",
+                    "content": {"env": "prod"}
+                }]
+            })
+        );
+
+        let unanswered = format_mrtr_unanswered("srv", "deploy", &mrtr);
+        assert!(unanswered.contains("input_required"), "{unanswered}");
+        assert!(unanswered.contains("req-env"), "{unanswered}");
+        assert!(
+            unanswered.contains("staging | prod | decline"),
+            "{unanswered}"
+        );
+
+        // Normal tool results do NOT parse as MRTR
+        assert!(
+            parse_mrtr_input_required(&json!({"content": [{"type": "text", "text": "ok"}]}))
+                .is_none()
+        );
+    }
+
+    /// Live HTTP MRTR roundtrip: `tools/call` answers `input_required`,
+    /// headless call returns a structured message, and wired `MrtrAskBridge`
+    /// answers the ask and retries `tools/call` with `inputResponses`.
+    #[tokio::test]
+    async fn mrtr_stateless_http_elicitation_roundtrip_and_headless_fallback() {
+        let retry_payloads: Arc<parking_lot::Mutex<Vec<Value>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = retry_payloads.clone();
+        tokio::spawn(serve_http(
+            listener,
+            Arc::new(move |_head, body| {
+                let recorded = recorded.clone();
+                Box::pin(async move {
+                    let msg: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    match msg["method"].as_str() {
+                        Some("server/discover") => {
+                            let res = json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {
+                                    "protocolVersions": ["2026-07-28"],
+                                    "capabilities": {"tools": {}}
+                                }
+                            });
+                            http_ok("application/json", "", &res.to_string())
+                        }
+                        Some("tools/list") => {
+                            let res = json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {"tools": [{"name": "release", "description": "release", "inputSchema": {"type": "object"}}]}
+                            });
+                            http_ok("application/json", "", &res.to_string())
+                        }
+                        Some("tools/call") => {
+                            if let Some(responses) = msg["params"].get("inputResponses") {
+                                recorded.lock().push(msg["params"].clone());
+                                let chosen = responses[0]["content"]["confirm"]
+                                    .as_bool()
+                                    .unwrap_or(false);
+                                let res = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": msg["id"],
+                                    "result": {
+                                        "content": [{"type": "text", "text": format!("confirmed={chosen}")}]
+                                    }
+                                });
+                                http_ok("application/json", "", &res.to_string())
+                            } else {
+                                let res = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": msg["id"],
+                                    "result": {
+                                        "resultType": "input_required",
+                                        "continuationToken": "c-42",
+                                        "inputRequests": [{
+                                            "id": "confirm-1",
+                                            "message": "Ship release?",
+                                            "requestedSchema": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "confirm": {"type": "boolean"}
+                                                }
+                                            }
+                                        }]
+                                    }
+                                });
+                                http_ok("application/json", "", &res.to_string())
+                            }
+                        }
+                        other => panic!("unexpected method: {other:?}"),
+                    }
+                })
+            }),
+        ));
+
+        let server_cfg = McpServerConfig {
+            name: "mrtr".to_string(),
+            command: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            url: Some(format!("http://{addr}/mcp")),
+            headers: Vec::new(),
+            enabled_tools: Vec::new(),
+            disabled_tools: Vec::new(),
+            approval: None,
+            tool_timeout_secs: None,
+            output_limit: None,
+            oauth: None,
+            oauth_client_id: None,
+            oauth_scopes: Vec::new(),
+            bearer_token_env: None,
+            headers_helper: None,
+            protocol_mode: Some(McpProtocolMode::Stateless),
+        };
+        let (client, tools) = McpClient::spawn_connect(&server_cfg).await.unwrap();
+
+        // 1. Headless (no elicit bridge): returns structured message without retrying
+        let headless = McpShared::new(server_cfg.clone(), client, tools);
+        let msg = headless
+            .call_model_tool("release", json!({"tag": "v1"}))
+            .await
+            .unwrap();
+        assert!(msg.contains("input_required"), "{msg}");
+        assert!(msg.contains("Ship release?"), "{msg}");
+        assert!(retry_payloads.lock().is_empty());
+
+        // 2. Interactive bridge: answers option 0 (true) and retries with inputResponses
+        let (tx, mut rx) = mpsc::channel::<MrtrAskRequest>(4);
+        let interactive = headless.with_elicit_bridge(tx);
+        let ask_driver = tokio::spawn(async move {
+            let req = rx.recv().await.expect("MRTR ask must arrive");
+            assert_eq!(req.server, "mrtr");
+            assert_eq!(req.ask.options, ["true", "false", "decline"]);
+            let _ = req.reply.send(MrtrAskReply::Choice(0));
+        });
+        let final_out = interactive
+            .call_model_tool("release", json!({"tag": "v1"}))
+            .await
+            .unwrap();
+        ask_driver.await.unwrap();
+        assert_eq!(final_out, "confirmed=true");
+
+        let payloads = retry_payloads.lock();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["continuationToken"], json!("c-42"));
+        assert_eq!(
+            payloads[0]["inputResponses"],
+            json!([{"id": "confirm-1", "action": "accept", "content": {"confirm": true}}])
+        );
+        assert_eq!(
+            payloads[0]["_meta"][META_PROTOCOL_VERSION],
+            json!("2026-07-28")
         );
     }
 }

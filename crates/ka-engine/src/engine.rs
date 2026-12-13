@@ -1112,6 +1112,11 @@ async fn run(
     } else {
         config.mcp.clone()
     };
+    let external_agents = if crate::conventions::bare_mode() || leaf {
+        Vec::new()
+    } else {
+        config.external_agents.clone()
+    };
     // EXT-12: the member template rides the parent's config (same
     // model, rules, identity) — captured here, after pin/role
     // resolution reshaped `model`, before `EngineState::from` consumes
@@ -1497,6 +1502,17 @@ async fn run(
             .push_hand(std::sync::Arc::new(crate::hands::tasks::TasksHand::new(
                 agent_tasks.clone(),
             )));
+    }
+    // Opt-in external ACP coding-agent delegate (`[[external_agents]]`):
+    // strictly gated off in --safe-mode, on leaf team members, and when empty.
+    if crate::hands::external_acp::should_register_external_agents(
+        &external_agents,
+        crate::conventions::bare_mode(),
+        leaf,
+    ) {
+        ctx.voice.push_hand(std::sync::Arc::new(
+            crate::hands::external_acp::ExternalAcpHand::new(external_agents, features.clone()),
+        ));
     }
     // EXT-12 agent teams: one `team` hand over the shared member table
     // — the parent is the star router, members are leaf engines
@@ -2290,7 +2306,9 @@ async fn ensure_mcp_server(ctx: &mut Ctx, cfg: crate::mcp::McpServerConfig) -> M
     // background; the watchdog spawned alongside owns retries
     if let Some(cached) = crate::mcp_cache::load_tools(&cfg) {
         let count = cached.len();
-        let shared = crate::mcp::McpShared::placeholder(cfg.clone(), cached).with_auth_hooks(hooks);
+        let shared = crate::mcp::McpShared::placeholder(cfg.clone(), cached)
+            .with_auth_hooks(hooks)
+            .with_elicit_bridge(ctx.voice.elicit_ask_sender());
         if !ctx.mcp_lazy {
             for tool in shared.model_tools() {
                 ctx.voice
@@ -2344,7 +2362,8 @@ async fn ensure_mcp_server(ctx: &mut Ctx, cfg: crate::mcp::McpServerConfig) -> M
             // from cache and never waits on this handshake
             crate::mcp_cache::store_tools(&cfg, &tools);
             let shared = crate::mcp::McpShared::new(cfg.clone(), client, tools.clone())
-                .with_auth_hooks(hooks);
+                .with_auth_hooks(hooks)
+                .with_elicit_bridge(ctx.voice.elicit_ask_sender());
             // eager mode: every policy-visible tool becomes its own
             // hand (EXT-04 enabled_tools/disabled_tools filter); lazy
             // mode fronts the server through the single mcp_call hand
@@ -9192,6 +9211,7 @@ mod tests {
                 oauth_scopes: Vec::new(),
                 bearer_token_env: None,
                 headers_helper: None,
+                protocol_mode: None,
             }],
             ..Config::default()
         };
@@ -9293,6 +9313,7 @@ mod tests {
             oauth_scopes: Vec::new(),
             bearer_token_env: None,
             headers_helper: None,
+            protocol_mode: None,
         };
         crate::mcp_cache::store_tools(
             &server,
