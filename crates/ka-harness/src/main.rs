@@ -554,6 +554,18 @@ enum CliCommand {
         /// Target shell
         shell: String,
     },
+    /// Daemon-free multi-session supervision cockpit
+    Board {
+        /// Print a JSON array of live session markers and exit
+        #[arg(long)]
+        json: bool,
+        /// Print one tabular snapshot and exit (non-interactive)
+        #[arg(long)]
+        once: bool,
+        /// Include recent completed strands from this directory
+        #[arg(long)]
+        all_recent: bool,
+    },
     /// List sessions for this directory (ids for `ka --session`)
     Sessions {
         /// Print a JSON array of session objects (id, ts, title, messages,
@@ -871,6 +883,7 @@ mod acp;
 mod action;
 mod attach;
 mod audit;
+mod board;
 mod doctor;
 mod herdr;
 mod import;
@@ -2325,6 +2338,11 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             recipes::run(&name, &overrides, dry_run).await
         }
         Some(CliCommand::Worktree { cmd }) => worktree::run(cmd),
+        Some(CliCommand::Board {
+            json,
+            once,
+            all_recent,
+        }) => board::run(json, once, all_recent),
         Some(CliCommand::Sessions { json, archived }) => run_sessions_archived(json, archived),
         Some(CliCommand::Gc {
             dry_run,
@@ -2801,6 +2819,7 @@ async fn run_headless(
         exporter.record_prompt(&prompt);
     }
 
+    let prompt_title = truncate_str(&prompt, 60);
     handle
         .commands
         .send(Command::Prompt {
@@ -2820,6 +2839,14 @@ async fn run_headless(
     let mut final_text = String::new();
     let mut total_cost = 0.0f64;
     let mut sj = StreamJsonPrinter::with_model(cfg_model.clone());
+    let run_cwd = std::env::current_dir().unwrap_or_default();
+    let mut presence = board::PresenceTracker::start(
+        format!("pid-{}", std::process::id()),
+        &run_cwd,
+        prompt_title,
+        cfg_model.clone().unwrap_or_default(),
+        None,
+    );
     // wall-clock cap: on elapse the turn is aborted and the run exits
     // with the cap code, distinct from a user abort
     let deadline = opts.max_time.map(|s| {
@@ -2836,6 +2863,7 @@ async fn run_headless(
         if let Some(exporter) = &mut otel {
             exporter.on_event(&event);
         }
+        presence.on_event(&event);
         // headless policy: permission asks auto-deny (last option = deny)
         if let Event::Ask { id, questions } = &event {
             handle
@@ -3780,6 +3808,13 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
     };
     // opt-in Herdr integration: inert unless [tui] herdr = true AND the
     // process runs inside a Herdr pane
+    let _presence = board::PresenceTracker::start(
+        format!("pid-{}", std::process::id()),
+        &session_cwd,
+        "interactive".to_string(),
+        model_label.clone(),
+        None,
+    );
     let mut herdr = herdr::init(tui_herdr, herdr_startup(&cli));
     if let Some(reporter) = &herdr {
         ka_term::tui::set_activity_sink(reporter.sink());

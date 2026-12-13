@@ -1,0 +1,397 @@
+//! `ka board`: daemon-free multi-session supervision cockpit.
+//!
+//! Reads lightweight per-session JSON markers from `<KA_DATA_DIR>/live/`
+//! (written atomically by active `ka` sessions) and renders either a
+//! structured snapshot (`--json` / `--once`) or an interactive ratatui
+//! dashboard with one-keystroke jump/resume or attach.
+
+use std::collections::HashSet;
+use std::io::IsTerminal;
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+use ka_protocol::Event;
+use ka_strand::presence::{
+    LivePresence, LiveSession, LiveState, live_dir, now_ms, prune_stale_entries, sort_sessions,
+};
+use ka_term::board::{BoardAction, run_board_tui};
+
+/// Run `ka board [--json] [--once] [--all-recent]`.
+pub fn run(json: bool, once: bool, all_recent: bool) -> Result<ExitCode, String> {
+    let dir = live_dir();
+    if json {
+        let sessions = collect_sessions(&dir, all_recent)?;
+        println!("{}", format_json(&sessions)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if once || !std::io::stdout().is_terminal() {
+        let sessions = collect_sessions(&dir, all_recent)?;
+        print!("{}", format_table(&sessions));
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    match run_board_tui(&dir, all_recent, recent_sessions_for_cwd) {
+        Ok(BoardAction::Quit) => Ok(ExitCode::SUCCESS),
+        Ok(BoardAction::Open(session)) => open_session(&session),
+        Err(err) => Err(format!("board tui: {err}")),
+    }
+}
+
+/// Collect live sessions from `dir` (pruning dead PIDs) and optionally
+/// append recent completed strands for the current directory.
+pub fn collect_sessions(dir: &Path, all_recent: bool) -> Result<Vec<LiveSession>, String> {
+    let mut sessions =
+        prune_stale_entries(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
+    if all_recent {
+        let mut seen: HashSet<String> = sessions.iter().map(|s| s.strand_id.clone()).collect();
+        for recent in recent_sessions_for_cwd() {
+            if seen.insert(recent.strand_id.clone()) {
+                sessions.push(recent);
+            }
+        }
+        sort_sessions(&mut sessions);
+    }
+    Ok(sessions)
+}
+
+/// Recent completed strands for the current working directory, mapped into
+/// `LiveSession` rows with `LiveState::Done`.
+fn recent_sessions_for_cwd() -> Vec<LiveSession> {
+    let Ok(cwd) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let Ok(summaries) = ka_strand::list(&cwd) else {
+        return Vec::new();
+    };
+    summaries
+        .into_iter()
+        .take(20)
+        .map(|s| LiveSession {
+            strand_id: s.id,
+            pid: 0,
+            cwd: cwd_str.clone(),
+            branch: None,
+            title: s.title,
+            model: String::new(),
+            state: LiveState::Done,
+            blocked_reason: None,
+            turns: u32::try_from(s.messages).unwrap_or(u32::MAX),
+            cost_usd: s.cost,
+            serve_url: None,
+            updated_ms: 0,
+        })
+        .collect()
+}
+
+/// Format sessions as pretty-printed JSON (`ka board --json`).
+pub fn format_json(sessions: &[LiveSession]) -> Result<String, String> {
+    serde_json::to_string_pretty(sessions).map_err(|e| format!("json: {e}"))
+}
+
+/// Format sessions as a crisp tabular snapshot (`ka board --once`).
+pub fn format_table(sessions: &[LiveSession]) -> String {
+    if sessions.is_empty() {
+        return "No live sessions.\n".to_string();
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<10} {:<24} {:<30} {:<18} {:>5} {:>8}\n",
+        "STATUS", "PROJECT", "TITLE", "MODEL", "TURNS", "COST"
+    ));
+    for s in sessions {
+        let badge = match s.state {
+            LiveState::Blocked => "● BLOCKED",
+            LiveState::Working => "▸ WORKING",
+            LiveState::Error => "✕ ERROR",
+            LiveState::Idle => "○ IDLE",
+            LiveState::Done => "✓ DONE",
+        };
+        let project = project_label(s);
+        out.push_str(&format!(
+            "{:<10} {:<24} {:<30} {:<18} {:>5} {:>7.2}\n",
+            badge,
+            truncate(&project, 24),
+            truncate(&s.title, 30),
+            truncate(&s.model, 18),
+            s.turns,
+            s.cost_usd
+        ));
+        if let Some(reason) = &s.blocked_reason {
+            out.push_str(&format!(
+                "           └─ blocked: {}\n",
+                truncate(reason, 80)
+            ));
+        }
+    }
+    out
+}
+
+fn project_label(session: &LiveSession) -> String {
+    let base = Path::new(&session.cwd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&session.cwd);
+    match &session.branch {
+        Some(branch) if !branch.is_empty() => format!("{base}@{branch}"),
+        _ => base.to_string(),
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    let flat: String = s
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    if flat.chars().count() <= max {
+        flat
+    } else if max > 1 {
+        let head: String = flat.chars().take(max - 1).collect();
+        format!("{head}…")
+    } else {
+        "…".to_string()
+    }
+}
+
+/// Launch `ka --session <id>` (or `ka attach <id> --addr <url>` if `serve_url`
+/// is present) in the selected session's `cwd`.
+fn open_session(session: &LiveSession) -> Result<ExitCode, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let mut cmd = Command::new(exe);
+    if !session.cwd.is_empty() && Path::new(&session.cwd).is_dir() {
+        cmd.current_dir(&session.cwd);
+    }
+    if let Some(url) = &session.serve_url {
+        cmd.args(["attach", &session.strand_id, "--addr", url]);
+    } else {
+        cmd.args(["--session", &session.strand_id]);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("launching session {}: {e}", session.strand_id))?;
+    Ok(ExitCode::from(
+        u8::try_from(status.code().unwrap_or(1)).unwrap_or(1),
+    ))
+}
+
+/// Best-effort current git branch for `cwd` (empty on non-git dirs).
+pub fn current_git_branch(cwd: &Path) -> Option<String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if branch.is_empty() || branch == "HEAD" {
+        None
+    } else {
+        Some(branch)
+    }
+}
+
+/// Tracks a running session's live marker across engine `Event` transitions
+/// and cleans it up on drop.
+pub struct PresenceTracker {
+    guard: LivePresence,
+}
+
+impl PresenceTracker {
+    pub fn start(
+        strand_id: String,
+        cwd: &Path,
+        title: String,
+        model: String,
+        serve_url: Option<String>,
+    ) -> Self {
+        let session = LiveSession {
+            strand_id,
+            pid: std::process::id(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            branch: current_git_branch(cwd),
+            title,
+            model,
+            state: LiveState::Idle,
+            blocked_reason: None,
+            turns: 0,
+            cost_usd: 0.0,
+            serve_url,
+            updated_ms: now_ms(),
+        };
+        Self {
+            guard: LivePresence::start(live_dir(), session),
+        }
+    }
+
+    /// Update the live marker from an engine `Event`.
+    pub fn on_event(&mut self, event: &Event) {
+        match event {
+            Event::TurnStarted { .. } => {
+                self.guard.update(|s| {
+                    s.state = LiveState::Working;
+                    s.blocked_reason = None;
+                });
+            }
+            Event::Ask { questions, .. } => {
+                let reason = questions
+                    .first()
+                    .map(|q| q.text.clone())
+                    .unwrap_or_else(|| "awaiting approval".to_string());
+                self.guard.update(|s| {
+                    s.state = LiveState::Blocked;
+                    s.blocked_reason = Some(reason);
+                });
+            }
+            Event::TurnFinished { usage, .. } => {
+                self.guard.update(|s| {
+                    s.turns = s.turns.saturating_add(1);
+                    s.cost_usd += usage.cost;
+                    s.state = LiveState::Idle;
+                    s.blocked_reason = None;
+                });
+            }
+            Event::Error {
+                message,
+                retryable: false,
+                ..
+            } => {
+                self.guard.update(|s| {
+                    s.state = LiveState::Error;
+                    s.blocked_reason = Some(message.clone());
+                });
+            }
+            Event::Idle => {
+                self.guard.update(|s| {
+                    if s.state != LiveState::Error {
+                        s.state = LiveState::Idle;
+                        s.blocked_reason = None;
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ka_strand::presence::{
+        marker_path, read_live_session, remove_live_session, write_live_session,
+    };
+
+    fn temp_live_dir(tag: &str) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!(
+            "ka-board-test-{tag}-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn sample_session(id: &str, pid: u32, state: LiveState, updated_ms: u64) -> LiveSession {
+        LiveSession {
+            strand_id: id.to_string(),
+            pid,
+            cwd: "/repo/worktree-a".to_string(),
+            branch: Some("feat/auth".to_string()),
+            title: format!("Task {id}"),
+            model: "zai/glm-5.4".to_string(),
+            state,
+            blocked_reason: if state == LiveState::Blocked {
+                Some("PROTECTED — .git/hooks/pre-commit".to_string())
+            } else {
+                None
+            },
+            turns: 4,
+            cost_usd: 0.18,
+            serve_url: None,
+            updated_ms,
+        }
+    }
+
+    #[test]
+    fn write_read_update_and_cleanup_marker_atomically() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_live_dir("crud")?;
+        let mut session = sample_session("s-alpha", std::process::id(), LiveState::Working, 100);
+        write_live_session(&dir, &session)?;
+
+        let path = marker_path(&dir, "s-alpha");
+        assert!(path.exists());
+        let loaded = read_live_session(&path)?;
+        assert_eq!(loaded, session);
+
+        session.state = LiveState::Blocked;
+        session.blocked_reason = Some("confirm rm".to_string());
+        session.turns = 5;
+        write_live_session(&dir, &session)?;
+
+        let updated = read_live_session(&path)?;
+        assert_eq!(updated.state, LiveState::Blocked);
+        assert_eq!(updated.blocked_reason.as_deref(), Some("confirm rm"));
+        assert_eq!(updated.turns, 5);
+
+        remove_live_session(&dir, "s-alpha");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn sorting_puts_blocked_above_working_above_idle_and_done() {
+        let mut sessions = vec![
+            sample_session("s-done", 1, LiveState::Done, 500),
+            sample_session("s-idle", 2, LiveState::Idle, 400),
+            sample_session("s-working", 3, LiveState::Working, 300),
+            sample_session("s-blocked", 4, LiveState::Blocked, 200),
+        ];
+        sort_sessions(&mut sessions);
+        let order: Vec<&str> = sessions.iter().map(|s| s.strand_id.as_str()).collect();
+        assert_eq!(order, vec!["s-blocked", "s-working", "s-idle", "s-done"]);
+    }
+
+    #[test]
+    fn stale_pid_pruning_removes_dead_and_keeps_live_pid() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = temp_live_dir("prune")?;
+        let alive = sample_session("s-alive", std::process::id(), LiveState::Working, 200);
+        let dead = sample_session("s-dead", 999_999_999, LiveState::Blocked, 300);
+        write_live_session(&dir, &alive)?;
+        write_live_session(&dir, &dead)?;
+
+        let surviving = prune_stale_entries(&dir)?;
+        assert_eq!(surviving.len(), 1);
+        assert_eq!(surviving[0].strand_id, "s-alive");
+        assert!(marker_path(&dir, "s-alive").exists());
+        assert!(!marker_path(&dir, "s-dead").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn json_and_once_table_rendering_are_structured_and_crisp()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sessions = vec![
+            sample_session("s-1", std::process::id(), LiveState::Blocked, 200),
+            sample_session("s-2", std::process::id(), LiveState::Working, 150),
+        ];
+
+        let json_out = format_json(&sessions)?;
+        let parsed: Vec<LiveSession> = serde_json::from_str(&json_out)?;
+        assert_eq!(parsed, sessions);
+
+        let table_out = format_table(&sessions);
+        assert!(table_out.contains("STATUS"));
+        assert!(table_out.contains("● BLOCKED"));
+        assert!(table_out.contains("▸ WORKING"));
+        assert!(table_out.contains("worktree-a@feat/auth"));
+        assert!(table_out.contains("PROTECTED — .git/hooks/pre-commit"));
+        Ok(())
+    }
+}
