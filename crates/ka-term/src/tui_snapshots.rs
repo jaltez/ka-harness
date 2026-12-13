@@ -2524,7 +2524,7 @@ fn context_modal() -> Modal {
     let lines = long_session();
     let hints = context_hints(&parts, 200_000, lines.entries(), 2);
     Modal::Context {
-        rows: context_rows(&parts, 200_000, &hints),
+        rows: context_rows(&parts, 200_000, None, &hints),
     }
 }
 

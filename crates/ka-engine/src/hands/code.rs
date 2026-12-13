@@ -737,7 +737,7 @@ impl CodeRouter {
              nothing else."
         );
         let Some(reply) = aux
-            .complete(CLASSIFY_SYSTEM, &prompt, CLASSIFY_TIMEOUT)
+            .complete_as("classify", CLASSIFY_SYSTEM, &prompt, CLASSIFY_TIMEOUT)
             .await
         else {
             return Err(
@@ -1424,6 +1424,7 @@ mod tests {
             None,
             Arc::new(LabelSpeaker(reply)),
             crate::voice::Voice::ROLE_MAX_OUTPUT,
+            crate::voice::AuxCallRecorder::new(),
         )
         .unwrap()
     }

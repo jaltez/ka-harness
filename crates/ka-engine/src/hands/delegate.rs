@@ -220,6 +220,7 @@ track it with the tasks tool.",
                     &self.events,
                     self.hooks.clone(),
                     self.features.clone(),
+                    None,
                 )
                 .await;
                 // the runner never writes final state or notes; the
@@ -335,6 +336,7 @@ pub(crate) async fn arm_background(
     events: &mpsc::Sender<ka_protocol::Event>,
     hooks: Arc<Vec<crate::config::Hook>>,
     features: crate::features::FeatureSlot,
+    aux_ledger: Option<(&'static str, crate::voice::AuxCallRecorder)>,
 ) -> BackgroundRun {
     let id = tasks.register(&def.name, task);
     let roster = Some(tasks.rows_except(Some(id)));
@@ -367,8 +369,13 @@ pub(crate) async fn arm_background(
     // (fired after run_agent consumes it) takes its own copy
     let cwd = cwd.to_path_buf();
     let hook_cwd_in = cwd.clone();
+    let model_label = def
+        .model
+        .clone()
+        .or_else(|| source.model.clone())
+        .unwrap_or_default();
     let runner = tokio::spawn(async move {
-        let (outcome, branch, cost) = run_agent(
+        let (outcome, branch, usage) = run_agent(
             def,
             task_hook.clone(),
             cwd,
@@ -391,7 +398,25 @@ pub(crate) async fn arm_background(
             &hook_cwd_in,
         )
         .await;
-        tasks_in.set_cost(id, cost);
+        if let Some((kind, recorder)) = aux_ledger {
+            if outcome.is_ok()
+                || usage.input > 0
+                || usage.output > 0
+                || usage.cache_read > 0
+                || usage.cost > 0.0
+            {
+                recorder.record(crate::voice::CallLedgerEntry {
+                    kind: kind.to_string(),
+                    model: model_label,
+                    input_tokens: usage.input,
+                    output_tokens: usage.output,
+                    cache_read: usage.cache_read,
+                    cost_usd: usage.cost,
+                    ts_ms: crate::voice::now_ms(),
+                });
+            }
+        }
+        tasks_in.set_cost(id, usage.cost);
         if let Some(branch) = &branch {
             tasks_in.set_branch(id, branch.clone());
         }
@@ -634,11 +659,11 @@ async fn run_agent(
     parent_mode: ka_protocol::Mode,
     roster: Option<Vec<String>>,
     mut on_channels: impl FnMut(mpsc::Sender<ka_protocol::Command>),
-) -> (Result<String, String>, Option<String>, f64) {
+) -> (Result<String, String>, Option<String>, ka_protocol::Usage) {
     let attempts = if def.output.is_some() { 2 } else { 1 };
     let mut outcome: (Result<String, String>, Option<String>) =
         (Err("agent never ran".to_string()), None);
-    let mut cost = 0.0f64;
+    let mut total_usage = ka_protocol::Usage::default();
     for attempt in 0..attempts {
         let task_text = if attempt > 0 {
             let reason = match &outcome.0 {
@@ -663,13 +688,17 @@ async fn run_agent(
             &mut on_channels,
         )
         .await;
-        cost += usage.cost;
+        total_usage.input = total_usage.input.saturating_add(usage.input);
+        total_usage.output = total_usage.output.saturating_add(usage.output);
+        total_usage.cache_read = total_usage.cache_read.saturating_add(usage.cache_read);
+        total_usage.cache_write = total_usage.cache_write.saturating_add(usage.cache_write);
+        total_usage.cost += usage.cost;
         outcome = (res, branch);
         if outcome.0.is_ok() {
             break;
         }
     }
-    (outcome.0, outcome.1, cost)
+    (outcome.0, outcome.1, total_usage)
 }
 
 /// Validate a name segment used to construct a worktree directory and
@@ -1290,6 +1319,7 @@ mod tests {
             &events,
             std::sync::Arc::new(Vec::new()),
             crate::features::FeatureToggles::slot(Vec::new()),
+            None,
         )
         .await;
         assert_eq!(run.id, 1, "first registration is t-1");

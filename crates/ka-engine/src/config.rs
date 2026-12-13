@@ -1134,6 +1134,40 @@ pub struct Context {
     /// watermark in `context(action="inspect")` and `model_meter`.
     /// Default true.
     pub cache_firewall: Option<bool>,
+    /// Hard prompt-budget ceiling (tokens) on the active context window.
+    /// Caps the effective window used for auto-compaction, reserve
+    /// calculations, context-guard percentages, and `model_meter` so
+    /// large-window models (e.g. 1M) compact cleanly at a deterministic
+    /// budget instead of paying quadratic input-token burn. Must be
+    /// `>= MIN_ACTIVE_TOKENS` (4096) when set; `None` uses the model's
+    /// full context window.
+    #[serde(default)]
+    pub max_active_tokens: Option<u32>,
+}
+
+/// Minimum allowed `[context] max_active_tokens` ceiling.
+pub const MIN_ACTIVE_TOKENS: u32 = 4096;
+
+impl Context {
+    /// Compute the effective context ceiling (tokens) given a model's
+    /// native context window.
+    ///
+    /// Returns `model_window.min(cap)` when `max_active_tokens = Some(cap)`
+    /// and `model_window > 0`, `cap` when `model_window == 0`, or
+    /// `model_window` when uncapped.
+    pub fn effective_context_ceiling(&self, model_window: u32) -> u32 {
+        apply_context_ceiling(model_window, self.max_active_tokens)
+    }
+}
+
+/// Apply an optional `[context] max_active_tokens` ceiling to a model's
+/// native context window.
+pub(crate) fn apply_context_ceiling(model_window: u32, max_active_tokens: Option<u32>) -> u32 {
+    match max_active_tokens {
+        Some(cap) if model_window > 0 => model_window.min(cap),
+        Some(cap) => cap,
+        None => model_window,
+    }
 }
 
 /// The cache-warming modes [`Context::cache_warming`] accepts.
@@ -1569,6 +1603,15 @@ impl Config {
                 ));
             }
         }
+        // [context] max_active_tokens: enforce >= 4096 when set (0 or
+        // tiny ceilings prevent normal turns and compaction reserves).
+        if let Some(cap) = self.context.max_active_tokens {
+            if cap < MIN_ACTIVE_TOKENS {
+                return Err(format!(
+                    "[context] max_active_tokens must be >= {MIN_ACTIVE_TOKENS} (got {cap})"
+                ));
+            }
+        }
         // [routing.escalate]: validate trigger names and return_on strictly
         for trigger in &self.routing.escalate.on {
             let ok = trigger == "doom_loop"
@@ -1777,6 +1820,9 @@ impl Config {
         }
         if other.context.model_edit.is_some() {
             self.context.model_edit = other.context.model_edit;
+        }
+        if other.context.max_active_tokens.is_some() {
+            self.context.max_active_tokens = other.context.max_active_tokens;
         }
         if !other.hooks.is_empty() {
             self.hooks.extend(other.hooks);
@@ -2185,6 +2231,12 @@ impl Config {
     /// default true).
     pub fn effective_cache_firewall(&self) -> bool {
         self.context.cache_firewall.unwrap_or(true)
+    }
+
+    /// Effective context window ceiling (tokens), honoring
+    /// `[context] max_active_tokens`.
+    pub fn effective_context_ceiling(&self, model_window: u32) -> u32 {
+        self.context.effective_context_ceiling(model_window)
     }
 
     /// Effective read-hand image cap in MB (default 5, 0 = unlimited).
@@ -2599,6 +2651,50 @@ mod tests {
 
         // out-of-band keys stay a parse error (deny_unknown_fields)
         assert!(Config::parse_layer("[context]\nnonsense = 1\n", "x").is_err());
+    }
+
+    #[test]
+    fn max_active_tokens_parses_validates_overlays_and_caps_window() {
+        let cfg = Config::parse_layer("[context]\nmax_active_tokens = 180000\n", "user").unwrap();
+        assert_eq!(cfg.context.max_active_tokens, Some(180_000));
+        assert_eq!(cfg.context.effective_context_ceiling(1_000_000), 180_000);
+        assert_eq!(cfg.effective_context_ceiling(1_000_000), 180_000);
+        assert_eq!(cfg.context.effective_context_ceiling(128_000), 128_000);
+        assert_eq!(cfg.context.effective_context_ceiling(0), 180_000);
+
+        // Unset keeps the model window unchanged
+        let uncapped = Config::default();
+        assert_eq!(uncapped.context.max_active_tokens, None);
+        assert_eq!(uncapped.effective_context_ceiling(1_000_000), 1_000_000);
+        assert_eq!(uncapped.effective_context_ceiling(0), 0);
+
+        // Minimum valid boundary (4096) passes
+        let min_ok = Config::parse_layer("[context]\nmax_active_tokens = 4096\n", "u").unwrap();
+        assert_eq!(min_ok.context.max_active_tokens, Some(4096));
+
+        // 0 and below-floor values fail validation with a clear error
+        let err_zero = Config::parse_layer("[context]\nmax_active_tokens = 0\n", "u")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_zero.contains("max_active_tokens") && err_zero.contains("4096"),
+            "unexpected error for 0: {err_zero}"
+        );
+        let err_small = Config::parse_layer("[context]\nmax_active_tokens = 500\n", "u")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_small.contains("max_active_tokens") && err_small.contains("500"),
+            "unexpected error for 500: {err_small}"
+        );
+
+        // Overlay overrides when set and preserves when unset
+        let mut merged = cfg.clone();
+        merged.overlay(Config::parse_layer("[context]\nmodel_meter = true\n", "p1").unwrap());
+        assert_eq!(merged.context.max_active_tokens, Some(180_000));
+        merged
+            .overlay(Config::parse_layer("[context]\nmax_active_tokens = 96000\n", "p2").unwrap());
+        assert_eq!(merged.context.max_active_tokens, Some(96_000));
     }
 
     /// MODEL-05: `[context] cache_warming` is a closed mode set, and

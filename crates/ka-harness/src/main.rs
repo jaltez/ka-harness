@@ -1421,6 +1421,21 @@ are file-edited only"
         "context.promote" => cfg.context.promote = Some(parse_bool(key, value)?),
         "context.model_meter" => cfg.context.model_meter = Some(parse_bool(key, value)?),
         "context.model_edit" => cfg.context.model_edit = Some(parse_bool(key, value)?),
+        "context.max_active_tokens" => {
+            cfg.context.max_active_tokens = match value {
+                "off" | "unset" | "" => None,
+                other => {
+                    let cap: u32 = parse_value(key, other)?;
+                    if cap < ka_engine::config::MIN_ACTIVE_TOKENS {
+                        return Err(format!(
+                            "-- context.max_active_tokens: must be >= {} (got {cap})",
+                            ka_engine::config::MIN_ACTIVE_TOKENS
+                        ));
+                    }
+                    Some(cap)
+                }
+            };
+        }
         "context.autocompact_pct"
         | "context.idle_minutes"
         | "context.idle_compact_pct"
@@ -1563,6 +1578,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "context.promote",
     "context.model_meter",
     "context.model_edit",
+    "context.max_active_tokens",
     "context.autocompact_pct",
     "context.idle_minutes",
     "context.idle_compact_pct",
@@ -1670,6 +1686,11 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         "context.promote" => Ok(cfg.effective_context_promote().to_string()),
         "context.model_meter" => Ok(cfg.effective_model_meter().to_string()),
         "context.model_edit" => Ok(cfg.effective_model_edit().to_string()),
+        "context.max_active_tokens" => Ok(cfg
+            .context
+            .max_active_tokens
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "off".into())),
         "context.autocompact_pct" => Ok(cfg
             .context
             .autocompact_pct

@@ -717,6 +717,8 @@ pub enum Command {
     /// answered with one [`Event::Note`] carrying the breakdown (the
     /// same analysis `ka audit` prints).
     Audit,
+    /// Ask for the session's API call ledger (primary turns vs auxiliary calls).
+    CallLedger,
     /// Answer an outstanding ask.
     Answer {
         /// Which ask is being answered.
@@ -1052,8 +1054,12 @@ pub enum Event {
     ContextBreakdown {
         /// Estimated tokens per component.
         parts: Vec<ContextPart>,
-        /// Context window of the active model (0 = unknown).
+        /// Effective context window of the active model (0 = unknown).
         window: u64,
+        /// Uncapped native model context window when `[context] max_active_tokens`
+        /// caps `window` below the model's full window (additive).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_window: Option<u64>,
     },
     /// Structured session diff hunks for the interactive `/review` overlay.
     ReviewHunks {
@@ -1346,7 +1352,27 @@ mod tests {
                 tokens: 950,
             }],
             window: 128_000,
+            model_window: None,
         });
+        roundtrip_event(Event::ContextBreakdown {
+            parts: vec![ContextPart {
+                name: "system".into(),
+                tokens: 950,
+            }],
+            window: 180_000,
+            model_window: Some(1_000_000),
+        });
+        let legacy_ctx: Event =
+            from_line(r#"{"type":"context_breakdown","parts":[],"window":128000}"#).unwrap();
+        assert!(matches!(
+            legacy_ctx,
+            Event::ContextBreakdown {
+                window: 128_000,
+                model_window: None,
+                ..
+            }
+        ));
+        roundtrip_command(Command::CallLedger);
         roundtrip_event(Event::TurnFinished {
             stop: Stop::Done,
             usage: Usage {

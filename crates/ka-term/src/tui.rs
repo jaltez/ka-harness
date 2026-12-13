@@ -4437,7 +4437,12 @@ fn usage_rows(meters: &Meters, summaries: &[ka_strand::StrandSummary]) -> Vec<St
 /// trim opportunities from the engine) ride in `parts` but stay OUT of
 /// the bars and the used/free footer — their amounts already sit
 /// inside the regular buckets; they surface as tips instead.
-fn context_rows(parts: &[ka_protocol::ContextPart], window: u64, hints: &[String]) -> Vec<String> {
+fn context_rows(
+    parts: &[ka_protocol::ContextPart],
+    window: u64,
+    model_window: Option<u64>,
+    hints: &[String],
+) -> Vec<String> {
     const BAR_W: usize = 20;
     let regular: Vec<_> = parts
         .iter()
@@ -4469,6 +4474,20 @@ fn context_rows(parts: &[ka_protocol::ContextPart], window: u64, hints: &[String
         fmt_tok(window),
         fmt_tok(free)
     ));
+    if let Some(raw) = model_window {
+        if raw > window && window > 0 {
+            rows.push(format!(
+                "▸ effective window: {} (capped from {})",
+                fmt_tok(window),
+                fmt_tok(raw),
+            ));
+        } else if raw == 0 && window > 0 {
+            rows.push(format!(
+                "▸ effective window: {} (max_active_tokens cap)",
+                fmt_tok(window),
+            ));
+        }
+    }
     if !hints.is_empty() {
         rows.push(String::new());
         rows.push("▸ tips".to_string());
@@ -10631,10 +10650,15 @@ async fn app(
                                 plan_file_path().display()
                             )));
                         }
-                        if let Event::ContextBreakdown { parts, window } = &evt {
+                        if let Event::ContextBreakdown {
+                            parts,
+                            window,
+                            model_window,
+                        } = &evt
+                        {
                             let hints = context_hints(parts, *window, transcript.entries(), images_sent);
                             modal = Some(Modal::Context {
-                                rows: context_rows(parts, *window, &hints),
+                                rows: context_rows(parts, *window, *model_window, &hints),
                             });
                         }
                         if replayed {
@@ -12237,6 +12261,10 @@ fn builtin_slash_commands() -> Vec<(String, String)> {
         ),
         ("/audit".to_string(), "alias for /tax".to_string()),
         (
+            "/calls".to_string(),
+            "session API call ledger (primary vs auxiliary)".to_string(),
+        ),
+        (
             "/key".to_string(),
             "set an api key for the current model".to_string(),
         ),
@@ -13180,6 +13208,7 @@ pub fn slash_command(text: &str) -> Option<Slash> {
             | "/git"
             | "/tax"
             | "/audit"
+            | "/calls"
     ) {
         if let Some((fm, body)) = custom_command(head, rest) {
             // EXT-08: `shell:` output rides ahead of the prompt body
@@ -14238,6 +14267,13 @@ blocker > major > minor > nit, each as `file:line — issue — concrete fix`, \
         "/context" => Some(Slash {
             note: None,
             event: None, // dispatched by the busy gate in the app loop
+            quit: false,
+            followup: None,
+            modal: None,
+        }),
+        "/calls" => Some(Slash {
+            note: None,
+            event: Some(Command::CallLedger),
             quit: false,
             followup: None,
             modal: None,
@@ -18510,6 +18546,7 @@ pub(crate) fn help_modal_rows(width: usize) -> Vec<ratatui::text::Line<'static>>
             ),
             ("/context", "context usage breakdown + tips"),
             ("/tax", "harness-tax audit of this session (/audit)"),
+            ("/calls", "session API call ledger (primary vs auxiliary)"),
             ("/shake", "trim stale output now [+ thinking|images]"),
             (
                 "/autocompact",
@@ -22167,7 +22204,7 @@ mod tests {
                 tokens: 200,
             },
         ];
-        let rows = context_rows(&parts, 10_000, &[]);
+        let rows = context_rows(&parts, 10_000, None, &[]);
         let joined = rows.join("\n");
         assert!(joined.contains("system"), "{joined}");
         assert!(joined.contains("█"), "{joined}");
@@ -22176,7 +22213,7 @@ mod tests {
             joined.contains("used 1k of 10k (10%) · free 9k"),
             "{joined}"
         );
-        let rows = context_rows(&parts, 0, &[]);
+        let rows = context_rows(&parts, 0, None, &[]);
         assert!(rows.join("\n").contains("free 0"), "{rows:?}");
 
         // CTX-09 hint parts stay out of the bars and the footer: their
@@ -22189,11 +22226,18 @@ mod tests {
                 tokens: 3_000,
             },
         ];
-        let joined = context_rows(&with_hint, 10_000, &[]).join("\n");
+        let joined = context_rows(&with_hint, 10_000, None, &[]).join("\n");
         assert!(!joined.contains("hint:"), "hints are not bars: {joined}");
         assert!(
             joined.contains("used 1k of 10k (10%) · free 9k"),
             "footer excludes hint tokens: {joined}"
+        );
+
+        // Capped context window surfaces the active cap clearly
+        let capped = context_rows(&parts, 180_000, Some(1_000_000), &[]).join("\n");
+        assert!(
+            capped.contains("effective window: 180k (capped from 1000k)"),
+            "capped context row missing: {capped}"
         );
     }
 
@@ -22201,13 +22245,32 @@ mod tests {
     fn context_rows_renders_the_tips_section() {
         let parts: Vec<ka_protocol::ContextPart> = Vec::new();
         let hints = vec!["/shake prunes stale args".to_string()];
-        let rows = context_rows(&parts, 10_000, &hints);
+        let rows = context_rows(&parts, 10_000, None, &hints);
         let joined = rows.join("\n");
         assert!(joined.contains("▸ tips"), "{joined}");
         assert!(joined.contains("· /shake prunes stale args"), "{joined}");
         // no hints, no section — the footer stays the last row
-        let rows = context_rows(&parts, 10_000, &[]);
+        let rows = context_rows(&parts, 10_000, None, &[]);
         assert!(!rows.join("\n").contains("▸ tips"));
+    }
+
+    #[test]
+    fn slash_calls_parses_and_appears_in_completions_and_help() {
+        assert!(matches!(
+            slash_command("/calls").unwrap().event,
+            Some(Command::CallLedger)
+        ));
+        let names: Vec<String> = builtin_slash_commands()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert!(names.contains(&"/calls".to_string()), "{names:?}");
+        let help = help_modal_rows(80)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(help.contains("/calls"), "help must list /calls: {help}");
     }
 
     #[test]

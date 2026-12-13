@@ -125,6 +125,7 @@ struct TanInner {
     /// id): the child's speaker source, shared with delegate.
     source: Arc<parking_lot::RwLock<super::pathfinder::PathfinderSource>>,
     parent_mode: ka_protocol::Mode,
+    aux_recorder: crate::voice::AuxCallRecorder,
     live: parking_lot::Mutex<Vec<LiveTan>>,
 }
 
@@ -149,6 +150,27 @@ impl Tangential {
         features: crate::features::FeatureSlot,
         hooks: Arc<Vec<crate::config::Hook>>,
     ) -> Self {
+        Self::new_with_recorder(
+            source,
+            parent_mode,
+            tasks,
+            events,
+            features,
+            hooks,
+            crate::voice::AuxCallRecorder::new(),
+        )
+    }
+
+    /// Construct a tangential spawner wired to the session's Call Ledger sink.
+    pub(crate) fn new_with_recorder(
+        source: Arc<parking_lot::RwLock<super::pathfinder::PathfinderSource>>,
+        parent_mode: ka_protocol::Mode,
+        tasks: Arc<super::tasks::AgentTaskTable>,
+        events: mpsc::Sender<ka_protocol::Event>,
+        features: crate::features::FeatureSlot,
+        hooks: Arc<Vec<crate::config::Hook>>,
+        aux_recorder: crate::voice::AuxCallRecorder,
+    ) -> Self {
         Self {
             inner: Arc::new(TanInner {
                 tasks,
@@ -157,6 +179,7 @@ impl Tangential {
                 features,
                 source,
                 parent_mode,
+                aux_recorder,
                 live: parking_lot::Mutex::new(Vec::new()),
             }),
         }
@@ -227,6 +250,7 @@ impl Tangential {
             &self.inner.events,
             self.inner.hooks.clone(),
             self.inner.features.clone(),
+            Some(("tan", self.inner.aux_recorder.clone())),
         )
         .await;
         self.inner.live.lock().push(LiveTan {

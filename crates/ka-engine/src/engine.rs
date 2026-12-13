@@ -18,7 +18,9 @@ use tokio::sync::mpsc;
 use crate::canned;
 use crate::config::Config;
 use crate::fshooks::HookPoint;
-use crate::voice::Voice;
+pub use crate::voice::CallLedgerEntry;
+use crate::voice::{AuxCallRecorder, Voice};
+pub use ka_strand::AUX_CALL_NS;
 
 /// Handle returned by [`spawn`]: the surface's two queue ends.
 pub struct EngineHandle {
@@ -364,6 +366,119 @@ fn repo_snapshot(cwd: &std::path::Path) -> Option<ka_strand::RepoSnapshot> {
         branch: snap.branch,
         dirty: snap.dirty,
     })
+}
+
+/// Format a compact token count for the `/calls` ledger summary table.
+fn fmt_ledger_tokens(n: u64) -> String {
+    if n < 1_000 {
+        format!("{n}")
+    } else if n < 1_000_000 {
+        let v = format!("{:.1}", n as f64 / 1_000.0);
+        let v = v.strip_suffix(".0").unwrap_or(&v);
+        format!("{v}k")
+    } else {
+        let v = format!("{:.2}", n as f64 / 1_000_000.0);
+        let v = v.trim_end_matches('0').trim_end_matches('.');
+        format!("{v}M")
+    }
+}
+
+/// Render the session's Call Ledger grouped by `kind` for `/calls`
+/// (`Command::CallLedger` -> `Event::Note`).
+pub fn format_call_ledger(entries: &[CallLedgerEntry]) -> String {
+    if entries.is_empty() {
+        return "calls · no model API calls recorded yet this session".to_string();
+    }
+    #[derive(Default)]
+    struct Bucket {
+        calls: usize,
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cost_usd: f64,
+    }
+    let mut by_kind: std::collections::BTreeMap<&str, Bucket> = std::collections::BTreeMap::new();
+    let mut total = Bucket::default();
+    let mut primary_cost = 0.0f64;
+    let mut aux_cost = 0.0f64;
+    let mut aux_calls = 0usize;
+    for entry in entries {
+        let b = by_kind.entry(entry.kind.as_str()).or_default();
+        b.calls += 1;
+        b.input = b.input.saturating_add(entry.input_tokens);
+        b.output = b.output.saturating_add(entry.output_tokens);
+        b.cache_read = b.cache_read.saturating_add(entry.cache_read);
+        b.cost_usd += entry.cost_usd;
+
+        total.calls += 1;
+        total.input = total.input.saturating_add(entry.input_tokens);
+        total.output = total.output.saturating_add(entry.output_tokens);
+        total.cache_read = total.cache_read.saturating_add(entry.cache_read);
+        total.cost_usd += entry.cost_usd;
+
+        if entry.kind == "turn" {
+            primary_cost += entry.cost_usd;
+        } else {
+            aux_cost += entry.cost_usd;
+            aux_calls += 1;
+        }
+    }
+    let mut out = format!(
+        "call ledger ({} call{} · ${:.4} total)\n",
+        total.calls,
+        if total.calls == 1 { "" } else { "s" },
+        total.cost_usd,
+    );
+    out.push_str(&format!(
+        "{:<16} {:>5} {:>8} {:>8} {:>8} {:>10}\n",
+        "kind", "calls", "in", "out", "cache", "cost"
+    ));
+    if let Some(b) = by_kind.get("turn") {
+        out.push_str(&format!(
+            "{:<16} {:>5} {:>8} {:>8} {:>8} {:>10}\n",
+            "turn",
+            b.calls,
+            fmt_ledger_tokens(b.input),
+            fmt_ledger_tokens(b.output),
+            fmt_ledger_tokens(b.cache_read),
+            format!("${:.4}", b.cost_usd),
+        ));
+    }
+    for (kind, b) in &by_kind {
+        if *kind == "turn" {
+            continue;
+        }
+        out.push_str(&format!(
+            "{:<16} {:>5} {:>8} {:>8} {:>8} {:>10}\n",
+            kind,
+            b.calls,
+            fmt_ledger_tokens(b.input),
+            fmt_ledger_tokens(b.output),
+            fmt_ledger_tokens(b.cache_read),
+            format!("${:.4}", b.cost_usd),
+        ));
+    }
+    out.push_str(&format!(
+        "{:<16} {:>5} {:>8} {:>8} {:>8} {:>10}\n",
+        "total",
+        total.calls,
+        fmt_ledger_tokens(total.input),
+        fmt_ledger_tokens(total.output),
+        fmt_ledger_tokens(total.cache_read),
+        format!("${:.4}", total.cost_usd),
+    ));
+    let (primary_pct, aux_pct) = if total.cost_usd > 0.0 {
+        (
+            (primary_cost / total.cost_usd) * 100.0,
+            (aux_cost / total.cost_usd) * 100.0,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    out.push_str(&format!(
+        "spend split · primary turns: ${primary_cost:.4} ({primary_pct:.1}%) · auxiliary: ${aux_cost:.4} ({aux_pct:.1}%) · {aux_calls} aux call(s)"
+    ));
+    out
 }
 
 /// Convert persisted records into conversation history + active digest.
@@ -734,6 +849,13 @@ struct EngineState {
     /// Unfinished non-idempotent tool intents surfaced on strand attach
     /// awaiting user acknowledgment before being marked `Aborted`.
     pending_unsafe_intents: Vec<ka_strand::ToolIntent>,
+    /// Session Call Ledger: primary turns + every auxiliary API call made
+    /// by the harness (populated live and replayed from `Record::Usage` +
+    /// `x.ka.aux_call` strand records on resume).
+    call_ledger: Vec<CallLedgerEntry>,
+    /// Shared sink capturing auxiliary calls from the voice, background
+    /// speculative digester, classifiers, code router, commit role, and `/tan`.
+    aux_recorder: AuxCallRecorder,
 }
 
 /// CTX-05: the live goal runtime.
@@ -771,6 +893,12 @@ impl EngineState {
     fn set_live_mode(&mut self, mode: Mode) {
         self.mode = mode;
         *self.mode_slot.write() = mode;
+    }
+
+    /// Merge any auxiliary calls recorded via [`Self::aux_recorder`] into
+    /// [`Self::call_ledger`].
+    fn drain_aux_calls(&mut self) {
+        self.aux_recorder.drain_into(&mut self.call_ledger);
     }
 }
 
@@ -830,6 +958,8 @@ impl From<Config> for EngineState {
             prewalk: c.context.prewalk.unwrap_or(false),
             prewalk_pending: false,
             pending_unsafe_intents: Vec::new(),
+            call_ledger: Vec::new(),
+            aux_recorder: AuxCallRecorder::new(),
         }
     }
 }
@@ -1125,6 +1255,7 @@ async fn run(
     voice.set_context_promote(config.effective_context_promote());
     voice.set_model_meter(config.effective_model_meter());
     voice.set_model_edit(config.effective_model_edit());
+    voice.set_max_active_tokens(config.context.max_active_tokens);
     if !leaf && config.effective_snapshot_mode() == crate::config::SnapshotMode::Git {
         let snapshots = crate::hands::git_snapshots::GitSnapshots::open(&cwd);
         // a disabled store (`$HOME`, `/`) is simply absent: /undo keeps
@@ -1204,6 +1335,7 @@ async fn run(
     // command, the `checkpoint` hand, and `/restore`: hand-taken
     // snapshots are restorable exactly like surface-taken ones
     state.checkpoints = voice.tables().checkpoints.clone();
+    voice.set_aux_recorder(state.aux_recorder.clone());
     // strand attach also restores any recorded feature-toggle snapshot
     // (over the config baseline, like model/mode) — so the spawn
     // decisions below honor it
@@ -1240,6 +1372,7 @@ async fn run(
     // TUI-16: capture the pathfinder slot before `voice` moves into Ctx.
     let tangential_slot = voice.pathfinder_slot();
     let tangential_events = events.clone();
+    let tangential_aux = state.aux_recorder.clone();
     let mut ctx = Ctx {
         cwd,
         events,
@@ -1254,13 +1387,14 @@ async fn run(
         mcp_cli,
         agent_tasks: agent_tasks.clone(),
         teams: None,
-        tangential: std::sync::Arc::new(crate::hands::tangential::Tangential::new(
+        tangential: std::sync::Arc::new(crate::hands::tangential::Tangential::new_with_recorder(
             tangential_slot,
             mode,
             agent_tasks.clone(),
             tangential_events,
             features.clone(),
             std::sync::Arc::new(hooks.clone()),
+            tangential_aux,
         )),
         debug: None,
         mcp_servers_cfg: mcp_servers.clone(),
@@ -3186,8 +3320,20 @@ async fn handle_command(
             let mut parts = ctx.voice.context_breakdown();
             parts.extend(ctx.voice.context_hint_parts());
             let window = ctx.voice.window_tokens();
+            let raw_window = ctx.voice.raw_window_tokens();
+            let model_window = if ctx.voice.max_active_tokens().is_some()
+                && (raw_window > window || raw_window == 0)
+            {
+                Some(raw_window)
+            } else {
+                None
+            };
             ctx.events
-                .send(Event::ContextBreakdown { parts, window })
+                .send(Event::ContextBreakdown {
+                    parts,
+                    window,
+                    model_window,
+                })
                 .await?;
             ctx.events.send(Event::Idle).await.ok();
         }
@@ -3200,6 +3346,12 @@ async fn handle_command(
             };
             let message = ka_strand::audit::format_report(&report);
             ctx.events.send(Event::Note { message }).await.ok();
+            ctx.events.send(Event::Idle).await.ok();
+        }
+        Command::CallLedger => {
+            ctx.state.drain_aux_calls();
+            let message = format_call_ledger(&ctx.state.call_ledger);
+            ctx.events.send(Event::Note { message }).await?;
             ctx.events.send(Event::Idle).await.ok();
         }
         Command::ListTasks => {
@@ -4735,8 +4887,43 @@ async fn attach_strand(
     }
     messages.extend(replay_messages(&voice.history));
     events.send(Event::Replay { messages }).await.ok();
+    // Reconstruct the session Call Ledger from persisted primary turn Usage
+    // records and `x.ka.aux_call` auxiliary call records.
+    state.call_ledger.clear();
+    let mut replay_model = state.model.clone().unwrap_or_default();
+    for rec in strand.records() {
+        match rec {
+            ka_strand::Record::Change { model: Some(m), .. } => {
+                replay_model = m.clone();
+            }
+            ka_strand::Record::Usage {
+                cost,
+                input,
+                output,
+                cache_read,
+                ..
+            } => {
+                state.call_ledger.push(CallLedgerEntry {
+                    kind: "turn".to_string(),
+                    model: replay_model.clone(),
+                    input_tokens: *input,
+                    output_tokens: *output,
+                    cache_read: *cache_read,
+                    cost_usd: *cost,
+                    ts_ms: 0,
+                });
+            }
+            ka_strand::Record::Custom { ns, data, .. } if ns == ka_strand::AUX_CALL_NS => {
+                if let Ok(entry) = serde_json::from_value::<CallLedgerEntry>(data.clone()) {
+                    state.call_ledger.push(entry);
+                }
+            }
+            _ => {}
+        }
+    }
     let wal: crate::voice::StrandWal = std::sync::Arc::new(parking_lot::Mutex::new(strand));
     voice.set_intent_wal(Some(wal.clone()));
+    state.aux_recorder.bind_strand(Some(wal.clone()));
     Ok((
         wal,
         AttachRecovery {
@@ -4786,7 +4973,7 @@ async fn maybe_rate_hill_climb(
     };
     let prompt = format!("<goal>\n{goal}\n</goal>");
     let Some(raw) = voice
-        .role_complete(&fast, HILL_SYSTEM, &prompt, TITLE_TIMEOUT)
+        .role_complete_as("classify", &fast, HILL_SYSTEM, &prompt, TITLE_TIMEOUT)
         .await
     else {
         return;
@@ -4863,7 +5050,7 @@ async fn maybe_auto_title(
          <user>\n{user}\n</user>\n\n<assistant>\n{reply}\n</assistant>"
     );
     let Some(raw) = voice
-        .role_complete(&fast, TITLE_SYSTEM, &prompt, TITLE_TIMEOUT)
+        .role_complete_as("title", &fast, TITLE_SYSTEM, &prompt, TITLE_TIMEOUT)
         .await
     else {
         return; // failed/timed out: silent fallback
@@ -5110,7 +5297,7 @@ async fn idle_recap(
          <last_user>\n{last_user}\n</last_user>\n\n<latest_state>\n{state_view}\n</latest_state>"
     );
     let Some(recap) = voice
-        .role_complete(&fast, RECAP_SYSTEM, &prompt, TITLE_TIMEOUT)
+        .role_complete_as("recap", &fast, RECAP_SYSTEM, &prompt, TITLE_TIMEOUT)
         .await
     else {
         events
@@ -5212,7 +5399,7 @@ async fn side_question(
         "(session: cwd {cwd_display}, git branch {branch})\n\n<question>\n{text}\n</question>"
     );
     let answer = voice
-        .role_complete(&fast, SIDE_SYSTEM, &prompt, TITLE_TIMEOUT)
+        .role_complete_as("btw", &fast, SIDE_SYSTEM, &prompt, TITLE_TIMEOUT)
         .await?;
     let trimmed = answer.trim();
     if trimmed.is_empty() {
@@ -5431,7 +5618,7 @@ async fn run_prewalk(
     let scan: String = scan.chars().take(PREWALK_SCAN_CAP).collect();
     let prompt = format!("<workspace-scan>\n{scan}\n</workspace-scan>");
     let Some(brief) = voice
-        .role_complete(&fast, PREWALK_SYSTEM, &prompt, TITLE_TIMEOUT)
+        .role_complete_as("prewalk", &fast, PREWALK_SYSTEM, &prompt, TITLE_TIMEOUT)
         .await
     else {
         events
@@ -5617,7 +5804,7 @@ async fn memory_consolidate(
         inbox.chars().take(MEMORY_SIDE_CAP).collect::<String>(),
     );
     let Some(raw) = voice
-        .role_complete(&fast, MEMORY_SYSTEM, &prompt, TITLE_TIMEOUT)
+        .role_complete_as("memory", &fast, MEMORY_SYSTEM, &prompt, TITLE_TIMEOUT)
         .await
     else {
         events
@@ -5763,7 +5950,13 @@ async fn record_branch_summary(
          Summarize it in at most {max_sentences} sentences.{focus_line}\n\n{tail}"
     );
     let Some(summary) = voice
-        .role_complete(&fast, BRANCH_SYSTEM, &prompt, TITLE_TIMEOUT)
+        .role_complete_as(
+            "branch_summary",
+            &fast,
+            BRANCH_SYSTEM,
+            &prompt,
+            TITLE_TIMEOUT,
+        )
         .await
     else {
         events
@@ -5932,7 +6125,13 @@ async fn goal_settle(voice: &mut Voice, state: &mut EngineState, events: &mpsc::
          met by this latest work? Reply YES or NO."
     );
     let Some(verdict) = voice
-        .role_complete(&fast, GOAL_JUDGE_SYSTEM, &prompt, TITLE_TIMEOUT)
+        .role_complete_as(
+            "goal_judge",
+            &fast,
+            GOAL_JUDGE_SYSTEM,
+            &prompt,
+            TITLE_TIMEOUT,
+        )
         .await
     else {
         return; // judge failed: the goal stays armed for the next settle
@@ -6104,6 +6303,7 @@ async fn dispatch_turn(
     }
     let prompt_head = text.lines().next().unwrap_or("").to_string();
     let turn_model = model_override.or_else(|| state.model.clone());
+    let turn_model_label = turn_model.clone();
     let usage = if let Some(model) = turn_model {
         // stage auto-commit to run inside the voice just before its
         // terminal TurnFinished: ACP clients break on that event, so
@@ -6165,6 +6365,24 @@ async fn dispatch_turn(
     state.guards.session_spend += usage.cost;
     // MODEL-05: the cache-warm gate reads the latest turn's cost
     state.last_turn_cost = usage.cost;
+    // Drain any auxiliary calls executed during the turn (auto_review,
+    // overflow digest, injection classifier, auto_commit) before appending
+    // the primary turn entry so the Call Ledger stays chronological.
+    state.drain_aux_calls();
+    if let Some(model) = turn_model_label {
+        if usage.input > 0 || usage.output > 0 || usage.cache_read > 0 || usage.cost > 0.0 {
+            let effective_model = voice.model_selector_cloned().unwrap_or(model);
+            state.call_ledger.push(CallLedgerEntry {
+                kind: "turn".to_string(),
+                model: effective_model,
+                input_tokens: usage.input,
+                output_tokens: usage.output,
+                cache_read: usage.cache_read,
+                cost_usd: usage.cost,
+                ts_ms: crate::voice::now_ms(),
+            });
+        }
+    }
     let usage_record = ka_strand::Record::Usage {
         id: ka_strand::new_record_id(),
         cost: usage.cost,
@@ -6227,7 +6445,9 @@ async fn dispatch_turn(
         }
     }
     for ev in &bash_verify_events {
-        let _ = strand.lock().append(state.verify_tracker.verify_run_record(ev));
+        let _ = strand
+            .lock()
+            .append(state.verify_tracker.verify_run_record(ev));
     }
 
     // [verify] test loop (aider's auto-test): after a turn that edited
@@ -6342,7 +6562,9 @@ async fn dispatch_turn(
                             crate::verify::now_ts_ms(),
                             pass_summary,
                         );
-                        let _ = strand.lock().append(state.verify_tracker.verify_run_record(&ev));
+                        let _ = strand
+                            .lock()
+                            .append(state.verify_tracker.verify_run_record(&ev));
                         state.verify_fail_streak = 0;
                         voice.set_routing_debug_phase(false);
                         events
@@ -6364,7 +6586,9 @@ async fn dispatch_turn(
                             crate::verify::now_ts_ms(),
                             summary,
                         );
-                        let _ = strand.lock().append(state.verify_tracker.verify_run_record(&ev));
+                        let _ = strand
+                            .lock()
+                            .append(state.verify_tracker.verify_run_record(&ev));
                         state.verify_fail_streak += 1;
                         voice.set_routing_debug_phase(true);
                         if let Some(threshold) = state.routing.verify_fail_threshold() {
@@ -7485,7 +7709,7 @@ async fn generated_subject(
         "Write the git commit subject for these staged changes.\n\nStaged diff stat:\n{stat}\n\n{convo}"
     );
     let reply = generator
-        .complete(COMMIT_SYSTEM, &prompt, TITLE_TIMEOUT)
+        .complete_as("commit", COMMIT_SYSTEM, &prompt, TITLE_TIMEOUT)
         .await?;
     reply
         .lines()
@@ -12008,6 +12232,378 @@ mod tests {
         assert_eq!(recs[0]["fresh_after_edits"], false);
         assert_eq!(recs[1]["ok"], true);
         assert_eq!(recs[1]["fresh_after_edits"], true);
+
+        drop(h);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn format_call_ledger_groups_by_kind_and_splits_spend() {
+        use crate::{CallLedgerEntry, format_call_ledger};
+        assert!(
+            format_call_ledger(&[]).contains("no model API calls"),
+            "empty ledger note"
+        );
+        let entries = vec![
+            CallLedgerEntry {
+                kind: "turn".into(),
+                model: "test/primary".into(),
+                input_tokens: 10_000,
+                output_tokens: 2_000,
+                cache_read: 4_000,
+                cost_usd: 0.09,
+                ts_ms: 1,
+            },
+            CallLedgerEntry {
+                kind: "title".into(),
+                model: "test/fast".into(),
+                input_tokens: 300,
+                output_tokens: 15,
+                cache_read: 0,
+                cost_usd: 0.004,
+                ts_ms: 2,
+            },
+            CallLedgerEntry {
+                kind: "btw".into(),
+                model: "test/fast".into(),
+                input_tokens: 500,
+                output_tokens: 100,
+                cache_read: 0,
+                cost_usd: 0.006,
+                ts_ms: 3,
+            },
+        ];
+        let table = format_call_ledger(&entries);
+        assert!(table.contains("3 calls"), "{table}");
+        assert!(table.contains("$0.1000 total"), "{table}");
+        assert!(table.contains("turn"), "{table}");
+        assert!(table.contains("btw"), "{table}");
+        assert!(table.contains("title"), "{table}");
+        assert!(table.contains("primary turns: $0.0900 (90.0%)"), "{table}");
+        assert!(table.contains("auxiliary: $0.0100 (10.0%)"), "{table}");
+        assert!(table.contains("2 aux call(s)"), "{table}");
+
+        // Zero-cost calls never produce NaN
+        let free = vec![CallLedgerEntry {
+            kind: "turn".into(),
+            model: "local/m".into(),
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read: 0,
+            cost_usd: 0.0,
+            ts_ms: 1,
+        }];
+        let free_table = format_call_ledger(&free);
+        assert!(!free_table.contains("NaN"), "{free_table}");
+    }
+
+    /// Scripted speaker with explicit per-call text and token usage for
+    /// Call Ledger & `max_active_tokens` contract tests.
+    struct UsageScriptedSpeaker {
+        steps: std::sync::Arc<parking_lot::Mutex<std::collections::VecDeque<(String, Usage)>>>,
+    }
+
+    impl UsageScriptedSpeaker {
+        fn new(steps: Vec<(&str, Usage)>) -> Self {
+            Self {
+                steps: std::sync::Arc::new(parking_lot::Mutex::new(
+                    steps.into_iter().map(|(t, u)| (t.to_string(), u)).collect(),
+                )),
+            }
+        }
+    }
+
+    impl ka_dialect::speaker::Speaker for UsageScriptedSpeaker {
+        fn speak<'a>(
+            &'a self,
+            _req: ka_dialect::speaker::SpeakRequest,
+            out: tokio::sync::mpsc::Sender<ka_dialect::speaker::StreamEvent>,
+        ) -> ka_dialect::speaker::SpeakFuture<'a> {
+            let steps = self.steps.clone();
+            Box::pin(async move {
+                let (text, usage) = steps
+                    .lock()
+                    .pop_front()
+                    .unwrap_or_else(|| ("fallback".to_string(), Usage::default()));
+                let _ = out.send(ka_dialect::speaker::StreamEvent::Text(text)).await;
+                let _ = out
+                    .send(ka_dialect::speaker::StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage,
+                    })
+                    .await;
+            })
+        }
+    }
+
+    fn priced_two_model_catalog() -> ka_dialect::Catalog {
+        ka_dialect::Catalog::parse(
+            r#"
+[dialects."test/primary"]
+wire = "openai_chat"
+base_url = "http://127.0.0.1:1"
+context = 1000000
+priced = true
+price = { input_per_mtok = 3.0, output_per_mtok = 15.0 }
+
+[dialects."test/fast"]
+wire = "openai_chat"
+base_url = "http://127.0.0.1:1"
+context = 128000
+priced = true
+price = { input_per_mtok = 0.5, output_per_mtok = 2.0 }
+"#,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn call_ledger_records_turn_and_aux_calls_persists_and_replays() {
+        let work = std::env::temp_dir().join(format!("ka-eng-call-ledger-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+
+        let mut cfg = Config::parse_layer("[roles]\nfast = \"test/fast\"\n", "test").unwrap();
+        cfg.cwd = Some(work.display().to_string());
+        cfg.model = Some("test/primary".into());
+        cfg.mode = Some(ka_protocol::Mode::Allow);
+
+        // Sequence of API calls:
+        // 1. primary turn (Prompt)
+        // 2. auto-title (fast role)
+        // 3. /btw side question (fast role)
+        // 4. /compact digest (primary model)
+        let speaker = std::sync::Arc::new(UsageScriptedSpeaker::new(vec![
+            (
+                "Implemented the parser fix.",
+                Usage {
+                    input: 10_000,
+                    output: 1_000,
+                    cache_read: 2_000,
+                    cache_write: 0,
+                    cost: 0.0,
+                },
+            ),
+            (
+                "Fix Parser Bug",
+                Usage {
+                    input: 400,
+                    output: 12,
+                    cache_read: 0,
+                    cache_write: 0,
+                    cost: 0.0,
+                },
+            ),
+            (
+                "Use rg to search.",
+                Usage {
+                    input: 300,
+                    output: 25,
+                    cache_read: 0,
+                    cache_write: 0,
+                    cost: 0.0,
+                },
+            ),
+            (
+                "Summary: parser fix completed.",
+                Usage {
+                    input: 5_000,
+                    output: 300,
+                    cache_read: 1_000,
+                    cache_write: 0,
+                    cost: 0.0,
+                },
+            ),
+        ]));
+
+        let mut h = spawn_with_speaker(
+            cfg.clone(),
+            priced_two_model_catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            speaker.clone(),
+        );
+        // 1. Primary turn (also triggers auto-title on fresh strand)
+        h.commands
+            .send(Command::Prompt {
+                text: "fix the parser".into(),
+                schema: None,
+                images: Vec::new(),
+                allowed_tools: None,
+                model: None,
+                skills: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let _ = drain_to_idle(&mut h).await;
+
+        // 2. /btw side question
+        h.commands
+            .send(Command::SideQuestion {
+                text: "how do I grep?".into(),
+            })
+            .await
+            .unwrap();
+        let _ = drain_to_idle(&mut h).await;
+
+        // 3. /compact digest
+        h.commands
+            .send(Command::Compact { focus: None })
+            .await
+            .unwrap();
+        let _ = drain_to_idle(&mut h).await;
+
+        // 4. /calls ledger report
+        h.commands.send(Command::CallLedger).await.unwrap();
+        let evts = drain_to_idle(&mut h).await;
+        let ledger_note = notes_of(&evts)
+            .into_iter()
+            .find(|n| n.starts_with("call ledger"))
+            .expect("Command::CallLedger must emit an Event::Note");
+        assert!(ledger_note.contains("4 calls"), "{ledger_note}");
+        assert!(ledger_note.contains("turn"), "{ledger_note}");
+        assert!(ledger_note.contains("title"), "{ledger_note}");
+        assert!(ledger_note.contains("btw"), "{ledger_note}");
+        assert!(ledger_note.contains("digest"), "{ledger_note}");
+        assert!(ledger_note.contains("3 aux call(s)"), "{ledger_note}");
+        assert!(ledger_note.contains("spend split"), "{ledger_note}");
+
+        // Strand persists every non-turn auxiliary call under x.ka.aux_call
+        let aux_recs = custom_records(&work, ka_strand::AUX_CALL_NS);
+        assert_eq!(
+            aux_recs.len(),
+            3,
+            "expected title + btw + digest x.ka.aux_call records: {aux_recs:?}"
+        );
+        let aux_entries: Vec<crate::CallLedgerEntry> = aux_recs
+            .iter()
+            .map(|v| serde_json::from_value(v.clone()).expect("valid CallLedgerEntry"))
+            .collect();
+        let kinds: Vec<&str> = aux_entries.iter().map(|e| e.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["title", "btw", "digest"]);
+        assert_eq!(aux_entries[0].model, "test/fast");
+        assert_eq!(aux_entries[0].input_tokens, 400);
+        assert!(aux_entries[0].cost_usd > 0.0);
+        assert_eq!(aux_entries[1].model, "test/fast");
+        assert_eq!(aux_entries[2].model, "test/primary");
+        assert_eq!(aux_entries[2].cache_read, 1_000);
+
+        drop(h);
+
+        // Resume the strand and verify session replay restores the full Call Ledger
+        let mut resumed = spawn_with_speaker(
+            cfg,
+            priced_two_model_catalog(),
+            StrandChoice::Latest,
+            ka_dialect::Wire::OpenaiChat,
+            std::sync::Arc::new(UsageScriptedSpeaker::new(Vec::new())),
+        );
+        resumed.commands.send(Command::CallLedger).await.unwrap();
+        let replay_evts = drain_to_idle(&mut resumed).await;
+        let replay_note = notes_of(&replay_evts)
+            .into_iter()
+            .find(|n| n.starts_with("call ledger"))
+            .expect("replayed Command::CallLedger must emit an Event::Note");
+        assert!(replay_note.contains("4 calls"), "{replay_note}");
+        assert!(replay_note.contains("turn"), "{replay_note}");
+        assert!(replay_note.contains("title"), "{replay_note}");
+        assert!(replay_note.contains("btw"), "{replay_note}");
+        assert!(replay_note.contains("digest"), "{replay_note}");
+        assert!(replay_note.contains("3 aux call(s)"), "{replay_note}");
+
+        drop(resumed);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test]
+    async fn max_active_tokens_caps_compaction_and_context_breakdown() {
+        let work = std::env::temp_dir().join(format!("ka-eng-max-active-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+
+        let mut cfg =
+            Config::parse_layer("[context]\nmax_active_tokens = 180000\n", "test").unwrap();
+        cfg.cwd = Some(work.display().to_string());
+        cfg.model = Some("test/primary".into());
+        cfg.mode = Some(ka_protocol::Mode::Allow);
+
+        // Primary model has a 1M native window, capped to 180k.
+        // Turn 1 reports 160k tokens -> well below 1M threshold (~850k),
+        // but above 180k reserve threshold (180k - 27k = 153k), so
+        // auto-compaction must fire immediately after turn 1.
+        let speaker = std::sync::Arc::new(UsageScriptedSpeaker::new(vec![
+            (
+                "Large turn response.",
+                Usage {
+                    input: 150_000,
+                    output: 10_000,
+                    cache_read: 0,
+                    cache_write: 0,
+                    cost: 0.0,
+                },
+            ),
+            (
+                "Compacted summary at 180k cap.",
+                Usage {
+                    input: 2_000,
+                    output: 200,
+                    cache_read: 0,
+                    cache_write: 0,
+                    cost: 0.0,
+                },
+            ),
+        ]));
+
+        let mut h = spawn_with_speaker(
+            cfg,
+            priced_two_model_catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            speaker,
+        );
+        h.commands
+            .send(Command::Prompt {
+                text: "big task on 1M model".into(),
+                schema: None,
+                images: Vec::new(),
+                allowed_tools: None,
+                model: None,
+                skills: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let evts = drain_to_idle(&mut h).await;
+
+        assert!(
+            evts.iter().any(|e| matches!(
+                e,
+                Event::ContextMeter {
+                    window: 180_000,
+                    ..
+                }
+            )),
+            "ContextMeter must report capped 180k window: {evts:?}"
+        );
+        assert!(
+            evts.iter().any(|e| matches!(e, Event::DigestStarted)),
+            "auto-compaction must fire under max_active_tokens = 180k: {evts:?}"
+        );
+
+        h.commands.send(Command::ContextBreakdown).await.unwrap();
+        let ctx_evts = drain_to_idle(&mut h).await;
+        let breakdown = ctx_evts.iter().find_map(|e| match e {
+            Event::ContextBreakdown {
+                window,
+                model_window,
+                ..
+            } => Some((*window, *model_window)),
+            _ => None,
+        });
+        assert_eq!(
+            breakdown,
+            Some((180_000, Some(1_000_000))),
+            "ContextBreakdown must expose capped window and uncapped model_window: {ctx_evts:?}"
+        );
 
         drop(h);
         let _ = std::fs::remove_dir_all(&work);

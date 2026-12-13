@@ -29,8 +29,9 @@ pub mod wire;
 pub use config::{Config, ConfigError};
 pub use contract::{ContractVerdict, TaskContract};
 pub use engine::{
-    CassetteMode, EngineHandle, StrandChoice, effective_debug_cfg, effective_lsp_cfg, lsp_hands,
-    read_waypoint, spawn, spawn_full, spawn_with, spawn_with_cassette, spawn_with_speaker,
+    AUX_CALL_NS, CallLedgerEntry, CassetteMode, EngineHandle, StrandChoice, effective_debug_cfg,
+    effective_lsp_cfg, format_call_ledger, lsp_hands, read_waypoint, spawn, spawn_full, spawn_with,
+    spawn_with_cassette, spawn_with_speaker,
 };
 // Contract-test-only spawn (team_contracts.rs is the sole consumer):
 // hidden from production builds like `trust::test_support`. The

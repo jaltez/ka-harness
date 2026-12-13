@@ -1626,6 +1626,10 @@ pub const TOOL_REPAIR_NS: &str = "x.ka.tool_repair";
 /// Engine-reserved `x.ka.*` prefix.
 pub const VERIFY_RUN_NS: &str = "x.ka.verify_run";
 
+/// Namespace of persisted auxiliary model API call records (`x.ka.aux_call`).
+/// Engine-reserved `x.ka.*` prefix.
+pub const AUX_CALL_NS: &str = "x.ka.aux_call";
+
 /// Append one engine-namespaced custom record to the strand at `path`.
 /// Shared by the session-flag appenders below; validation matches
 /// [`retitle`] (a real file carrying a strand header).

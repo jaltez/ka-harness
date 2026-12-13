@@ -13,6 +13,7 @@ use ka_dialect::speaker::{
     SpeakRequest, Speaker, StreamEvent, ToolCall, ToolResult, ToolSpec, TurnMessage, TurnRole,
 };
 use ka_protocol::{AskId, AskQuestion, Command, ErrorClass, Event, Stop, Usage};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::hands::bashp::{all_readonly, analyze, hardstop, redirect_targets, wants_network};
@@ -286,6 +287,93 @@ pub(crate) type LspSlot = std::sync::Arc<crate::lsp::LspManager>;
 /// never across `.await`.
 pub(crate) type StrandWal = std::sync::Arc<parking_lot::Mutex<ka_strand::StrandFile>>;
 
+/// One recorded model API call in the session's Call Ledger (primary turn
+/// or auxiliary harness call). Persisted for non-turn auxiliary calls as
+/// `Record::Custom { ns: "x.ka.aux_call", data }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallLedgerEntry {
+    /// Call category (`"turn"`, `"title"`, `"digest"`, `"recap"`,
+    /// `"branch_summary"`, `"auto_review"`, `"goal_judge"`, `"btw"`,
+    /// `"tan"`, `"classify"`, `"commit"`, `"prewalk"`, `"memory"`,
+    /// `"cache_warm"`, `"mcp_sampling"`).
+    pub kind: String,
+    /// Model selector or catalog id used for the call.
+    pub model: String,
+    /// Uncached input tokens billed.
+    pub input_tokens: u64,
+    /// Output tokens generated.
+    pub output_tokens: u64,
+    /// Prompt-cache read tokens.
+    pub cache_read: u64,
+    /// Computed USD cost for this call.
+    pub cost_usd: f64,
+    /// Unix epoch timestamp in milliseconds when the call completed.
+    pub ts_ms: u64,
+}
+
+/// Current Unix timestamp in milliseconds (0 if clock is pre-epoch).
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Default)]
+struct AuxCallRecorderInner {
+    pending: Vec<CallLedgerEntry>,
+    strand: Option<StrandWal>,
+}
+
+/// Shared sink for auxiliary model calls made by the voice, speculative
+/// digester, web classifier, code router, auto-commit subject role, or
+/// `/tan` runner. Buffers entries for `EngineState::call_ledger` and
+/// immediately appends `Record::Custom { ns: "x.ka.aux_call", .. }` to
+/// the active strand.
+#[derive(Clone, Default)]
+pub(crate) struct AuxCallRecorder {
+    inner: std::sync::Arc<parking_lot::Mutex<AuxCallRecorderInner>>,
+}
+
+impl AuxCallRecorder {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bind (or switch) the active strand WAL and discard any stale
+    /// pending entries from the previous strand.
+    pub(crate) fn bind_strand(&self, strand: Option<StrandWal>) {
+        let mut guard = self.inner.lock();
+        guard.pending.clear();
+        guard.strand = strand;
+    }
+
+    /// Record one completed auxiliary call and persist it to the bound
+    /// strand as `x.ka.aux_call`.
+    pub(crate) fn record(&self, entry: CallLedgerEntry) {
+        let strand = {
+            let mut guard = self.inner.lock();
+            guard.pending.push(entry.clone());
+            guard.strand.clone()
+        };
+        if let Some(strand) = strand {
+            if let Ok(data) = serde_json::to_value(&entry) {
+                let _ = strand.lock().append(ka_strand::Record::Custom {
+                    id: ka_strand::new_record_id(),
+                    ns: ka_strand::AUX_CALL_NS.to_string(),
+                    data,
+                });
+            }
+        }
+    }
+
+    /// Drain buffered entries into the session's ledger.
+    pub(crate) fn drain_into(&self, dst: &mut Vec<CallLedgerEntry>) {
+        let mut guard = self.inner.lock();
+        dst.append(&mut guard.pending);
+    }
+}
+
 /// Pre-edit snapshot for automatic rollback when a provider rejects a
 /// model-edited context on the immediately following request.
 struct ContextEditBackup {
@@ -453,6 +541,12 @@ pub struct Voice {
     /// meter to tool results and follow-up user messages so the model
     /// sees its own context usage, cache rate, cost, and elapsed time.
     model_meter: bool,
+    /// `[context] max_active_tokens`: optional hard ceiling on the
+    /// active context window used for compaction, reserves, context
+    /// guard percentages, and `model_meter`.
+    max_active_tokens: Option<u32>,
+    /// Shared ledger sink for all auxiliary model calls.
+    aux_recorder: AuxCallRecorder,
     /// Model steps completed in the active strand (meter counter).
     meter_steps: u64,
     /// Session start timestamp for elapsed meter reporting.
@@ -655,6 +749,8 @@ impl Voice {
             tables,
             features: crate::features::FeatureToggles::slot(Vec::new()),
             model_meter: false,
+            max_active_tokens: None,
+            aux_recorder: AuxCallRecorder::new(),
             meter_steps: 0,
             meter_started: std::time::Instant::now(),
             meter_trailers: HashMap::new(),
@@ -1014,6 +1110,8 @@ impl Voice {
             tables,
             features: crate::features::FeatureToggles::slot(Vec::new()),
             model_meter: false,
+            max_active_tokens: None,
+            aux_recorder: AuxCallRecorder::new(),
             meter_steps: 0,
             meter_started: std::time::Instant::now(),
             meter_trailers: HashMap::new(),
@@ -1222,6 +1320,21 @@ impl Voice {
     /// Enable/disable the model-facing resource meter (`[context] model_meter`).
     pub fn set_model_meter(&mut self, enabled: bool) {
         self.model_meter = enabled;
+    }
+
+    /// Set `[context] max_active_tokens` ceiling (None = uncapped).
+    pub fn set_max_active_tokens(&mut self, cap: Option<u32>) {
+        self.max_active_tokens = cap;
+    }
+
+    /// Active `[context] max_active_tokens` cap, if any.
+    pub fn max_active_tokens(&self) -> Option<u32> {
+        self.max_active_tokens
+    }
+
+    /// Attach the shared auxiliary-call ledger sink (engine bootstrap).
+    pub(crate) fn set_aux_recorder(&mut self, recorder: AuxCallRecorder) {
+        self.aux_recorder = recorder;
     }
 
     /// Enable/disable the model-facing `context` hand (`[context] model_edit`).
@@ -1734,6 +1847,7 @@ impl Voice {
             .unwrap_or_else(|| ka_dialect::speaker_for(dialect.wire));
         let slot = self.speculative.clone();
         let session_id = self.session_id.clone();
+        let aux_recorder = self.aux_recorder.clone();
         tokio::spawn(async move {
             let summary = Self::summarize_with(
                 speaker,
@@ -1744,6 +1858,7 @@ impl Voice {
                 system,
                 messages,
                 std::time::Duration::from_secs(120),
+                aux_recorder,
             )
             .await;
             if let Some(summary) = summary {
@@ -2047,6 +2162,7 @@ impl Voice {
             self.session_id.clone(),
             speaker,
             Self::ROLE_MAX_OUTPUT,
+            self.aux_recorder.clone(),
         ) else {
             return WebGuard { classifier: None };
         };
@@ -2069,6 +2185,7 @@ impl Voice {
             self.session_id.clone(),
             speaker,
             Self::ROLE_MAX_OUTPUT,
+            self.aux_recorder.clone(),
         )
     }
 
@@ -2820,6 +2937,7 @@ impl Voice {
         ));
         let speaker = self.speaker(dialect.wire);
         let session_id = self.session_id.clone();
+        let aux_recorder = self.aux_recorder.clone();
         let _ = ratio;
         Self::summarize_with(
             speaker,
@@ -2830,6 +2948,7 @@ impl Voice {
             system,
             messages,
             window_deadline,
+            aux_recorder,
         )
         .await
     }
@@ -2847,9 +2966,10 @@ impl Voice {
         system: String,
         messages: Vec<TurnMessage>,
         window_deadline: std::time::Duration,
+        aux_recorder: AuxCallRecorder,
     ) -> Option<String> {
         let req = SpeakRequest {
-            model_id,
+            model_id: model_id.clone(),
             dialect: dialect.clone(),
             effort: None,
             system,
@@ -2874,12 +2994,18 @@ impl Voice {
         let mut text = String::new();
         let mut thought = String::new();
         let mut failure: Option<String> = None;
+        let mut final_usage = Usage::default();
+        let mut finished = false;
         let _ = tokio::time::timeout(window_deadline, async {
             while let Some(evt) = rx.recv().await {
                 match evt {
                     StreamEvent::Text(t) => text.push_str(&t),
                     StreamEvent::Thought(t) => thought.push_str(&t),
-                    StreamEvent::Finished { .. } => break,
+                    StreamEvent::Finished { usage, .. } => {
+                        final_usage = usage;
+                        finished = true;
+                        break;
+                    }
                     StreamEvent::Failed { message, .. } => {
                         failure = Some(message);
                         break;
@@ -2889,6 +3015,18 @@ impl Voice {
             }
         })
         .await;
+        if finished {
+            let cost_usd = aux_cost(&final_usage, &dialect);
+            aux_recorder.record(CallLedgerEntry {
+                kind: "digest".to_string(),
+                model: model_id,
+                input_tokens: final_usage.input,
+                output_tokens: final_usage.output,
+                cache_read: final_usage.cache_read,
+                cost_usd,
+                ts_ms: now_ms(),
+            });
+        }
         // prefer the model's final text; thinking models sometimes only
         // reason — fall back to a trimmed tail of the reasoning channel
         // (thinking converges to conclusions at the end)
@@ -2927,6 +3065,21 @@ impl Voice {
         prompt: &str,
         deadline: std::time::Duration,
     ) -> Option<String> {
+        self.role_complete_as("aux", model_id, system, prompt, deadline)
+            .await
+    }
+
+    /// Tagged variant of [`Self::role_complete`] that records the call
+    /// in the session's Call Ledger under `kind` (and persists
+    /// `x.ka.aux_call` into the strand).
+    pub async fn role_complete_as(
+        &mut self,
+        kind: &str,
+        model_id: &str,
+        system: &str,
+        prompt: &str,
+        deadline: std::time::Duration,
+    ) -> Option<String> {
         let dialect = self.catalog.get(model_id)?.clone();
         let speaker = self.speaker(dialect.wire);
         let aux = AuxRole::resolve(
@@ -2935,8 +3088,9 @@ impl Voice {
             self.session_id.clone(),
             speaker,
             Self::ROLE_MAX_OUTPUT,
+            self.aux_recorder.clone(),
         )?;
-        aux.complete(system, prompt, deadline).await
+        aux.complete_as(kind, system, prompt, deadline).await
     }
 
     /// MODEL-05: one silent cache-TTL touch. Re-sends the last turn's
@@ -2969,6 +3123,7 @@ impl Voice {
         // the touch is a max_tokens=1 request: one token out, the whole
         // prefix re-read (cache-hit) provider-side
         let token = resolve_request_token(&dialect, &model_id);
+        let billing_dialect = dialect.clone();
         dialect.max_output = 1;
         let speaker = self.speaker(dialect.wire);
         let req = SpeakRequest {
@@ -2994,10 +3149,12 @@ impl Voice {
             });
         }
         let mut finished = false;
+        let mut final_usage = Usage::default();
         let _ = tokio::time::timeout(deadline, async {
             while let Some(evt) = rx.recv().await {
                 match evt {
-                    StreamEvent::Finished { .. } => {
+                    StreamEvent::Finished { usage, .. } => {
+                        final_usage = usage;
                         finished = true;
                         break;
                     }
@@ -3009,6 +3166,18 @@ impl Voice {
             }
         })
         .await;
+        if finished {
+            let cost_usd = aux_cost(&final_usage, &billing_dialect);
+            self.aux_recorder.record(CallLedgerEntry {
+                kind: "cache_warm".to_string(),
+                model: model_id,
+                input_tokens: final_usage.input,
+                output_tokens: final_usage.output,
+                cache_read: final_usage.cache_read,
+                cost_usd,
+                ts_ms: now_ms(),
+            });
+        }
         finished
     }
 
@@ -3054,10 +3223,16 @@ impl Voice {
             self.session_id.clone(),
             speaker,
             cap,
+            self.aux_recorder.clone(),
         )
         .ok_or_else(|| "sampling: model has no output budget".to_string())?;
         let text = aux
-            .complete(&system, &prompt, std::time::Duration::from_secs(60))
+            .complete_as(
+                "mcp_sampling",
+                &system,
+                &prompt,
+                std::time::Duration::from_secs(60),
+            )
             .await
             .ok_or_else(|| "sampling: model returned no text".to_string())?;
         let text: String = text.chars().take(cap as usize).collect();
@@ -3263,8 +3438,8 @@ impl Voice {
         None
     }
 
-    /// Context window of the active model (0 = unknown).
-    pub fn window_tokens(&self) -> u64 {
+    /// Native uncapped context window of the active model (0 = unknown).
+    pub fn raw_window_tokens(&self) -> u64 {
         let Some(model_id) = &self.model_selector else {
             return 0;
         };
@@ -3272,6 +3447,18 @@ impl Voice {
             .get(model_id)
             .map(|d| d.context as u64)
             .unwrap_or(0)
+    }
+
+    /// Apply `[context] max_active_tokens` to `model_window`.
+    fn effective_window_for(&self, model_window: u32) -> u64 {
+        crate::config::apply_context_ceiling(model_window, self.max_active_tokens) as u64
+    }
+
+    /// Effective context window of the active model, honoring
+    /// `[context] max_active_tokens` (0 = unknown and uncapped).
+    pub fn window_tokens(&self) -> u64 {
+        let raw = self.raw_window_tokens().min(u32::MAX as u64) as u32;
+        self.effective_window_for(raw)
     }
 
     /// Clone of the active model selector.
@@ -3574,7 +3761,7 @@ impl Voice {
             4.0
         };
         let mut token = resolve_request_token(&dialect, &model_id);
-        let mut window = dialect.context as u64;
+        let mut window = self.effective_window_for(dialect.context);
         if self.model_meter && self.last_context > 0 {
             let line = format_model_meter(&MeterReading {
                 step: self.meter_steps,
@@ -4029,7 +4216,7 @@ impl Voice {
                                 events
                                     .send(Event::ContextMeter {
                                         used: self.last_context,
-                                        window: self.window_tokens(),
+                                        window,
                                     })
                                     .await
                                     .ok();
@@ -4200,7 +4387,7 @@ impl Voice {
                                         4.0
                                     };
                                     token = resolve_request_token(&dialect, &target);
-                                    window = dialect.context as u64;
+                                    window = self.effective_window_for(dialect.context);
                                     retry_attempt = 0;
                                     self.model_selector = Some(target);
                                     self.ratio = ratio as f64;
@@ -4386,7 +4573,7 @@ impl Voice {
                             4.0
                         };
                         token = resolve_request_token(&dialect, &sel);
-                        window = dialect.context as u64;
+                        window = self.effective_window_for(dialect.context);
                         retry_attempt = 0;
                         self.model_selector = Some(sel);
                         self.ratio = ratio as f64;
@@ -5305,7 +5492,13 @@ impl Voice {
                 let subject = review_subject(call, clearance);
                 let prompt = format!("Subject:\n{subject}\n\nReply with exactly `allow` or `ask`.");
                 match self
-                    .role_complete(&model, REVIEW_SYSTEM, &prompt, Duration::from_secs(10))
+                    .role_complete_as(
+                        "auto_review",
+                        &model,
+                        REVIEW_SYSTEM,
+                        &prompt,
+                        Duration::from_secs(10),
+                    )
                     .await
                 {
                     Some(reply) if reply.trim().eq_ignore_ascii_case("allow") => {
@@ -5632,6 +5825,7 @@ impl Voice {
             Command::SaveApiKey { .. } => "save_api_key",
             Command::ExportMarkdown { .. } => "export_markdown",
             Command::SaveSettings { .. } => "save_settings",
+            Command::CallLedger => "call_ledger",
             _ => "command",
         }
     }
@@ -7093,6 +7287,7 @@ pub(crate) struct AuxRole {
     token: Option<String>,
     session_id: Option<String>,
     speaker: std::sync::Arc<dyn ka_dialect::speaker::Speaker>,
+    aux_recorder: AuxCallRecorder,
 }
 
 /// Extract the text of an MCP content value: a bare string, a
@@ -7127,6 +7322,7 @@ impl AuxRole {
         session_id: Option<String>,
         speaker: std::sync::Arc<dyn ka_dialect::speaker::Speaker>,
         max_output: u32,
+        aux_recorder: AuxCallRecorder,
     ) -> Option<Self> {
         if dialect.max_output == 0 || dialect.max_output > max_output {
             dialect.max_output = max_output;
@@ -7138,12 +7334,26 @@ impl AuxRole {
             token,
             session_id,
             speaker,
+            aux_recorder,
         })
     }
 
     /// One short capped completion; best-effort (None degrades).
+    #[allow(dead_code)]
     pub(crate) async fn complete(
         &self,
+        system: &str,
+        prompt: &str,
+        deadline: std::time::Duration,
+    ) -> Option<String> {
+        self.complete_as("aux", system, prompt, deadline).await
+    }
+
+    /// Tagged short completion recorded into the session's Call Ledger
+    /// under `kind` and persisted as `x.ka.aux_call`.
+    pub(crate) async fn complete_as(
+        &self,
+        kind: &str,
         system: &str,
         prompt: &str,
         deadline: std::time::Duration,
@@ -7172,11 +7382,13 @@ impl AuxRole {
         }
         let mut text = String::new();
         let mut finished = false;
+        let mut final_usage = Usage::default();
         let _ = tokio::time::timeout(deadline, async {
             while let Some(evt) = rx.recv().await {
                 match evt {
                     StreamEvent::Text(t) => text.push_str(&t),
-                    StreamEvent::Finished { .. } => {
+                    StreamEvent::Finished { usage, .. } => {
+                        final_usage = usage;
                         finished = true;
                         break;
                     }
@@ -7191,6 +7403,16 @@ impl AuxRole {
         if !finished {
             return None;
         }
+        let cost_usd = aux_cost(&final_usage, &self.dialect);
+        self.aux_recorder.record(CallLedgerEntry {
+            kind: kind.to_string(),
+            model: self.model_id.clone(),
+            input_tokens: final_usage.input,
+            output_tokens: final_usage.output,
+            cache_read: final_usage.cache_read,
+            cost_usd,
+            ts_ms: now_ms(),
+        });
         let trimmed = text.trim();
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
@@ -7221,7 +7443,12 @@ impl WebGuard {
                 output.content.chars().take(4_000).collect::<String>()
             );
             match classifier
-                .complete(INJECTION_SYSTEM, &prompt, Duration::from_secs(10))
+                .complete_as(
+                    "classify",
+                    INJECTION_SYSTEM,
+                    &prompt,
+                    Duration::from_secs(10),
+                )
                 .await
             {
                 Some(reply) if reply.trim().eq_ignore_ascii_case("injection") => {
@@ -7841,6 +8068,15 @@ fn cost_of(usage: &Usage, price: ka_dialect::dialects::Price) -> f64 {
     let in_tokens = usage.input + usage.cache_read + usage.cache_write;
     (in_tokens as f64 / 1_000_000.0) * price.input_per_mtok
         + (usage.output as f64 / 1_000_000.0) * price.output_per_mtok
+}
+
+/// USD cost for one auxiliary model call (0.0 for unpriced/placeholder dialects).
+fn aux_cost(usage: &Usage, dialect: &ka_dialect::Dialect) -> f64 {
+    if dialect.priced {
+        cost_of(usage, dialect.price)
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -9339,6 +9575,27 @@ mod tests {
         // reserve = max(16384, 15%) = 16384; 90k + 20k tail > 100k - 16384
         assert!(voice.context_pressure(100_000), "90k used + tail must trip");
         assert!(!voice.context_pressure(0), "unknown window never trips");
+    }
+
+    #[test]
+    fn max_active_tokens_caps_voice_window_and_pressure() {
+        let catalog = Catalog::parse(
+            "[dialects.\"test/million\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 1000000\n",
+        )
+        .unwrap();
+        let mut voice = Voice::new(catalog, std::env::temp_dir(), ka_protocol::Mode::Ask, 5);
+        voice.set_model_selector("test/million", 4.0);
+        assert_eq!(voice.raw_window_tokens(), 1_000_000);
+        assert_eq!(voice.window_tokens(), 1_000_000);
+
+        voice.set_max_active_tokens(Some(180_000));
+        assert_eq!(voice.raw_window_tokens(), 1_000_000);
+        assert_eq!(voice.window_tokens(), 180_000);
+
+        // 150k used is nowhere near 1M pressure, but exceeds 180k - 27k = 153k once tail is added
+        voice.note_context_for_tests(150_000);
+        assert!(!voice.context_pressure(voice.raw_window_tokens()));
+        assert!(voice.context_pressure(voice.window_tokens()));
     }
 
     /// Overflow → digest → retry, all through the fake speaker.
