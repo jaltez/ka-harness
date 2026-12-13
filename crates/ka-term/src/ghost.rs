@@ -78,6 +78,7 @@ pub fn syntax_ghost(input: &str) -> Option<Ghost> {
     let template = match name {
         "/goal" => "<condition>",
         "/loop" => "[--every <secs>] <task>",
+        "/contract" => "<path|show|off>",
         "/pr" => "<n|url|branch> [fix]",
         "/tan" => "<question>",
         _ => return None,

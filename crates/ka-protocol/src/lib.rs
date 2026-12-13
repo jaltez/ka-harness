@@ -350,6 +350,22 @@ pub enum LoopAction {
     Off,
 }
 
+/// Spec-contract gate actions (`Command::Contract`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContractAction {
+    /// Load and activate a task contract from `path` (`.toml` or `.md`),
+    /// resolved relative to the engine cwd when relative.
+    Load {
+        /// Path to the contract file.
+        path: String,
+    },
+    /// Emit a note summarizing the active task contract.
+    Show,
+    /// Clear the active task contract.
+    Off,
+}
+
 /// The transcript prefix every tangential (`/tan`) job ends with: one
 /// `tan · ` note per job — completion, failure, or cancellation — so
 /// surfaces count live jobs off the notes (`tan:N` status pill) and
@@ -610,6 +626,14 @@ pub enum Command {
     Loop {
         /// The loop action.
         action: LoopAction,
+    },
+    /// Spec-contract gate (`/contract [path|show|off]`): load, inspect,
+    /// or clear the active task contract.
+    ///
+    /// TRUST INVARIANT: local surface only, like [`Command::Shell`].
+    Contract {
+        /// The contract action.
+        action: ContractAction,
     },
     /// EXT-09: switch the session's output style (identity prose). A
     /// named style resolves against `.ka/styles/<name>.md` and
@@ -1671,6 +1695,21 @@ mod tests {
         });
         roundtrip_command(Command::SetSandbox { mode: "fs".into() });
         roundtrip_command(Command::SetSandbox { mode: "off".into() });
+    }
+
+    #[test]
+    fn contract_command_roundtrips() {
+        roundtrip_command(Command::Contract {
+            action: ContractAction::Load {
+                path: ".ka/task.toml".into(),
+            },
+        });
+        roundtrip_command(Command::Contract {
+            action: ContractAction::Show,
+        });
+        roundtrip_command(Command::Contract {
+            action: ContractAction::Off,
+        });
     }
 
     #[test]

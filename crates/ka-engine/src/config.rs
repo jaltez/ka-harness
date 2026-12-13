@@ -1040,6 +1040,15 @@ impl Verify {
     }
 }
 
+/// Spec-contract gate settings (`[spec]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct Spec {
+    /// Path to a task contract file (`.toml` or `.md`), resolved relative to
+    /// the session working directory when relative.
+    pub contract: Option<String>,
+}
+
 /// One lint rule ([[verify.lints]]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1362,6 +1371,9 @@ pub struct Config {
     /// Post-edit verification ([verify]).
     #[serde(default)]
     pub verify: Verify,
+    /// Spec-contract gate ([spec]).
+    #[serde(default)]
+    pub spec: Spec,
     /// Adaptive effort shaping & stall-escalation routing ([routing]).
     #[serde(default)]
     pub routing: Routing,
@@ -1985,6 +1997,8 @@ impl Config {
         }
         if other.telemetry.include_content.is_some() {
             self.telemetry.include_content = other.telemetry.include_content;
+        if other.spec.contract.is_some() {
+            self.spec.contract = other.spec.contract;
         }
     }
 
@@ -4368,6 +4382,23 @@ include_content = true
                 "u"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn spec_contract_config_parses_overlays_and_rejects_unknown_keys() {
+        let mut base =
+            Config::parse_layer("[spec]\ncontract = \"specs/base.toml\"\n", "user").unwrap();
+        assert_eq!(base.spec.contract.as_deref(), Some("specs/base.toml"));
+
+        let project =
+            Config::parse_layer("[spec]\ncontract = \".ka/task.md\"\n", "project").unwrap();
+        base.overlay(project);
+        assert_eq!(base.spec.contract.as_deref(), Some(".ka/task.md"));
+
+        assert!(
+            Config::parse_layer("[spec]\nunknown_key = true\n", "bad").is_err(),
+            "strict TOML must reject unknown keys under [spec]"
         );
     }
 }

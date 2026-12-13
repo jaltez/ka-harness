@@ -12078,6 +12078,10 @@ fn builtin_slash_commands() -> Vec<(String, String)> {
             "loop mode: /loop [--every secs] <task> | off".to_string(),
         ),
         (
+            "/contract".to_string(),
+            "task contract gate: /contract <path|show|off>".to_string(),
+        ),
+        (
             "/diff".to_string(),
             "session file diff (excerpt + spill pointer as a note)".to_string(),
         ),
@@ -13140,6 +13144,7 @@ pub fn slash_command(text: &str) -> Option<Slash> {
             | "/btw"
             | "/goal"
             | "/loop"
+            | "/contract"
             | "/diff"
             | "/hunks"
             | "/bisect"
@@ -13690,6 +13695,37 @@ blocker > major > minor > nit, each as `file:line — issue — concrete fix`, \
                 }),
             }
         }
+        "/contract" => match rest {
+            None | Some("show") => Some(Slash {
+                note: None,
+                event: Some(Command::Contract {
+                    action: ka_protocol::ContractAction::Show,
+                }),
+                quit: false,
+                followup: None,
+                modal: None,
+            }),
+            Some("off") => Some(Slash {
+                note: None,
+                event: Some(Command::Contract {
+                    action: ka_protocol::ContractAction::Off,
+                }),
+                quit: false,
+                followup: None,
+                modal: None,
+            }),
+            Some(path) => Some(Slash {
+                note: None,
+                event: Some(Command::Contract {
+                    action: ka_protocol::ContractAction::Load {
+                        path: path.to_string(),
+                    },
+                }),
+                quit: false,
+                followup: None,
+                modal: None,
+            }),
+        },
         "/loop" => {
             // CTX-06: loop mode — re-run a task whenever the session
             // settles. `/loop [--every <secs>] <task…>` arms it,
@@ -18560,6 +18596,7 @@ pub(crate) fn help_modal_rows(width: usize) -> Vec<ratatui::text::Line<'static>>
                 "goal mode: /goal <condition> | off | pause | resume | status",
             ),
             ("/loop", "loop mode: /loop [--every secs] <task> | off"),
+            ("/contract", "task contract gate: /contract <path|show|off>"),
             (
                 "/memory",
                 "loaded MEMORY.md tiers (/memory consolidate merges the inbox)",
@@ -23445,6 +23482,35 @@ mod tests {
     #[test]
     fn slash_commands_parse() {
         assert!(slash_command("/quit").unwrap().quit);
+        assert!(matches!(
+            slash_command("/contract").and_then(|s| s.event),
+            Some(Command::Contract {
+                action: ka_protocol::ContractAction::Show
+            })
+        ));
+        assert!(matches!(
+            slash_command("/contract show").and_then(|s| s.event),
+            Some(Command::Contract {
+                action: ka_protocol::ContractAction::Show
+            })
+        ));
+        assert!(matches!(
+            slash_command("/contract off").and_then(|s| s.event),
+            Some(Command::Contract {
+                action: ka_protocol::ContractAction::Off
+            })
+        ));
+        assert!(matches!(
+            slash_command("/contract .ka/task.toml").and_then(|s| s.event),
+            Some(Command::Contract {
+                action: ka_protocol::ContractAction::Load { ref path }
+            }) if path == ".ka/task.toml"
+        ));
+        assert!(
+            available_slash_commands()
+                .iter()
+                .any(|(name, _)| name == "/contract")
+        );
         let m = slash_command("/model openai/gpt-5.1").unwrap();
         assert!(!m.quit);
         assert!(matches!(m.event, Some(Command::SetModel { .. })));

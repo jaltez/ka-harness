@@ -121,6 +121,9 @@ struct Cli {
     /// (same as `[context] prewalk = true`)
     #[arg(long)]
     prewalk: bool,
+    /// Load and enforce a task contract file (.toml or .md) for this session
+    #[arg(long, value_name = "PATH")]
+    contract: Option<PathBuf>,
 }
 
 /// The Run variant carries the whole headless flag surface and dwarfs
@@ -227,6 +230,9 @@ enum CliCommand {
         /// Brief the model with a cheap repo prewalk first
         #[arg(long)]
         prewalk: bool,
+        /// Load and enforce a task contract file (.toml or .md) for this run
+        #[arg(long, value_name = "PATH")]
+        contract: Option<PathBuf>,
         /// Write the final answer to this file instead of stdout
         /// (text mode only)
         #[arg(short = 'o', long, value_name = "FILE")]
@@ -927,6 +933,9 @@ fn startup_args(cli: &Cli) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
     if cli.ephemeral {
         out.push(("--ephemeral", None));
     }
+    if let Some(path) = &cli.contract {
+        out.push(("--contract", Some(path.clone().into_os_string())));
+    }
     out
 }
 
@@ -1481,6 +1490,7 @@ are file-edited only"
         "verify.max_honesty_retries" => {
             cfg.verify.max_honesty_retries = Some(parse_value(key, value)?)
         }
+        "spec.contract" => cfg.spec.contract = Some(value.to_string()),
         "prompt.identity_file" => cfg.prompt.identity_file = Some(value.to_string()),
         "prompt.identity_inline" => cfg.prompt.identity_inline = Some(value.to_string()),
         "features.disable" => cfg.features.disable = list(value),
@@ -1568,6 +1578,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "verify.test",
     "verify.require_fresh_pass",
     "verify.max_honesty_retries",
+    "spec.contract",
     "prompt.identity_file",
     "prompt.identity_inline",
     "features.disable",
@@ -1708,6 +1719,7 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         "verify.test" => Ok(s(&cfg.verify.test)),
         "verify.require_fresh_pass" => Ok(cfg.verify.effective_require_fresh_pass().to_string()),
         "verify.max_honesty_retries" => Ok(cfg.verify.effective_max_honesty_retries().to_string()),
+        "spec.contract" => Ok(s(&cfg.spec.contract)),
         "prompt.identity_file" => Ok(s(&cfg.prompt.identity_file)),
         "features.disable" => Ok(cfg.features.disable.join(",")),
         "features.allow" => {
@@ -1856,6 +1868,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         posture: cli.posture,
         add_dirs: cli.add_dirs,
         prewalk: cli.prewalk,
+        contract: cli.contract,
     };
     match cli.command {
         Some(CliCommand::Run {
@@ -1889,6 +1902,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             posture,
             add_dirs,
             prewalk,
+            contract,
             out,
             max_turns,
             max_budget_usd,
@@ -1950,6 +1964,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 rpc,
                 restore,
                 prewalk,
+                contract,
                 record_cassette,
                 play_cassette,
             };
@@ -2474,6 +2489,7 @@ struct RunOpts {
     rpc: bool,
     restore: bool,
     prewalk: bool,
+    contract: Option<PathBuf>,
     record_cassette: Option<PathBuf>,
     play_cassette: Option<PathBuf>,
 }
@@ -2525,7 +2541,11 @@ async fn run_headless(
         opts.ignore_user_config,
         profile,
     )?;
+    let validated_contract = resolve_cli_contract(opts.contract.as_deref(), &startup_cwd)?;
     apply_run_opts(&mut cfg, &opts);
+    if let Some(path) = validated_contract {
+        cfg.spec.contract = Some(path.to_string_lossy().to_string());
+    }
     if !opts.add_dirs.is_empty() {
         for dir in &opts.add_dirs {
             if !cfg
@@ -2772,6 +2792,24 @@ async fn run_headless(
 /// budget rides the existing spend guard, max_turns caps steps, and
 /// offline drops the web hands entirely.
 /// `--posture <NAME>`: `standard` (the default) or `minimal`.
+/// Resolve and strictly validate `--contract <PATH>` ahead of engine spawn so
+/// a missing or malformed contract fails fast with exit code 1 and line info.
+fn resolve_cli_contract(
+    contract: Option<&Path>,
+    startup_cwd: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let Some(path) = contract else {
+        return Ok(None);
+    };
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        startup_cwd.join(path)
+    };
+    ka_engine::contract::load_contract(&resolved).map_err(|e| format!("--contract: {e}"))?;
+    Ok(Some(resolved))
+}
+
 fn parse_posture_str(raw: &str) -> Result<ka_engine::config::Posture, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "standard" => Ok(ka_engine::config::Posture::Standard),
@@ -2809,6 +2847,9 @@ fn apply_run_opts(cfg: &mut Config, opts: &RunOpts) {
     }
     if opts.prewalk {
         cfg.context.prewalk = Some(true);
+    }
+    if let Some(path) = &opts.contract {
+        cfg.spec.contract = Some(path.to_string_lossy().to_string());
     }
     if opts.offline {
         cfg.update.check = Some(ka_engine::config::UpdateCheck::Off);
@@ -3411,9 +3452,14 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
         ignore_rules: cli.ignore_rules,
         posture: cli.posture.as_deref().map(parse_posture_str).transpose()?,
         prewalk: cli.prewalk,
+        contract: cli.contract.clone(),
         ..RunOpts::default()
     };
+    let validated_contract = resolve_cli_contract(run_opts.contract.as_deref(), &cwd)?;
     apply_run_opts(&mut cfg, &run_opts);
+    if let Some(path) = validated_contract {
+        cfg.spec.contract = Some(path.to_string_lossy().to_string());
+    }
     // the engine resolves its cwd as config cwd else process cwd; the
     // TUI must see the same value or plan-file paths, memory roots, and
     // custom-command roots drift from what the engine anchors to
@@ -5913,5 +5959,36 @@ mod init_import_tests {
         // `ka config set posture=…` reports like its sibling keys
         let err = apply_config_key(&mut Config::default(), "posture", "vibes").unwrap_err();
         assert!(err.starts_with("-- posture: unknown posture"), "{err}");
+    }
+
+    #[test]
+    fn cli_contract_flag_parses_and_config_key_roundtrips() {
+        let top = Cli::try_parse_from(["ka", "--contract", ".ka/task.toml"]).unwrap();
+        assert_eq!(top.contract, Some(PathBuf::from(".ka/task.toml")));
+        let forwarded = startup_args(&top);
+        assert!(
+            forwarded.iter().any(|(flag, val)| *flag == "--contract"
+                && val.as_deref() == Some(std::ffi::OsStr::new(".ka/task.toml"))),
+            "startup_args must forward --contract: {forwarded:?}"
+        );
+
+        let sub =
+            Cli::try_parse_from(["ka", "run", "--contract", "specs/fix.md", "do it"]).unwrap();
+        match sub.command {
+            Some(CliCommand::Run {
+                contract, prompt, ..
+            }) => {
+                assert_eq!(contract, Some(PathBuf::from("specs/fix.md")));
+                assert_eq!(prompt.as_deref(), Some("do it"));
+            }
+            _ => panic!("expected Run subcommand"),
+        }
+
+        let mut cfg = Config::default();
+        apply_config_key(&mut cfg, "spec.contract", "specs/task.toml").unwrap();
+        assert_eq!(
+            config_get(&cfg, "spec.contract").unwrap(),
+            "specs/task.toml"
+        );
     }
 }

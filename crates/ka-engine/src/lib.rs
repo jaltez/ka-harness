@@ -6,6 +6,7 @@ mod canned;
 pub mod checkpoint;
 pub mod child_policy;
 pub mod config;
+pub mod contract;
 pub mod conventions;
 pub mod dap;
 pub mod diff;
@@ -26,6 +27,7 @@ pub mod voice;
 pub mod wire;
 
 pub use config::{Config, ConfigError};
+pub use contract::{ContractVerdict, TaskContract};
 pub use engine::{
     CassetteMode, EngineHandle, StrandChoice, effective_debug_cfg, effective_lsp_cfg, lsp_hands,
     read_waypoint, spawn, spawn_full, spawn_with, spawn_with_cassette, spawn_with_speaker,

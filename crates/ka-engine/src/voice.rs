@@ -550,6 +550,10 @@ pub struct Voice {
     /// Active strand WAL for two-phase tool-intent logging (`Started` before
     /// execution, `Finished` after). `None` on standalone/child voices.
     intent_wal: Option<StrandWal>,
+    /// Active task contract (Seed #9) shared with routed sub-executors
+    /// (e.g. `CodeRouter`), enforced mechanically at `gate()` and injected
+    /// ephemerally into the trailing outgoing turn message.
+    active_contract: crate::contract::ContractSlot,
 }
 
 impl Voice {
@@ -681,6 +685,7 @@ impl Voice {
             pending_features: parking_lot::Mutex::new(Vec::new()),
             egress_tainted_slot: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             intent_wal: None,
+            active_contract: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         }
     }
 
@@ -1039,6 +1044,7 @@ impl Voice {
             pending_features: parking_lot::Mutex::new(Vec::new()),
             egress_tainted_slot: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             intent_wal: None,
+            active_contract: std::sync::Arc::new(parking_lot::RwLock::new(None)),
         }
     }
 
@@ -1943,6 +1949,54 @@ impl Voice {
     /// Set [verify] settings (engine bootstrap).
     pub fn set_verify(&mut self, verify: crate::config::Verify) {
         self.verify = verify;
+    }
+
+    /// Install or clear the active task contract (`[spec]`, `--contract`, or
+    /// `/contract`). Updates the shared slot immediately so routed hands
+    /// (such as `code`) enforce the new contract on the next call.
+    pub fn set_contract(&mut self, contract: Option<crate::contract::TaskContract>) {
+        *self.active_contract.write() = contract;
+    }
+
+    /// Snapshot of the currently active task contract, if any.
+    pub fn contract(&self) -> Option<crate::contract::TaskContract> {
+        self.active_contract.read().clone()
+    }
+
+    /// Shared active-contract slot for routed executors (`CodeRouter`).
+    #[cfg_attr(not(feature = "code"), allow(dead_code))]
+    pub(crate) fn contract_slot(&self) -> crate::contract::ContractSlot {
+        self.active_contract.clone()
+    }
+
+    /// Queue a transient `[ka] …` note appended to the next outgoing request
+    /// without persisting into the strand.
+    pub fn push_model_note(&mut self, note: String) {
+        self.model_notes.push(note);
+    }
+
+    /// Cumulative added + removed diff lines across every file mutated in this
+    /// session (from the snapshot journal's pre-mutation originals vs disk).
+    pub fn session_diff_lines(&self) -> usize {
+        let originals = {
+            let guard = self.hand_ctx.snapshots.lock();
+            let strand = guard.strand().to_string();
+            if strand.is_empty() {
+                return 0;
+            }
+            guard.session_originals(&strand)
+        };
+        let mut total = 0usize;
+        for (path, blob) in originals {
+            let original = match &blob {
+                Some(blob) => std::fs::read_to_string(blob).unwrap_or_default(),
+                None => String::new(),
+            };
+            let current = std::fs::read_to_string(&path).unwrap_or_default();
+            let s = crate::diff::stat(&original, &current);
+            total = total.saturating_add(s.added).saturating_add(s.removed);
+        }
+        total
     }
 
     /// Enable/disable `[guards] auto_review` and arm the reviewer model
@@ -3306,6 +3360,12 @@ impl Voice {
         if let Some(state) = &self.ephemeral_turn_state {
             if let Some(last) = msgs.last_mut() {
                 append_line(last, state);
+            }
+        }
+        if let Some(contract) = self.active_contract.read().as_ref() {
+            let block = crate::contract::format_prompt_block(contract);
+            if let Some(last) = msgs.last_mut() {
+                append_line(last, &block);
             }
         }
         msgs
@@ -5212,9 +5272,13 @@ impl Voice {
         };
         // EXT-04 per-server approval: `auto` skips this server's asks
         // outright; `writes` skips them for tools advertised
-        // `readOnlyHint = true`. Deny-class verdicts and hardstops are
-        // never touched — only a plain Ask downgrades to Allow.
-        if matches!(gate, Gate::Ask { .. }) && self.mcp_ask_bypass(&call.tool, &call.arguments) {
+        // `readOnlyHint = true`. Deny-class verdicts, hardstops, and
+        // unbypassable gates (protected paths, tainted egress, active
+        // task contracts) are never touched — only a plain Ask downgrades.
+        if matches!(gate, Gate::Ask { .. })
+            && self.unbypassable_reason(call, clearance).is_none()
+            && self.mcp_ask_bypass(&call.tool, &call.arguments)
+        {
             gate = Gate::Allow;
         }
         // auto_review (roadmap 9.4, PERM-02): the fast-role reviewer
@@ -5732,33 +5796,66 @@ impl Voice {
         if self.is_egress_tainted() && is_outbound_web_tool(&call.tool) {
             return Some("tainted egress — session read sensitive/secret material".to_string());
         }
-        match clearance {
+        let base = match clearance {
             Clearance::Exec => {
                 let command = command_of(call);
                 let analysis = analyze(&command);
                 hardstop(&command, &analysis).map(|s| s.reason)
             }
             Clearance::Write => {
+                let mut hit = None;
                 for target in write_target_args(&call.tool, &call.arguments) {
                     if let Some(reason) =
                         crate::hands::protected::reason(&self.hand_ctx.cwd, &target)
                     {
-                        return Some(reason.to_string());
+                        hit = Some(reason.to_string());
+                        break;
                     }
                 }
-                None
+                hit
             }
             Clearance::Read => {
+                let mut hit = None;
                 for target in read_target_args(&call.tool, &call.arguments) {
                     if let Some(reason) =
                         crate::hands::protected::read_reason(&self.hand_ctx.cwd, &target)
                     {
-                        return Some(reason.to_string());
+                        hit = Some(reason.to_string());
+                        break;
                     }
                 }
-                None
+                hit
+            }
+        };
+        if base.is_some() {
+            return base;
+        }
+        if let Some(contract) = self.active_contract.read().as_ref() {
+            if clearance == Clearance::Write {
+                for target in write_target_args(&call.tool, &call.arguments) {
+                    let rel = crate::contract::workspace_rel_path(&self.hand_ctx.cwd, &target);
+                    match crate::contract::check_write_path(contract, &rel) {
+                        crate::contract::ContractVerdict::Allow => {}
+                        crate::contract::ContractVerdict::Deny(reason)
+                        | crate::contract::ContractVerdict::Ask(reason) => return Some(reason),
+                    }
+                }
+                if let Some(limit) = contract.max_diff_lines {
+                    let current = self.session_diff_lines();
+                    if current > limit {
+                        return Some(format!(
+                            "session diff ({current} lines) exceeds task contract max_diff_lines ({limit})"
+                        ));
+                    }
+                }
+            }
+            if let Some(reason) =
+                crate::contract::check_human_approval(contract, &call.tool, &call.primary_arg())
+            {
+                return Some(reason);
             }
         }
+        None
     }
 
     /// Surface a gate-phase decision (CallOutput + CallFinished) without
@@ -5836,6 +5933,75 @@ impl Voice {
                         format!("PROTECTED READ — {reason}: `{target}`. Proceed anyway?");
                     return self.ask_gate(question, false);
                 }
+            }
+        }
+        // Active task contract (Seed #9): evaluated right after protected
+        // paths and before rules / session always-allow / Mode::Allow so
+        // forbidden_paths always Deny and out-of-scope / approval-gated
+        // calls cannot be silently waived.
+        if let Some(contract) = self.active_contract.read().clone() {
+            if clearance == Clearance::Write {
+                let mut first_ask: Option<String> = None;
+                for target in write_target_args(&call.tool, &call.arguments) {
+                    let rel = crate::contract::workspace_rel_path(&self.hand_ctx.cwd, &target);
+                    match crate::contract::check_write_path(&contract, &rel) {
+                        crate::contract::ContractVerdict::Allow => {}
+                        crate::contract::ContractVerdict::Deny(reason) => {
+                            return Gate::Deny {
+                                reason: format!("CONTRACT — {reason}"),
+                            };
+                        }
+                        crate::contract::ContractVerdict::Ask(reason) => {
+                            if first_ask.is_none() {
+                                first_ask = Some(reason);
+                            }
+                        }
+                    }
+                }
+                if let Some(reason) = first_ask {
+                    if self.mode == ka_protocol::Mode::Readonly
+                        || self.prompt_policy == crate::config::PromptPolicy::Deny
+                    {
+                        return Gate::Deny {
+                            reason: format!("CONTRACT — {reason}"),
+                        };
+                    }
+                    return self.ask_gate(format!("CONTRACT — {reason}. Proceed anyway?"), false);
+                }
+                if let Some(limit) = contract.max_diff_lines {
+                    let current = self.session_diff_lines();
+                    if current > limit {
+                        let reason = format!(
+                            "session diff ({current} lines) exceeds max_diff_lines ({limit})"
+                        );
+                        if self.mode == ka_protocol::Mode::Readonly
+                            || self.prompt_policy == crate::config::PromptPolicy::Deny
+                        {
+                            return Gate::Deny {
+                                reason: format!("CONTRACT — {reason}"),
+                            };
+                        }
+                        return self.ask_gate(
+                            format!("CONTRACT — {reason}. Allow `{}` anyway?", call.tool),
+                            false,
+                        );
+                    }
+                }
+            }
+            if let Some(reason) =
+                crate::contract::check_human_approval(&contract, &call.tool, &call.primary_arg())
+            {
+                if self.mode == ka_protocol::Mode::Readonly && clearance == Clearance::Write {
+                    return Gate::Deny {
+                        reason: format!("CONTRACT — {reason}"),
+                    };
+                }
+                if self.prompt_policy == crate::config::PromptPolicy::Deny {
+                    return Gate::Deny {
+                        reason: format!("CONTRACT — {reason}"),
+                    };
+                }
+                return self.ask_gate(format!("CONTRACT — {reason}. Proceed?"), false);
             }
         }
         // configured rules: first match wins, before mode logic

@@ -10,8 +10,8 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use ka_protocol::{
-    AskId, AskQuestion, Command, ContextMeter, DeltaKind, ErrorClass, Event, GoalAction,
-    LoopAction, McpSummary, Mode, Stop, Usage,
+    AskId, AskQuestion, Command, ContextMeter, ContractAction, DeltaKind, ErrorClass, Event,
+    GoalAction, LoopAction, McpSummary, Mode, Stop, Usage,
 };
 use tokio::sync::mpsc;
 
@@ -641,6 +641,10 @@ struct EngineState {
     verify_require_fresh_pass: bool,
     /// `[verify] max_honesty_retries`: bounded follow-up turns per prompt.
     verify_max_honesty_retries: u32,
+    /// Active task contract (`[spec]`, `--contract`, or `/contract`).
+    active_contract: Option<crate::contract::TaskContract>,
+    /// Display path of the loaded task contract, if loaded from a file.
+    active_contract_source: Option<String>,
     /// One automatic verify-fix round per user prompt (loop guard).
     verify_round_done: bool,
     /// Per-session deterministic mutation/verification freshness tracker.
@@ -796,6 +800,8 @@ impl From<Config> for EngineState {
             verify_test: c.verify.test.clone(),
             verify_require_fresh_pass: c.verify.effective_require_fresh_pass(),
             verify_max_honesty_retries: c.verify.effective_max_honesty_retries(),
+            active_contract: None,
+            active_contract_source: None,
             pokes_used: 0,
             poke_pending: None,
             verify_round_done: false,
@@ -1061,6 +1067,29 @@ async fn run(
     voice.set_feature_slot(features.clone());
     voice.set_rules(rules);
     voice.set_verify(config.verify.clone());
+    // [spec] contract / CLI --contract: load and validate strictly at
+    // bootstrap so a broken contract fails closed before any turn runs.
+    let initial_contract = match config
+        .spec
+        .contract
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => {
+            let p = std::path::Path::new(raw);
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                cwd.join(p)
+            };
+            let loaded = crate::contract::load_contract(&full)
+                .map_err(|e| -> DynError { format!("[spec] contract {raw:?}: {e}").into() })?;
+            voice.set_contract(Some(loaded.clone()));
+            Some((loaded, raw.to_string()))
+        }
+        None => None,
+    };
     // [prompt] identity_file + identity_inline: same trust class as
     // convention discovery (user-authored local text) — inert in safe
     // mode
@@ -1444,6 +1473,7 @@ async fn run(
             fast_role,
         );
         router = router.with_egress_tainted(ctx.voice.egress_tainted_slot());
+        router = router.with_contract(ctx.voice.contract_slot());
         if code_cfg.interactive_asks == Some(true) {
             router = router.with_ask_bridge(ctx.voice.code_ask_sender());
         }
@@ -1467,6 +1497,18 @@ async fn run(
         .send(Event::Todos { items: Vec::new() })
         .await
         .ok();
+    if let Some((contract, source)) = initial_contract {
+        ctx.state.active_contract = Some(contract.clone());
+        ctx.state.active_contract_source = Some(source.clone());
+        if !leaf {
+            ctx.events
+                .send(Event::Note {
+                    message: crate::contract::format_summary(&contract, Some(&source)),
+                })
+                .await
+                .ok();
+        }
+    }
     // session_start hook (roadmap 9.2): strand attached, inventory out.
     // Team members skip it — they are subagent-class sessions, and the
     // delegate children they mirror never fire session hooks either.
@@ -4084,6 +4126,72 @@ async fn handle_command(
             }
             ctx.events.send(Event::Idle).await.ok();
         }
+        // Spec-contract gate (`/contract [path|show|off]`): load, inspect,
+        // or clear the active task contract live.
+        Command::Contract { action } => {
+            match action {
+                ContractAction::Load { path } => {
+                    let raw = path.trim();
+                    if raw.is_empty() {
+                        ctx.events
+                            .send(Event::Note {
+                                message: "contract · empty path — usage: /contract <path|show|off>"
+                                    .to_string(),
+                            })
+                            .await
+                            .ok();
+                    } else {
+                        let p = std::path::Path::new(raw);
+                        let full = if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            ctx.cwd.join(p)
+                        };
+                        match crate::contract::load_contract(&full) {
+                            Ok(contract) => {
+                                let summary = crate::contract::format_summary(&contract, Some(raw));
+                                ctx.voice.set_contract(Some(contract.clone()));
+                                ctx.state.active_contract = Some(contract);
+                                ctx.state.active_contract_source = Some(raw.to_string());
+                                ctx.events.send(Event::Note { message: summary }).await.ok();
+                            }
+                            Err(e) => {
+                                ctx.events
+                                    .send(Event::Note {
+                                        message: format!("contract error ({raw}): {e}"),
+                                    })
+                                    .await
+                                    .ok();
+                            }
+                        }
+                    }
+                }
+                ContractAction::Show => {
+                    let message = match &ctx.state.active_contract {
+                        Some(contract) => crate::contract::format_summary(
+                            contract,
+                            ctx.state.active_contract_source.as_deref(),
+                        ),
+                        None => {
+                            "contract · none active (use /contract <path> to load one)".to_string()
+                        }
+                    };
+                    ctx.events.send(Event::Note { message }).await.ok();
+                }
+                ContractAction::Off => {
+                    let had = ctx.state.active_contract.take().is_some();
+                    ctx.state.active_contract_source = None;
+                    ctx.voice.set_contract(None);
+                    let message = if had {
+                        "contract · off".to_string()
+                    } else {
+                        "contract · already off".to_string()
+                    };
+                    ctx.events.send(Event::Note { message }).await.ok();
+                }
+            }
+            ctx.events.send(Event::Idle).await.ok();
+        }
         // CTX-10: memory consolidation — inbox notes + MEMORY.md → the
         // fast role produces the consolidated MEMORY.md (≤80 lines),
         // the file is REWRITTEN (consolidation, not append), the inbox
@@ -6131,8 +6239,36 @@ async fn dispatch_turn(
     let edited = voice.take_edited();
     let mut verify_fix_dispatched = false;
     let mut verify_aborted = false;
+    if !edited.is_empty() {
+        if let Some(limit) = state
+            .active_contract
+            .as_ref()
+            .and_then(|c| c.max_diff_lines)
+        {
+            let total = voice.session_diff_lines();
+            if total > limit {
+                events
+                    .send(Event::Note {
+                        message: format!(
+                            "[contract] diff budget exceeded: {total} +/- lines (max_diff_lines = {limit})"
+                        ),
+                    })
+                    .await
+                    .ok();
+                voice.push_model_note(format!(
+                    "task contract diff budget exceeded: {total} +/- lines (max_diff_lines = {limit}); keep remaining edits minimal"
+                ));
+            }
+        }
+    }
+    let effective_verify = state
+        .active_contract
+        .as_ref()
+        .and_then(|c| c.verify.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .or_else(|| state.verify_test.clone());
     if voice.last_stop() == Stop::Done && !state.verify_round_done {
-        if let Some(test) = state.verify_test.clone() {
+        if let Some(test) = effective_verify {
             if !edited.is_empty() {
                 state.verify_round_done = true;
                 // the test can run long: keep serving the command channel
@@ -11919,4 +12055,399 @@ fn set_live_mode_updates_the_shared_cell() {
     assert_eq!(*state.mode_slot.read(), Mode::Readonly);
     state.set_live_mode(Mode::Allow);
     assert_eq!(*state.mode_slot.read(), Mode::Allow);
+}
+
+#[cfg(test)]
+mod contract_e2e_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use ka_dialect::Catalog;
+    use ka_dialect::speaker::{SpeakFuture, SpeakRequest, Speaker, StreamEvent, ToolCall};
+    use ka_protocol::{Command, ContractAction, Event, Mode, Stop, Usage};
+    use parking_lot::Mutex;
+    use tokio::sync::mpsc;
+
+    use crate::config::{Config, PromptPolicy};
+    use crate::engine::{EngineHandle, StrandChoice, spawn_with_speaker};
+
+    fn catalog() -> Catalog {
+        Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 1000000\n",
+        )
+        .unwrap()
+    }
+
+    struct ContractSpeaker {
+        calls: Mutex<VecDeque<(&'static str, serde_json::Value)>>,
+        systems: Mutex<Vec<String>>,
+        last_msgs: Mutex<Vec<String>>,
+    }
+
+    impl ContractSpeaker {
+        fn new(calls: Vec<(&'static str, serde_json::Value)>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(calls.into()),
+                systems: Mutex::new(Vec::new()),
+                last_msgs: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl Speaker for ContractSpeaker {
+        fn speak<'a>(
+            &'a self,
+            req: SpeakRequest,
+            tx: mpsc::Sender<StreamEvent>,
+        ) -> SpeakFuture<'a> {
+            self.systems.lock().push(req.system.clone());
+            let trailing = req
+                .messages
+                .last()
+                .map(|m| {
+                    if !m.results.is_empty() {
+                        m.results
+                            .last()
+                            .map(|r| r.content.clone())
+                            .unwrap_or_default()
+                    } else {
+                        m.content.clone()
+                    }
+                })
+                .unwrap_or_default();
+            self.last_msgs.lock().push(trailing);
+            let next = self.calls.lock().pop_front();
+            Box::pin(async move {
+                match next {
+                    Some((tool, arguments)) => {
+                        let _ = tx
+                            .send(StreamEvent::Call(ToolCall {
+                                id: "c1".into(),
+                                tool: tool.into(),
+                                arguments,
+                            }))
+                            .await;
+                    }
+                    None => {
+                        let _ = tx.send(StreamEvent::Text("done".into())).await;
+                    }
+                }
+                let _ = tx
+                    .send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage::default(),
+                    })
+                    .await;
+            })
+        }
+    }
+
+    async fn send_and_settle(
+        handle: &mut EngineHandle,
+        cmd: Command,
+        ask_choice: Option<usize>,
+    ) -> Vec<Event> {
+        handle.commands.send(cmd).await.expect("engine alive");
+        let mut out = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), handle.events.recv()).await {
+                Ok(Some(evt)) => {
+                    if let (Event::Ask { id, .. }, Some(choice)) = (&evt, ask_choice) {
+                        let _ = handle
+                            .commands
+                            .send(Command::Answer {
+                                question: id.clone(),
+                                choice,
+                            })
+                            .await;
+                    }
+                    let done = matches!(evt, Event::Idle);
+                    out.push(evt);
+                    if done {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => panic!("timed out waiting for Idle; got {out:?}"),
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn task_contract_enforces_paths_verify_diff_budget_and_cache_firewall() {
+        let dir = std::env::temp_dir().join(format!("ka-contract-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("docs")).unwrap();
+        std::fs::write(dir.join("src/ok.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(dir.join("Cargo.lock"), "locked\n").unwrap();
+        std::fs::write(dir.join("docs/guide.md"), "original\n").unwrap();
+
+        let contract_path = dir.join("task.toml");
+        std::fs::write(
+            &contract_path,
+            r#"
+outcome = "Update src/ok.rs only"
+allowed_paths = ["src/**"]
+forbidden_paths = ["Cargo.lock", "src/secret.rs"]
+max_diff_lines = 2
+verify = "true"
+require_human_approval = ["bash"]
+"#,
+        )
+        .unwrap();
+
+        let speaker = ContractSpeaker::new(vec![
+            // 1. Forbidden path -> strictly Gate::Deny even in Mode::Allow (no Ask!)
+            (
+                "write",
+                serde_json::json!({"path": "Cargo.lock", "content": "hacked"}),
+            ),
+            // 2. Forbidden path inside allowed_paths -> forbidden wins (Deny!)
+            (
+                "write",
+                serde_json::json!({"path": "src/secret.rs", "content": "nope"}),
+            ),
+            // 3. Outside allowed_paths -> Ask (we answer 2 = deny)
+            (
+                "write",
+                serde_json::json!({"path": "docs/guide.md", "content": "changed"}),
+            ),
+            // 4. require_human_approval -> Ask even in Mode::Allow (we answer 2 = deny)
+            ("bash", serde_json::json!({"command": "echo hi"})),
+            // 5. Read first (ledger) then write inside allowed_paths -> Allowed with zero Ask!
+            //    Exceeds max_diff_lines=2
+            ("read", serde_json::json!({"path": "src/ok.rs"})),
+            (
+                "write",
+                serde_json::json!({"path": "src/ok.rs", "content": "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\n"}),
+            ),
+            // 6. Another write inside allowed_paths after diff budget exceeded -> Ask!
+            (
+                "write",
+                serde_json::json!({"path": "src/extra.rs", "content": "fn extra() {}\n"}),
+            ),
+        ]);
+
+        let mut cfg = Config {
+            cwd: Some(dir.display().to_string()),
+            model: Some("test/m".into()),
+            mode: Some(Mode::Allow),
+            ..Config::default()
+        };
+        cfg.spec.contract = Some("task.toml".into());
+
+        let mut handle = spawn_with_speaker(
+            cfg,
+            catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            speaker.clone(),
+        );
+
+        let evts = send_and_settle(
+            &mut handle,
+            Command::Prompt {
+                text: "execute contract test".into(),
+                schema: None,
+                images: Vec::new(),
+                allowed_tools: None,
+                model: None,
+                skills: Vec::new(),
+            },
+            Some(2), // deny every Ask
+        )
+        .await;
+
+        // Forbidden paths must NOT have written to disk and must be denied with CONTRACT reason
+        assert_eq!(
+            std::fs::read_to_string(dir.join("Cargo.lock")).unwrap(),
+            "locked\n"
+        );
+        assert!(!dir.join("src/secret.rs").exists());
+        // Outside allowed_paths was asked & denied -> untouched on disk
+        assert_eq!(
+            std::fs::read_to_string(dir.join("docs/guide.md")).unwrap(),
+            "original\n"
+        );
+        // Inside allowed_paths succeeded!
+        assert!(
+            std::fs::read_to_string(dir.join("src/ok.rs"))
+                .unwrap()
+                .contains("fn d()")
+        );
+
+        // Denied over-budget extra write never landed on disk
+        assert!(!dir.join("src/extra.rs").exists());
+
+        // Exactly 3 Asks fired: outside allowed_paths (docs/guide.md),
+        // require_human_approval (bash), and over max_diff_lines budget (src/extra.rs)
+        let asks: Vec<String> = evts
+            .iter()
+            .filter_map(|e| match e {
+                Event::Ask { questions, .. } => questions.first().map(|q| q.text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asks.len(), 3, "expected exactly 3 asks, got: {asks:?}");
+        assert!(asks[0].contains("CONTRACT") && asks[0].contains("allowed_paths"));
+        assert!(asks[1].contains("CONTRACT") && asks[1].contains("human approval"));
+        assert!(asks[2].contains("CONTRACT") && asks[2].contains("max_diff_lines"));
+
+        // Forbidden write calls failed with CONTRACT error (without asking)
+        let denied_outputs: Vec<String> = evts
+            .iter()
+            .filter_map(|e| match e {
+                Event::CallOutput {
+                    is_error: true,
+                    excerpt,
+                    ..
+                } => Some(excerpt.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            denied_outputs
+                .iter()
+                .any(|o| o.contains("CONTRACT") && o.contains("forbidden_paths")),
+            "expected forbidden_paths deny output: {denied_outputs:?}"
+        );
+
+        // Contract verify command ran and passed; max_diff_lines warning emitted
+        let notes: Vec<String> = evts
+            .iter()
+            .filter_map(|e| match e {
+                Event::Note { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notes.iter().any(|n| n.contains("[verify] `true` passed")),
+            "expected contract verify pass note: {notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("[contract] diff budget exceeded")),
+            "expected max_diff_lines warning note: {notes:?}"
+        );
+
+        // Ephemeral <task-contract> injected in trailing message, NEVER in static system prompt
+        let system_with_contract = speaker.systems.lock().first().cloned().unwrap();
+        assert!(
+            !system_with_contract.contains("<task-contract>"),
+            "cache firewall: contract must not mutate static system prompt"
+        );
+        assert!(
+            speaker.last_msgs.lock().first().is_some_and(
+                |m| m.contains("<task-contract>") && m.contains("Update src/ok.rs only")
+            ),
+            "expected <task-contract> in trailing outgoing message"
+        );
+
+        // /contract show + /contract off + turn with contract cleared keeps static system byte-identical!
+        let show_evts = send_and_settle(
+            &mut handle,
+            Command::Contract {
+                action: ContractAction::Show,
+            },
+            None,
+        )
+        .await;
+        assert!(show_evts.iter().any(|e| matches!(
+            e,
+            Event::Note { message } if message.contains("Update src/ok.rs only")
+        )));
+
+        let off_evts = send_and_settle(
+            &mut handle,
+            Command::Contract {
+                action: ContractAction::Off,
+            },
+            None,
+        )
+        .await;
+        assert!(off_evts.iter().any(|e| matches!(
+            e,
+            Event::Note { message } if message == "contract · off"
+        )));
+
+        let _ = send_and_settle(
+            &mut handle,
+            Command::Prompt {
+                text: "second turn".into(),
+                schema: None,
+                images: Vec::new(),
+                allowed_tools: None,
+                model: None,
+                skills: Vec::new(),
+            },
+            None,
+        )
+        .await;
+        let system_without_contract = speaker.systems.lock().last().cloned().unwrap();
+        assert_eq!(
+            system_with_contract, system_without_contract,
+            "cache firewall: system prompt must remain byte-identical after /contract off"
+        );
+        assert!(
+            speaker
+                .last_msgs
+                .lock()
+                .last()
+                .is_some_and(|m| !m.contains("<task-contract>")),
+            "<task-contract> must vanish once cleared"
+        );
+
+        drop(handle);
+
+        // Headless PromptPolicy::Deny turns out-of-scope allowed_paths directly into Gate::Deny (zero Asks)
+        let speaker2 = ContractSpeaker::new(vec![(
+            "write",
+            serde_json::json!({"path": "docs/guide.md", "content": "headless-denied"}),
+        )]);
+        let mut cfg2 = Config {
+            cwd: Some(dir.display().to_string()),
+            model: Some("test/m".into()),
+            mode: Some(Mode::Allow),
+            ..Config::default()
+        };
+        cfg2.permissions.prompt_policy = Some(PromptPolicy::Deny);
+        cfg2.spec.contract = Some("task.toml".into());
+        let mut handle2 = spawn_with_speaker(
+            cfg2,
+            catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            speaker2,
+        );
+        let evts2 = send_and_settle(
+            &mut handle2,
+            Command::Prompt {
+                text: "headless out-of-scope write".into(),
+                schema: None,
+                images: Vec::new(),
+                allowed_tools: None,
+                model: None,
+                skills: Vec::new(),
+            },
+            None,
+        )
+        .await;
+        assert!(
+            !evts2.iter().any(|e| matches!(e, Event::Ask { .. })),
+            "headless PromptPolicy::Deny must Gate::Deny without asking"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("docs/guide.md")).unwrap(),
+            "original\n"
+        );
+
+        drop(handle2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

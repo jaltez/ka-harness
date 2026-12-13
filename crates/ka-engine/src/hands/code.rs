@@ -112,6 +112,8 @@ pub struct CodeRouter {
     hooks: Arc<Vec<Hook>>,
     /// Session-scoped egress taint flag shared with the parent `Voice`.
     egress_tainted: Arc<AtomicBool>,
+    /// Live active task contract shared with the parent `Voice`.
+    contract: crate::contract::ContractSlot,
 }
 
 /// One gate verdict for a routed call.
@@ -161,6 +163,7 @@ impl CodeRouter {
             ask_bridge: None,
             fast_role,
             egress_tainted: Arc::new(AtomicBool::new(false)),
+            contract: Arc::new(parking_lot::RwLock::new(None)),
         }
     }
 
@@ -178,6 +181,14 @@ impl CodeRouter {
     /// reads and outbound web calls observe the same taint boundary.
     pub(crate) fn with_egress_tainted(mut self, slot: Arc<AtomicBool>) -> Self {
         self.egress_tainted = slot;
+        self
+    }
+
+    /// Share the parent voice's active task contract so QuickJS scripts
+    /// observe the same `allowed_paths`, `forbidden_paths`, and human-approval
+    /// boundaries as direct model tool calls.
+    pub(crate) fn with_contract(mut self, slot: crate::contract::ContractSlot) -> Self {
+        self.contract = slot;
         self
     }
 
@@ -540,6 +551,41 @@ impl CodeRouter {
                         "PROTECTED READ — {reason}: `{target}`. Proceed anyway?"
                     ));
                 }
+            }
+        }
+        // Active task contract (Seed #9): enforced identically to Voice::gate.
+        if let Some(contract) = self.contract.read().clone() {
+            let mode = *self.mode.read();
+            if clearance == Clearance::Write {
+                let mut first_ask: Option<String> = None;
+                for target in crate::voice::write_target_args(name, args) {
+                    let rel = crate::contract::workspace_rel_path(&hctx.cwd, &target);
+                    match crate::contract::check_write_path(&contract, &rel) {
+                        crate::contract::ContractVerdict::Allow => {}
+                        crate::contract::ContractVerdict::Deny(reason) => {
+                            return Decision::Deny(format!("CONTRACT — {reason}"));
+                        }
+                        crate::contract::ContractVerdict::Ask(reason) => {
+                            if first_ask.is_none() {
+                                first_ask = Some(reason);
+                            }
+                        }
+                    }
+                }
+                if let Some(reason) = first_ask {
+                    if mode == Mode::Readonly || self.prompt_policy == PromptPolicy::Deny {
+                        return Decision::Deny(format!("CONTRACT — {reason}"));
+                    }
+                    return self.ask_unbypassable(format!("CONTRACT — {reason}. Proceed anyway?"));
+                }
+            }
+            if let Some(reason) = crate::contract::check_human_approval(&contract, name, &primary) {
+                if (mode == Mode::Readonly && clearance == Clearance::Write)
+                    || self.prompt_policy == PromptPolicy::Deny
+                {
+                    return Decision::Deny(format!("CONTRACT — {reason}"));
+                }
+                return self.ask_unbypassable(format!("CONTRACT — {reason}. Proceed?"));
             }
         }
         // configured rules: first match wins, before mode logic

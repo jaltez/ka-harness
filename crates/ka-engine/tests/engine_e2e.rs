@@ -2754,3 +2754,115 @@ async fn cassette_playback_runs_real_engine_offline() {
     drop(handle.commands);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn task_contract_blocks_out_of_scope_and_forbidden_edits_in_allow_mode() {
+    let dir = tmp_dir("task-contract");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src/allowed.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    std::fs::write(dir.join("outside.txt"), "stay put\n").unwrap();
+    std::fs::write(dir.join("Cargo.lock"), "do not touch\n").unwrap();
+    std::fs::write(
+        dir.join("contract.md"),
+        "+++\noutcome = \"Only edit src/**\"\nallowed_paths = [\"src/**\"]\nforbidden_paths = [\"Cargo.lock\"]\n+++\n",
+    )
+    .unwrap();
+
+    let speaker = Scripted::new(vec![
+        (
+            "write",
+            serde_json::json!({"path": "Cargo.lock", "content": "bad"}),
+        ),
+        (
+            "write",
+            serde_json::json!({"path": "outside.txt", "content": "bad"}),
+        ),
+        ("read", serde_json::json!({"path": "src/allowed.rs"})),
+        (
+            "edit",
+            serde_json::json!({
+                "path": "src/allowed.rs",
+                "old": "pub fn v() -> i32 { 1 }",
+                "new": "pub fn v() -> i32 { 2 }"
+            }),
+        ),
+    ]);
+
+    let cfg = ka_engine::Config {
+        cwd: Some(dir.display().to_string()),
+        model: Some("test/m".into()),
+        mode: Some(ka_protocol::Mode::Allow),
+        ..Default::default()
+    };
+    let mut handle = ka_engine::spawn_with_speaker(
+        cfg,
+        test_catalog(),
+        ka_engine::StrandChoice::New,
+        ka_dialect::Wire::OpenaiChat,
+        speaker,
+    );
+
+    // Load contract live via Command::Contract
+    let loaded = settle(
+        &mut handle,
+        Command::Contract {
+            action: ka_protocol::ContractAction::Load {
+                path: "contract.md".into(),
+            },
+        },
+        on_idle,
+    )
+    .await;
+    assert!(loaded.iter().any(|e| matches!(
+        e,
+        Event::Note { message } if message.contains("Only edit src/**")
+    )));
+
+    // Execute turn (answer 2 = deny any Ask)
+    let evts = settle_answering(
+        &mut handle,
+        Command::Prompt {
+            text: "try edits".into(),
+            images: Vec::new(),
+            schema: None,
+            allowed_tools: None,
+            model: None,
+            skills: Vec::new(),
+        },
+        &on_idle,
+        Some(2),
+    )
+    .await;
+
+    assert_eq!(
+        std::fs::read_to_string(dir.join("Cargo.lock")).unwrap(),
+        "do not touch\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("outside.txt")).unwrap(),
+        "stay put\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("src/allowed.rs")).unwrap(),
+        "pub fn v() -> i32 { 2 }\n"
+    );
+    assert!(
+        evts.iter().any(|e| matches!(
+            e,
+            Event::CallOutput { is_error: true, excerpt, .. }
+                if excerpt.contains("CONTRACT") && excerpt.contains("forbidden_paths")
+        )),
+        "expected forbidden_paths Gate::Deny: {evts:?}"
+    );
+    assert!(
+        evts.iter().any(|e| matches!(
+            e,
+            Event::Ask { questions, .. }
+                if questions.iter().any(|q| q.text.contains("CONTRACT") && q.text.contains("allowed_paths"))
+        )),
+        "expected out-of-scope Ask: {evts:?}"
+    );
+
+    drop(handle.commands);
+    let _ = std::fs::remove_dir_all(&dir);
+}
