@@ -468,7 +468,8 @@ async fn fire_subagent_hook(
         });
     }
     let (failures, _steer) =
-        crate::voice::run_event_scripts(hooks, event, None, &payload, cwd, Some(events)).await;
+        crate::voice::run_event_scripts(hooks, event, None, &payload, cwd, Some(events), None)
+            .await;
     for reason in failures {
         events
             .send(ka_protocol::Event::Note {

@@ -389,6 +389,9 @@ enum CliCommand {
         /// Machine-readable output
         #[arg(long)]
         json: bool,
+        /// Audit harness decay (bloated AGENTS.md, unused skills, dead/expired rules, untested harness)
+        #[arg(long)]
+        decay: bool,
     },
     /// Check for / install a signed release update
     Update {
@@ -1622,6 +1625,9 @@ are file-edited only"
             }
             cfg.classifier.timeout_ms = Some(ms);
         }
+        "metrics.local_log" => {
+            cfg.metrics.local_log = Some(parse_bool(key, value)?);
+        }
         other => {
             // known_config_key is the gatekeeper: reaching here with an
             // unlisted key means the table and the const drifted
@@ -1693,6 +1699,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "classifier.hard_deny_threshold",
     "classifier.domains",
     "classifier.timeout_ms",
+    "metrics.local_log",
 ];
 
 /// Whether a key spelling is settable at all (set table / env layer).
@@ -1863,6 +1870,7 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         }
         "classifier.domains" => Ok(cfg.classifier.domains.join(",")),
         "classifier.timeout_ms" => Ok(cfg.classifier.effective_timeout_ms().to_string()),
+        "metrics.local_log" => Ok(cfg.metrics.effective_local_log().to_string()),
         other => Err(format!(
             "unknown key {other:?} — the settable table matches `ka config set`; \
 list-of-table keys are file-edited only"
@@ -2140,7 +2148,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             token,
             configs,
         }) => serve::run(&addr, token, &configs).await,
-        Some(CliCommand::Doctor { net, json }) => doctor::run(net, json).await,
+        Some(CliCommand::Doctor { net, json, decay }) => doctor::run(net, json, decay).await,
         Some(CliCommand::Update { channel, check }) => {
             let trust = trust_for_cwd(false);
             let cfg = load_config(
@@ -5476,6 +5484,28 @@ mod completions_tests {
         }
         assert!(completions_script("powershell").is_err());
         assert!(completions_script("nushell").is_err());
+    }
+
+    #[test]
+    fn doctor_decay_cli_flag_parses() {
+        let cli = Cli::try_parse_from(["ka", "doctor", "--decay", "--json"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(CliCommand::Doctor {
+                net: false,
+                json: true,
+                decay: true,
+            })
+        ));
+        let default_cli = Cli::try_parse_from(["ka", "doctor"]).unwrap();
+        assert!(matches!(
+            default_cli.command,
+            Some(CliCommand::Doctor {
+                net: false,
+                json: false,
+                decay: false,
+            })
+        ));
     }
 
     #[test]

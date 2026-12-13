@@ -1274,6 +1274,12 @@ async fn run(
     voice.set_project_doc_fallbacks(config.project_doc_fallback_filenames.clone());
     voice.set_allowed_tools(allowed_tools);
     voice.set_hooks(hooks.clone());
+    voice.set_metrics_dir(
+        config
+            .metrics
+            .effective_local_log()
+            .then(ka_strand::data_dir),
+    );
     // [[mcp]] per-server policies (EXT-04): the ask bypass reads them
     // at admit time; hidden in safe mode like the rest of the tier
     voice.set_mcp_policies(if crate::conventions::bare_mode() {

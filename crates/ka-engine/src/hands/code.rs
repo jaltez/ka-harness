@@ -515,6 +515,7 @@ impl CodeRouter {
             args,
             &hctx.cwd,
             Some(&self.events),
+            None,
         )
         .await
     }
@@ -1508,6 +1509,8 @@ mod tests {
                 tool: "echo".to_string(),
                 pattern: None,
                 verdict: crate::config::Verdict::Deny,
+                incident: None,
+                expires_after_model: None,
             }],
             Mode::Allow,
             Vec::new(),

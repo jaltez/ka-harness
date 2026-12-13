@@ -656,6 +656,9 @@ pub struct Voice {
     /// (e.g. `CodeRouter`), enforced mechanically at `gate()` and injected
     /// ephemerally into the trailing outgoing turn message.
     active_contract: crate::contract::ContractSlot,
+    /// Optional local data dir for append-only hit-counter logging
+    /// (`<data_dir>/metrics.jsonl`, `[metrics] local_log`). `None` disables.
+    metrics_dir: Option<std::path::PathBuf>,
 }
 
 impl Voice {
@@ -793,6 +796,7 @@ impl Voice {
             egress_tainted_slot: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             intent_wal: None,
             active_contract: std::sync::Arc::new(parking_lot::RwLock::new(None)),
+            metrics_dir: None,
         }
     }
 
@@ -1157,6 +1161,86 @@ impl Voice {
             egress_tainted_slot: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             intent_wal: None,
             active_contract: std::sync::Arc::new(parking_lot::RwLock::new(None)),
+            metrics_dir: None,
+        }
+    }
+
+    /// Enable or disable local hit-counter logging (`<dir>/metrics.jsonl`).
+    pub fn set_metrics_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.metrics_dir = dir;
+    }
+
+    /// Active model string for local hit-counter entries (empty when unset).
+    fn metrics_model(&self) -> &str {
+        self.model_selector.as_deref().unwrap_or("")
+    }
+
+    /// Borrow `(data_dir, model)` when local hit-counter logging is enabled.
+    fn metrics_ctx(&self) -> Option<(&std::path::Path, &str)> {
+        self.metrics_dir
+            .as_deref()
+            .map(|dir| (dir, self.metrics_model()))
+    }
+
+    /// Record one local hit-counter entry when `[metrics] local_log` is enabled.
+    fn record_metric(
+        &self,
+        kind: crate::metrics::MetricKind,
+        name: String,
+        outcome: crate::metrics::MetricOutcome,
+    ) {
+        if let Some((dir, model)) = self.metrics_ctx() {
+            crate::metrics::record_metric(
+                dir,
+                &crate::metrics::MetricEntry::now(kind, name, outcome, model),
+            );
+        }
+    }
+
+    /// If a successful `read` call loaded a skill's `SKILL.md` (progressive
+    /// disclosure), record a `skill` activation hit in `metrics.jsonl`.
+    fn maybe_record_skill_read(&self, call: &ToolCall) {
+        let Some((dir, model)) = self.metrics_ctx() else {
+            return;
+        };
+        let Some(raw_path) = call.arguments.get("path").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let raw = std::path::Path::new(raw_path);
+        if raw.file_name() != Some(std::ffi::OsStr::new("SKILL.md")) {
+            return;
+        }
+        let resolved = crate::hands::read::resolve(&self.hand_ctx, raw_path);
+        let canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        let discovered = crate::conventions::discover_skills(&self.hand_ctx.cwd);
+        let matched_name = discovered
+            .iter()
+            .find(|sk| {
+                let sk_canon = std::fs::canonicalize(&sk.path).unwrap_or_else(|_| sk.path.clone());
+                sk_canon == canon || sk.path == resolved
+            })
+            .map(|sk| sk.name.clone())
+            .or_else(|| {
+                let skill_dir = resolved.parent()?;
+                let skills_root = skill_dir.parent()?;
+                if skills_root.file_name() == Some(std::ffi::OsStr::new("skills")) {
+                    skill_dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            });
+        if let Some(name) = matched_name {
+            crate::metrics::record_metric(
+                dir,
+                &crate::metrics::MetricEntry::now(
+                    crate::metrics::MetricKind::Skill,
+                    name,
+                    crate::metrics::MetricOutcome::Activated,
+                    model,
+                ),
+            );
         }
     }
 
@@ -2428,6 +2512,7 @@ impl Voice {
             args,
             &self.hand_ctx.cwd,
             Some(events),
+            self.metrics_ctx(),
         )
         .await
     }
@@ -2454,6 +2539,7 @@ impl Voice {
             &payload,
             &self.hand_ctx.cwd,
             Some(events),
+            self.metrics_ctx(),
         )
         .await;
         for reason in failures {
@@ -2528,6 +2614,7 @@ impl Voice {
                 &payload,
                 &self.hand_ctx.cwd,
                 Some(events),
+                self.metrics_ctx(),
             )
             .await;
             for reason in failures {
@@ -2563,6 +2650,7 @@ impl Voice {
             &payload,
             &self.hand_ctx.cwd,
             Some(events),
+            self.metrics_ctx(),
         )
         .await;
         for reason in failures {
@@ -3438,31 +3526,56 @@ impl Voice {
     }
 
     /// First matching configured rule's verdict for this call — the
-    /// shared `evaluate_rules` matcher (same fn `ka rules check` uses).
+    /// shared `find_matching_rule` matcher (same fn `ka rules check` uses).
+    /// Also records a local hit-counter entry when `[metrics] local_log` is on.
     fn match_rule(&self, call: &ToolCall) -> Option<crate::config::Verdict> {
         let targets = write_target_args(&call.tool, &call.arguments);
         if targets.len() > 1 {
             // Multi-file edit batch: most restrictive verdict wins
             // (Deny > Ask > Allow; Allow only if every target is allowed).
-            let mut saw_ask = false;
+            let mut ask_rule: Option<&crate::config::Rule> = None;
+            let mut allow_rule: Option<&crate::config::Rule> = None;
             let mut all_allow = true;
             for t in &targets {
-                match crate::config::evaluate_rules(&self.rules_cfg, &call.tool, t) {
-                    Some(crate::config::Verdict::Deny) => {
+                match crate::config::find_matching_rule(&self.rules_cfg, &call.tool, t) {
+                    Some(rule) if rule.verdict == crate::config::Verdict::Deny => {
+                        self.record_metric(
+                            crate::metrics::MetricKind::Rule,
+                            rule.metric_name(),
+                            crate::metrics::MetricOutcome::Deny,
+                        );
                         return Some(crate::config::Verdict::Deny);
                     }
-                    Some(crate::config::Verdict::Ask) => {
-                        saw_ask = true;
+                    Some(rule) if rule.verdict == crate::config::Verdict::Ask => {
+                        if ask_rule.is_none() {
+                            ask_rule = Some(rule);
+                        }
                         all_allow = false;
                     }
-                    Some(crate::config::Verdict::Allow) => {}
+                    Some(rule) => {
+                        if allow_rule.is_none() {
+                            allow_rule = Some(rule);
+                        }
+                    }
                     None => all_allow = false,
                 }
             }
-            if saw_ask {
+            if let Some(rule) = ask_rule {
+                self.record_metric(
+                    crate::metrics::MetricKind::Rule,
+                    rule.metric_name(),
+                    crate::metrics::MetricOutcome::Ask,
+                );
                 return Some(crate::config::Verdict::Ask);
             }
             if all_allow {
+                if let Some(rule) = allow_rule {
+                    self.record_metric(
+                        crate::metrics::MetricKind::Rule,
+                        rule.metric_name(),
+                        crate::metrics::MetricOutcome::Allow,
+                    );
+                }
                 return Some(crate::config::Verdict::Allow);
             }
             return None;
@@ -3471,7 +3584,13 @@ impl Voice {
             .first()
             .cloned()
             .unwrap_or_else(|| call.primary_arg());
-        crate::config::evaluate_rules(&self.rules_cfg, &call.tool, &primary)
+        let rule = crate::config::find_matching_rule(&self.rules_cfg, &call.tool, &primary)?;
+        self.record_metric(
+            crate::metrics::MetricKind::Rule,
+            rule.metric_name(),
+            verdict_to_metric_outcome(rule.verdict),
+        );
+        Some(rule.verdict)
     }
 
     /// Truncate history so it ends just before the Nth-last user
@@ -4032,6 +4151,11 @@ impl Voice {
                     sk.path.display(),
                     body
                 ));
+                self.record_metric(
+                    crate::metrics::MetricKind::Skill,
+                    sk.name.clone(),
+                    crate::metrics::MetricOutcome::Activated,
+                );
             }
         }
         // `[classifier]` proactive skill routing (`domains = ["skill_route"]`):
@@ -4101,6 +4225,11 @@ impl Voice {
                                     sk.path.display(),
                                     body
                                 ));
+                                self.record_metric(
+                                    crate::metrics::MetricKind::Skill,
+                                    sk.name.clone(),
+                                    crate::metrics::MetricOutcome::Activated,
+                                );
                                 events
                                     .send(Event::Note {
                                         message: format!(
@@ -5016,6 +5145,10 @@ impl Voice {
                             let edited = self.edited.clone();
                             let flushed = flushed.clone();
                             let intent_wal = self.intent_wal.clone();
+                            let metrics_ctx = self
+                                .metrics_dir
+                                .clone()
+                                .map(|d| (d, self.metrics_model().to_string()));
                             let idxs: Vec<usize> = prepared.iter().map(|(i, ..)| *i).collect();
                             let handle = in_flight.spawn(async move {
                                 let mut results = Vec::with_capacity(prepared.len());
@@ -5033,6 +5166,9 @@ impl Voice {
                                         &edited,
                                         &web_guard,
                                         &intent_wal,
+                                        metrics_ctx
+                                            .as_ref()
+                                            .map(|(d, m)| (d.as_path(), m.as_str())),
                                     )
                                     .await;
                                     flushed
@@ -5100,6 +5236,9 @@ impl Voice {
                                 for (idx, output, steer, secret_touched) in results {
                                     if secret_touched {
                                         self.mark_egress_tainted();
+                                    }
+                                    if !output.is_error && step_calls[idx].tool == "read" {
+                                        self.maybe_record_skill_read(&step_calls[idx]);
                                     }
                                     executed[idx] = true;
                                     slots[idx] = Some(output);
@@ -6085,15 +6224,31 @@ impl Voice {
         steers: &mut Vec<String>,
         queue: &mut VecDeque<String>,
     ) -> Option<ToolOutput> {
-        let rule = self
-            .rules_cfg
-            .iter()
-            .find(|r| r.tool == "loop")
-            .map(|r| r.verdict);
-        if self.state.loop_ok.contains(sig) || rule == Some(crate::config::Verdict::Allow) {
+        let matched_rule = self.rules_cfg.iter().find(|r| r.tool == "loop").cloned();
+        let rule = matched_rule.as_ref().map(|r| r.verdict);
+        if self.state.loop_ok.contains(sig) {
+            return None;
+        }
+        if rule == Some(crate::config::Verdict::Allow) {
+            if count >= 3 {
+                if let Some(r) = &matched_rule {
+                    self.record_metric(
+                        crate::metrics::MetricKind::Rule,
+                        r.metric_name(),
+                        crate::metrics::MetricOutcome::Allow,
+                    );
+                }
+            }
             return None;
         }
         if count >= 3 && rule.is_some() {
+            if let Some(r) = &matched_rule {
+                self.record_metric(
+                    crate::metrics::MetricKind::Rule,
+                    r.metric_name(),
+                    verdict_to_metric_outcome(r.verdict),
+                );
+            }
             self.state.doom_loop_hit = true;
             match rule {
                 Some(crate::config::Verdict::Deny) => {
@@ -6706,6 +6861,7 @@ async fn execute_approved(
     call: &ToolCall,
     ctx: &HandContext,
     events: &mpsc::Sender<Event>,
+    metrics: Option<(&std::path::Path, &str)>,
 ) -> (ToolOutput, Option<crate::fshooks::Steering>, bool) {
     // bash runs long: pump live preview emissions while the child
     // works. Partials are new-since-last-emission output on the same
@@ -6747,6 +6903,7 @@ async fn execute_approved(
         &call.arguments,
         &ctx.cwd,
         Some(events),
+        metrics,
     )
     .await
     {
@@ -6863,6 +7020,7 @@ async fn run_admitted_call(
     edited: &std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
     web_guard: &WebGuard,
     intent_wal: &Option<StrandWal>,
+    metrics: Option<(&std::path::Path, &str)>,
 ) -> (usize, ToolOutput, Option<crate::fshooks::Steering>, bool) {
     let idempotent = hand.def().read_only && hand.clearance_for(&call.arguments) == Clearance::Read;
     if let Some(wal) = intent_wal {
@@ -6872,7 +7030,7 @@ async fn run_admitted_call(
             .record_tool_started(&call.id, &call.tool, &summary, idempotent);
     }
     let (mut output, steer, secret_touched) =
-        execute_approved(&hand, hooks, &call, ctx, events).await;
+        execute_approved(&hand, hooks, &call, ctx, events, metrics).await;
     if let Some(wal) = intent_wal {
         let _ = wal
             .lock()
@@ -7370,6 +7528,32 @@ async fn run_skill_shell_lines(
 /// detached: they never block, steer, or fail the call; their outcome
 /// surfaces as a note. A free fn so concurrent per-call tasks can run
 /// post_tool_use hooks.
+fn verdict_to_metric_outcome(v: crate::config::Verdict) -> crate::metrics::MetricOutcome {
+    match v {
+        crate::config::Verdict::Allow => crate::metrics::MetricOutcome::Allow,
+        crate::config::Verdict::Ask => crate::metrics::MetricOutcome::Ask,
+        crate::config::Verdict::Deny => crate::metrics::MetricOutcome::Deny,
+    }
+}
+
+fn record_hook_metric(
+    metrics: Option<(&std::path::Path, &str)>,
+    hook: &crate::config::Hook,
+    outcome: crate::metrics::MetricOutcome,
+) {
+    if let Some((dir, model)) = metrics {
+        crate::metrics::record_metric(
+            dir,
+            &crate::metrics::MetricEntry::now(
+                crate::metrics::MetricKind::Hook,
+                hook.metric_name(),
+                outcome,
+                model,
+            ),
+        );
+    }
+}
+
 pub(crate) async fn run_hook_scripts(
     hooks: &[crate::config::Hook],
     event: crate::config::HookEvent,
@@ -7377,6 +7561,7 @@ pub(crate) async fn run_hook_scripts(
     args: &serde_json::Value,
     cwd: &std::path::Path,
     notes: Option<&mpsc::Sender<Event>>,
+    metrics: Option<(&std::path::Path, &str)>,
 ) -> Result<Option<crate::fshooks::Steering>, String> {
     let mut steering = None;
     for hook in hooks {
@@ -7394,6 +7579,7 @@ pub(crate) async fn run_hook_scripts(
             "cwd": cwd.display().to_string(),
         });
         if hook.is_async() {
+            record_hook_metric(metrics, hook, crate::metrics::MetricOutcome::Activated);
             spawn_async_hook(hook.clone(), payload, cwd.to_path_buf(), notes.cloned());
             continue;
         }
@@ -7404,20 +7590,35 @@ pub(crate) async fn run_hook_scripts(
         // wins, latest first).
         match run_one_hook(hook, &payload, cwd).await {
             HookRun::Blocked(reason) => {
+                record_hook_metric(metrics, hook, crate::metrics::MetricOutcome::Blocked);
                 return Err(if reason.is_empty() {
                     "blocked by hook".to_string()
                 } else {
                     reason
                 });
             }
-            HookRun::Exited(..) => {}
-            HookRun::Failed(reason) => return Err(reason),
+            HookRun::Exited(..) => {
+                record_hook_metric(metrics, hook, crate::metrics::MetricOutcome::Activated);
+            }
+            HookRun::Failed(reason) => {
+                record_hook_metric(metrics, hook, crate::metrics::MetricOutcome::Activated);
+                return Err(reason);
+            }
             HookRun::Ok(stdout) => {
                 if let Some(s) = crate::fshooks::parse_steering(&stdout).into_nonempty() {
                     if let Some(reason) = s.block {
+                        record_hook_metric(metrics, hook, crate::metrics::MetricOutcome::Blocked);
                         return Err(reason);
                     }
+                    let outcome = if s.allow {
+                        crate::metrics::MetricOutcome::Allow
+                    } else {
+                        crate::metrics::MetricOutcome::Activated
+                    };
+                    record_hook_metric(metrics, hook, outcome);
                     steering = Some(s);
+                } else {
+                    record_hook_metric(metrics, hook, crate::metrics::MetricOutcome::Activated);
                 }
             }
         }
@@ -7443,6 +7644,7 @@ pub(crate) async fn run_event_scripts(
     payload: &serde_json::Value,
     cwd: &std::path::Path,
     notes: Option<&mpsc::Sender<Event>>,
+    metrics: Option<(&std::path::Path, &str)>,
 ) -> (Vec<String>, Option<crate::fshooks::Steering>) {
     let mut failures = Vec::new();
     let mut steering = None;
@@ -7456,6 +7658,7 @@ pub(crate) async fn run_event_scripts(
             _ => continue,
         }
         if hook.is_async() {
+            record_hook_metric(metrics, hook, crate::metrics::MetricOutcome::Activated);
             spawn_async_hook(
                 hook.clone(),
                 payload.clone(),
@@ -7466,18 +7669,28 @@ pub(crate) async fn run_event_scripts(
         }
         let outcome = run_one_hook(hook, payload, cwd).await;
         match outcome {
-            HookRun::Blocked(reason) => failures.push(if reason.is_empty() {
-                "exit 2".to_string()
-            } else {
-                reason
-            }),
-            HookRun::Exited(code, tail) => failures.push(if tail.is_empty() {
-                format!("exit {code}")
-            } else {
-                tail
-            }),
-            HookRun::Failed(reason) => failures.push(reason),
+            HookRun::Blocked(reason) => {
+                record_hook_metric(metrics, hook, crate::metrics::MetricOutcome::Blocked);
+                failures.push(if reason.is_empty() {
+                    "exit 2".to_string()
+                } else {
+                    reason
+                });
+            }
+            HookRun::Exited(code, tail) => {
+                record_hook_metric(metrics, hook, crate::metrics::MetricOutcome::Activated);
+                failures.push(if tail.is_empty() {
+                    format!("exit {code}")
+                } else {
+                    tail
+                });
+            }
+            HookRun::Failed(reason) => {
+                record_hook_metric(metrics, hook, crate::metrics::MetricOutcome::Activated);
+                failures.push(reason);
+            }
             HookRun::Ok(stdout) => {
+                record_hook_metric(metrics, hook, crate::metrics::MetricOutcome::Activated);
                 if let Some(s) = crate::fshooks::parse_steering(&stdout).into_nonempty() {
                     steering = Some(crate::fshooks::Steering {
                         mode: s.mode,
@@ -9332,6 +9545,8 @@ mod tests {
             timeout_secs: None,
             async_: None,
             url: None,
+            incident: None,
+            expires_after_model: None,
         }]);
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
@@ -10235,6 +10450,8 @@ mod tests {
             tool: "bash".into(),
             pattern: Some("cargo *".into()),
             verdict: crate::config::Verdict::Deny,
+            incident: None,
+            expires_after_model: None,
         }]);
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
@@ -10979,6 +11196,8 @@ mod tests {
             timeout_secs: None,
             async_: None,
             url: None,
+            incident: None,
+            expires_after_model: None,
         }]);
         let mut guards = GuardRuntime::default();
         let (events, _) = drive_turn(&mut voice, &mut guards, "run", None).await;
@@ -12673,6 +12892,8 @@ mod tests {
             tool: "write".to_string(),
             pattern: None,
             verdict: crate::config::Verdict::Allow,
+            incident: None,
+            expires_after_model: None,
         }]);
         voice.set_allowed_tools(vec!["write".to_string()]);
         let call = ToolCall {
@@ -14617,6 +14838,8 @@ tool_dialect = "codex_patch"
             tool: "bash".to_string(),
             pattern: Some("touch *".to_string()),
             verdict: crate::config::Verdict::Deny,
+            incident: None,
+            expires_after_model: None,
         }]);
         voice.set_classifier(runtime.clone());
         let events = drive_classifier_turn(&mut voice, "blocked", Some(0)).await;
@@ -14805,6 +15028,93 @@ tool_dialect = "codex_patch"
             )),
             "skill_route must note proactive skill load: {events:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn metrics_records_rule_hook_and_skill_activations() {
+        let dir = std::env::temp_dir().join(format!("ka-voice-metrics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let skill_dir = dir.join(".ka/skills/audit-helper");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let skill_md = skill_dir.join("SKILL.md");
+        std::fs::write(&skill_md, "---\ndescription: helper\n---\nCheck things.\n").unwrap();
+
+        struct MultiCallSpeaker {
+            calls: parking_lot::Mutex<std::collections::VecDeque<ToolCall>>,
+        }
+        impl Speaker for MultiCallSpeaker {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: tokio::sync::mpsc::Sender<StreamEvent>,
+            ) -> ka_dialect::speaker::SpeakFuture<'a> {
+                Box::pin(async move {
+                    let next = self.calls.lock().pop_front();
+                    if let Some(call) = next {
+                        out.send(StreamEvent::Call(call)).await.ok();
+                    } else {
+                        out.send(StreamEvent::Text("done".into())).await.ok();
+                    }
+                    out.send(StreamEvent::Finished {
+                        stop: ka_protocol::Stop::Done,
+                        usage: Usage::default(),
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+
+        let catalog = Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 100000\n",
+        )
+        .unwrap();
+        let speaker = std::sync::Arc::new(MultiCallSpeaker {
+            calls: parking_lot::Mutex::new(std::collections::VecDeque::from([
+                ToolCall {
+                    id: "c1".into(),
+                    tool: "bash".into(),
+                    arguments: serde_json::json!({"command": "git push --force"}),
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    tool: "read".into(),
+                    arguments: serde_json::json!({"path": skill_md.display().to_string()}),
+                },
+            ])),
+        });
+        let mut voice = Voice::new(catalog, dir.clone(), ka_protocol::Mode::Allow, 5)
+            .with_speaker(Wire::OpenaiChat, speaker);
+        voice.set_metrics_dir(Some(data.clone()));
+        voice.set_rules(vec![crate::config::Rule {
+            tool: "bash".into(),
+            pattern: Some("git push --force*".into()),
+            verdict: crate::config::Verdict::Deny,
+            incident: Some("2026-11-04: force push during rebase".into()),
+            expires_after_model: Some("test/m".into()),
+        }]);
+        voice.set_hooks(vec![crate::config::Hook {
+            event: crate::config::HookEvent::PreToolUse,
+            tool: Some("bash".into()),
+            command: "true".into(),
+            timeout_secs: None,
+            async_: None,
+            url: None,
+            incident: None,
+            expires_after_model: None,
+        }]);
+
+        let mut guards = GuardRuntime::default();
+        let (_events, _) = drive_turn(&mut voice, &mut guards, "run", None).await;
+
+        let summary = crate::metrics::summarize_metrics(&data, 30);
+        assert!(summary.log_present);
+        assert_eq!(summary.rule_hits("bash:git push --force*"), 1);
+        assert_eq!(summary.hook_hits("pre_tool_use:bash:true"), 1);
+        assert_eq!(summary.skill_hits("audit-helper"), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

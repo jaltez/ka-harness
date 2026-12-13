@@ -924,6 +924,8 @@ async fn protected_path_asks_even_with_allow_rule() {
         tool: "write".into(),
         pattern: None,
         verdict: ka_engine::config::Verdict::Allow,
+        incident: None,
+        expires_after_model: None,
     }]);
     voice.set_allowed_tools(vec!["write".into()]);
     let events = run_turn(&mut voice, "add a hook", Some(2)).await;
@@ -1026,6 +1028,8 @@ async fn rules_first_match_allow_ask_deny() {
         tool: "bash".into(),
         pattern: Some("echo *".into()),
         verdict: ka_engine::config::Verdict::Allow,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "greet", None).await;
     assert!(
@@ -1050,6 +1054,8 @@ async fn rules_first_match_allow_ask_deny() {
         tool: "bash".into(),
         pattern: Some("git *".into()),
         verdict: ka_engine::config::Verdict::Deny,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "check git", None).await;
     assert!(asks_of(&events).is_empty(), "deny must not ask: {events:?}");
@@ -1190,6 +1196,8 @@ async fn hook_exit2_blocks_pre_tool_use() {
         timeout_secs: None,
         async_: None,
         url: None,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "run it", None).await;
     assert!(
@@ -1218,6 +1226,8 @@ async fn hook_stdout_steers_mode() {
         timeout_secs: None,
         async_: None,
         url: None,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "run it", None).await;
     assert!(
@@ -1256,6 +1266,8 @@ async fn hook_feedback_rides_the_tool_result() {
         timeout_secs: None,
         async_: None,
         url: None,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "run it", None).await;
     // the model-facing result carries the feedback block…
@@ -1616,6 +1628,8 @@ async fn hook_updated_input_patches_arguments() {
         timeout_secs: None,
         async_: None,
         url: None,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "go", None).await;
     assert!(
@@ -1694,6 +1708,8 @@ async fn hook_pre_approve_skips_the_ask_but_not_hardstops() {
         timeout_secs: None,
         async_: None,
         url: None,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "one", Some(2)).await;
     assert!(
@@ -1745,6 +1761,8 @@ async fn hook_pre_approve_cannot_override_deny_verdicts() {
         tool: "bash".into(),
         pattern: Some("git *".into()),
         verdict: ka_engine::config::Verdict::Deny,
+        incident: None,
+        expires_after_model: None,
     }]);
     voice.set_hooks(vec![Hook {
         event: CfgHookEvent::PreToolUse,
@@ -1753,6 +1771,8 @@ async fn hook_pre_approve_cannot_override_deny_verdicts() {
         timeout_secs: None,
         async_: None,
         url: None,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "check git", None).await;
     assert!(
@@ -1783,6 +1803,8 @@ async fn hook_pre_approve_cannot_override_deny_verdicts() {
         timeout_secs: None,
         async_: None,
         url: None,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "implement", None).await;
     assert!(
@@ -1828,6 +1850,8 @@ async fn loop_rule_ask_deny_allow_and_default_trip() {
         tool: "loop".into(),
         pattern: None,
         verdict: Verdict::Ask,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "go", Some(0)).await;
     let asks = asks_of(&events);
@@ -1844,6 +1868,8 @@ async fn loop_rule_ask_deny_allow_and_default_trip() {
         tool: "loop".into(),
         pattern: None,
         verdict: Verdict::Ask,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "go", Some(2)).await;
     assert_eq!(refused_calls(&events, "read"), 1, "{events:?}");
@@ -1863,6 +1889,8 @@ async fn loop_rule_ask_deny_allow_and_default_trip() {
         tool: "loop".into(),
         pattern: None,
         verdict: Verdict::Deny,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "go", None).await;
     assert!(asks_of(&events).is_empty(), "deny never asks: {events:?}");
@@ -1883,6 +1911,8 @@ async fn loop_rule_ask_deny_allow_and_default_trip() {
         tool: "loop".into(),
         pattern: None,
         verdict: Verdict::Allow,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "go", None).await;
     assert!(
@@ -2189,6 +2219,8 @@ async fn dontask_mode_matrix() {
         tool: "bash".into(),
         pattern: Some("echo *".into()),
         verdict: ka_engine::config::Verdict::Allow,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "greet", None).await;
     assert!(
@@ -2207,6 +2239,8 @@ async fn dontask_mode_matrix() {
         tool: "bash".into(),
         pattern: Some("git *".into()),
         verdict: ka_engine::config::Verdict::Ask,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "check git", None).await;
     assert!(
@@ -2331,6 +2365,8 @@ async fn prompt_policy_deny_refuses_reviewable_asks() {
         tool: "bash".into(),
         pattern: Some("git *".into()),
         verdict: ka_engine::config::Verdict::Ask,
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "check git", Some(2)).await;
     let asks = asks_of(&events);
@@ -2648,6 +2684,8 @@ async fn ext01_permission_hooks_bracket_ask_and_deny() {
             timeout_secs: None,
             async_: None,
             url: None,
+            incident: None,
+            expires_after_model: None,
         },
         ka_engine::config::Hook {
             event: ka_engine::config::HookEvent::PermissionDenied,
@@ -2656,6 +2694,8 @@ async fn ext01_permission_hooks_bracket_ask_and_deny() {
             timeout_secs: None,
             async_: None,
             url: None,
+            incident: None,
+            expires_after_model: None,
         },
     ]);
     let events = run_turn(&mut voice, "write it", Some(2)).await;
@@ -2826,6 +2866,8 @@ async fn ext02_url_hook_block_vetoes_the_call() {
         timeout_secs: None,
         async_: None,
         url: Some(format!("http://{addr}/hook")),
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "run it", None).await;
     let requests = captured.lock();
@@ -2865,6 +2907,8 @@ async fn ext02_url_hook_response_steers() {
         timeout_secs: None,
         async_: None,
         url: Some(format!("http://{addr}/hook")),
+        incident: None,
+        expires_after_model: None,
     }]);
     let events = run_turn(&mut voice, "run it", None).await;
     assert!(
@@ -2963,6 +3007,8 @@ async fn ext02_async_hook_never_blocks_the_turn() {
         timeout_secs: None,
         async_: Some(true),
         url: None,
+        incident: None,
+        expires_after_model: None,
     }]);
     let started = std::time::Instant::now();
     let events = run_turn(&mut voice, "run it", None).await;

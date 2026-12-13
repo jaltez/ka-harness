@@ -154,16 +154,22 @@ fn evaluate_rules_first_matching_rule_wins() {
             tool: "bash".into(),
             pattern: Some("rm -rf *".into()),
             verdict: Verdict::Deny,
+            incident: None,
+            expires_after_model: None,
         },
         Rule {
             tool: "bash".into(),
             pattern: Some("curl *".into()),
             verdict: Verdict::Deny,
+            incident: None,
+            expires_after_model: None,
         },
         Rule {
             tool: "bash".into(),
             pattern: None,
             verdict: Verdict::Allow,
+            incident: None,
+            expires_after_model: None,
         },
     ];
     assert_eq!(
@@ -187,11 +193,15 @@ fn evaluate_rules_first_matching_rule_wins() {
             tool: "write".into(),
             pattern: Some("*.env".into()),
             verdict: Verdict::Deny,
+            incident: None,
+            expires_after_model: None,
         },
         Rule {
             tool: "write".into(),
             pattern: None,
             verdict: Verdict::Allow,
+            incident: None,
+            expires_after_model: None,
         },
     ];
     assert_eq!(
@@ -823,6 +833,8 @@ async fn sensitive_read_paths_unbypassable_by_rules_allowlist_and_allow_mode() -
             tool: "read".into(),
             pattern: None,
             verdict: Verdict::Allow,
+            incident: None,
+            expires_after_model: None,
         }]);
         voice.set_allowed_tools(vec!["read".into()]);
 
@@ -872,6 +884,8 @@ async fn sensitive_read_paths_unbypassable_by_rules_allowlist_and_allow_mode() -
             tool: "read".into(),
             pattern: None,
             verdict: Verdict::Allow,
+            incident: None,
+            expires_after_model: None,
         }]);
         voice.set_allowed_tools(vec!["read".into()]);
 
@@ -908,6 +922,8 @@ async fn sensitive_read_paths_unbypassable_by_rules_allowlist_and_allow_mode() -
             tool: "grep".into(),
             pattern: None,
             verdict: Verdict::Allow,
+            incident: None,
+            expires_after_model: None,
         }]);
         let events = run_voice_turn(&mut voice, "grep env", 2).await;
         assert!(
@@ -1103,6 +1119,8 @@ async fn tainted_egress_escalates_web_fetch_even_in_allow_mode() -> Result<(), S
         tool: "web_fetch".into(),
         pattern: None,
         verdict: Verdict::Allow,
+        incident: None,
+        expires_after_model: None,
     }]);
     voice.set_allowed_tools(vec!["read".into(), "web_fetch".into()]);
 
@@ -1159,6 +1177,8 @@ async fn tainted_egress_escalates_web_fetch_even_in_allow_mode() -> Result<(), S
         tool: "web_fetch".into(),
         pattern: None,
         verdict: Verdict::Allow,
+        incident: None,
+        expires_after_model: None,
     }]);
 
     let events2 =

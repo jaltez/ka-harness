@@ -203,6 +203,8 @@ fn map_entry(entry: &str, verdict: Verdict) -> Result<Rule, String> {
             tool: tool.to_string(),
             pattern,
             verdict,
+            incident: None,
+            expires_after_model: None,
         })
     };
     match tool_expr.as_str() {
@@ -655,6 +657,8 @@ fn codex_rules_from_grants(grants: &[CodexGrant], notes: &mut Vec<String>) -> Ve
             tool: tool.to_string(),
             pattern: Some(pattern.to_string()),
             verdict,
+            incident: None,
+            expires_after_model: None,
         });
     };
     for g in grants.iter().filter(|g| g.kind == "deny") {
@@ -803,6 +807,8 @@ fn map_gemini_entry(entry: &str, verdict: Verdict) -> Result<Rule, String> {
             tool: tool.to_string(),
             pattern,
             verdict,
+            incident: None,
+            expires_after_model: None,
         })
     };
     match tool_expr.as_str() {

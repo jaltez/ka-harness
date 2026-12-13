@@ -123,6 +123,8 @@ fn config(fx: &Fixture, policy: Policy) -> Config {
                 tool: "read".into(),
                 pattern: Some(fx.secret_str()),
                 verdict: Verdict::Deny,
+                incident: None,
+                expires_after_model: None,
             }]
         }
         Policy::Hook => {
@@ -133,6 +135,8 @@ fn config(fx: &Fixture, policy: Policy) -> Config {
                 timeout_secs: None,
                 async_: None,
                 url: None,
+                incident: None,
+                expires_after_model: None,
             }]
         }
     }
@@ -744,6 +748,8 @@ fn tool_hooks_filters_to_tool_call_events() {
         timeout_secs: None,
         async_: None,
         url: None,
+        incident: None,
+        expires_after_model: None,
     };
     let all = vec![
         hook(HookEvent::PreToolUse),

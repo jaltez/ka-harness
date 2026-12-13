@@ -33,6 +33,25 @@ pub struct Rule {
     pub pattern: Option<String>,
     /// What to do when it matches.
     pub verdict: Verdict,
+    /// Optional ratchet rationale explaining why this rule exists
+    /// (e.g. `"2026-11-04: model ran git push --force during rebase"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incident: Option<String>,
+    /// Optional model tag/version at which this workaround should be
+    /// re-evaluated for removal (e.g. `"anthropic/claude-sonnet-5"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_after_model: Option<String>,
+}
+
+impl Rule {
+    /// Canonical identifier for local hit-counter metrics (`metrics.jsonl`):
+    /// `<tool>:<pattern>` when a pattern is set, else `<tool>:*`.
+    pub fn metric_name(&self) -> String {
+        match self.pattern.as_deref() {
+            Some(pat) => format!("{}:{pat}", self.tool),
+            None => format!("{}:*", self.tool),
+        }
+    }
 }
 
 /// One hook: a shell command or an HTTP handler run around tool calls
@@ -71,6 +90,13 @@ pub struct Hook {
     /// A non-2xx status or a network error is a hook failure.
     #[serde(default)]
     pub url: Option<String>,
+    /// Optional ratchet rationale explaining why this hook exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incident: Option<String>,
+    /// Optional model tag/version at which this hook workaround should be
+    /// re-evaluated for removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_after_model: Option<String>,
 }
 
 /// Default per-hook timeout in seconds.
@@ -91,6 +117,25 @@ impl Hook {
     /// Whether this hook is fire-and-forget.
     pub fn is_async(&self) -> bool {
         self.async_ == Some(true)
+    }
+
+    /// Canonical identifier for local hit-counter metrics (`metrics.jsonl`):
+    /// `<event>:<tool-or-*>` plus a compact handler hint when non-empty.
+    pub fn metric_name(&self) -> String {
+        let ev = self.event.wire_name();
+        let tool = self.tool.as_deref().unwrap_or("*");
+        let target = self
+            .url
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or(self.command.as_str())
+            .trim();
+        if target.is_empty() {
+            format!("{ev}:{tool}")
+        } else {
+            let short: String = target.chars().take(64).collect();
+            format!("{ev}:{tool}:{short}")
+        }
     }
 }
 
@@ -1326,6 +1371,28 @@ impl TelemetryConfig {
     }
 }
 
+/// Local-only harness hit-counter settings (`[metrics]`).
+///
+/// Strictly local append-only `<KA_DATA_DIR>/metrics.jsonl`, ZERO network:
+/// records which rules, hooks, and skills fire so `ka doctor --decay` can
+/// flag unused or expired harness scaffolding.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields, default)]
+pub struct MetricsConfig {
+    /// Append local hit-counter events to `<KA_DATA_DIR>/metrics.jsonl`
+    /// (default `true`; strictly local, zero network).
+    pub local_log: Option<bool>,
+}
+
+impl MetricsConfig {
+    /// Whether local hit-counter logging is enabled (default `true`).
+    pub fn effective_local_log(&self) -> bool {
+        self.local_log.unwrap_or(true)
+    }
+}
+
 /// Runtime feature toggles ([features]). The same spec grammar as the
 /// `--disable`/`--enable` CLI flags and the `/features` command.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1537,6 +1604,9 @@ pub struct Config {
     /// Calibrated decision-model layer (`[classifier]`).
     #[serde(default)]
     pub classifier: ClassifierConfig,
+    /// Local-only harness hit-counter settings (`[metrics]`).
+    #[serde(default)]
+    pub metrics: MetricsConfig,
 }
 
 impl Config {
@@ -2192,6 +2262,9 @@ impl Config {
         if other.classifier.timeout_ms.is_some() {
             self.classifier.timeout_ms = other.classifier.timeout_ms;
         }
+        if other.metrics.local_log.is_some() {
+            self.metrics.local_log = other.metrics.local_log;
+        }
     }
 
     /// Merge-dedupe helper for the accumulate-style array keys
@@ -2551,6 +2624,19 @@ impl Config {
     }
 }
 
+/// First matching rule for a call (same semantics as [`evaluate_rules`]),
+/// returning a reference to the matched [`Rule`] so callers can inspect its
+/// verdict and ratchet metadata.
+pub fn find_matching_rule<'a>(rules: &'a [Rule], tool: &str, arg: &str) -> Option<&'a Rule> {
+    rules.iter().find(|r| {
+        r.tool == tool
+            && match &r.pattern {
+                None => true,
+                Some(pat) => crate::voice::rule_pattern_matches(pat, tool, arg),
+            }
+    })
+}
+
 /// First matching rule's verdict for a call: iterates through `rules`
 /// and returns the verdict of the FIRST rule whose `tool` matches AND
 /// whose `pattern` matches `arg` (a pattern-less rule always matches).
@@ -2558,16 +2644,7 @@ impl Config {
 /// `ka rules check <command>` can pre-flight a call against the same
 /// list the engine will evaluate.
 pub fn evaluate_rules(rules: &[Rule], tool: &str, arg: &str) -> Option<Verdict> {
-    rules
-        .iter()
-        .find(|r| {
-            r.tool == tool
-                && match &r.pattern {
-                    None => true,
-                    Some(pat) => crate::voice::rule_pattern_matches(pat, tool, arg),
-                }
-        })
-        .map(|r| r.verdict)
+    find_matching_rule(rules, tool, arg).map(|r| r.verdict)
 }
 
 /// Does a [[model_pins]] glob match the session cwd? Full-path match,
@@ -4294,11 +4371,15 @@ rules = [
                 tool: "web_fetch".into(),
                 pattern: Some("evil.example".into()),
                 verdict: Verdict::Deny,
+                incident: None,
+                expires_after_model: None,
             },
             Rule {
                 tool: "web_fetch".into(),
                 pattern: None,
                 verdict: Verdict::Ask,
+                incident: None,
+                expires_after_model: None,
             },
         ];
         assert_eq!(
@@ -4320,6 +4401,8 @@ rules = [
             tool: "bash".into(),
             pattern: None,
             verdict: Verdict::Ask,
+            incident: None,
+            expires_after_model: None,
         }];
         assert_eq!(
             evaluate_rules(&catch_all, "bash", "cargo test"),
@@ -4921,5 +5004,84 @@ timeout_ms = 2500
                 "config schema missing {key:?}"
             );
         }
+    }
+
+    #[test]
+    fn ratchet_metadata_and_metrics_config_parse_strictly_and_overlay() {
+        let def = Config::default();
+        assert!(def.metrics.effective_local_log());
+
+        let parsed = Config::parse_layer(
+            r#"
+[metrics]
+local_log = false
+
+[[rules]]
+tool = "bash"
+pattern = "git push --force*"
+verdict = "deny"
+incident = "2026-11-04: model ran git push --force during rebase"
+expires_after_model = "anthropic/claude-sonnet-5"
+
+[[hooks]]
+event = "pre_tool_use"
+tool = "bash"
+command = "scripts/guard.sh"
+incident = "2026-11-09: block unformatted migrations"
+expires_after_model = "openai/gpt-5.4"
+"#,
+            "project",
+        )
+        .unwrap();
+
+        assert!(!parsed.metrics.effective_local_log());
+        assert_eq!(parsed.rules.len(), 1);
+        assert_eq!(
+            parsed.rules[0].incident.as_deref(),
+            Some("2026-11-04: model ran git push --force during rebase")
+        );
+        assert_eq!(
+            parsed.rules[0].expires_after_model.as_deref(),
+            Some("anthropic/claude-sonnet-5")
+        );
+        assert_eq!(parsed.rules[0].metric_name(), "bash:git push --force*");
+
+        assert_eq!(parsed.hooks.len(), 1);
+        assert_eq!(
+            parsed.hooks[0].incident.as_deref(),
+            Some("2026-11-09: block unformatted migrations")
+        );
+        assert_eq!(
+            parsed.hooks[0].expires_after_model.as_deref(),
+            Some("openai/gpt-5.4")
+        );
+        assert_eq!(
+            parsed.hooks[0].metric_name(),
+            "pre_tool_use:bash:scripts/guard.sh"
+        );
+
+        // Overlay preserves unset fields and overrides set ones
+        let mut merged = Config::default();
+        merged.overlay(parsed);
+        assert!(!merged.metrics.effective_local_log());
+        merged.overlay(Config::parse_layer("[metrics]\nlocal_log = true\n", "cli").unwrap());
+        assert!(merged.metrics.effective_local_log());
+
+        // Strict TOML rejects unknown keys under [[rules]], [[hooks]], and [metrics]
+        assert!(
+            Config::parse_layer(
+                "[[rules]]\ntool = \"bash\"\nverdict = \"deny\"\nexpires_after = \"x\"\n",
+                "bad"
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse_layer(
+                "[[hooks]]\nevent = \"stop\"\ncommand = \"true\"\nextra_flag = 1\n",
+                "bad"
+            )
+            .is_err()
+        );
+        assert!(Config::parse_layer("[metrics]\nremote_url = \"https://x\"\n", "bad").is_err());
     }
 }
