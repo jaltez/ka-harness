@@ -406,6 +406,17 @@ enum CliCommand {
         #[arg(long)]
         jsonl: bool,
     },
+    /// Generate a structured Change Receipt (Markdown or AER-1-aligned JSON)
+    Receipt {
+        /// Strand id/prefix or path (default: newest for this cwd)
+        strand: Option<String>,
+        /// Output format: markdown or json
+        #[arg(long, default_value = "markdown", value_parser = ["markdown", "json"])]
+        format: String,
+        /// Write receipt to file instead of stdout
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+    },
     /// Manage user skills (~/.config/ka/skills)
     Skill {
         #[command(subcommand)]
@@ -821,6 +832,7 @@ mod herdr;
 mod import;
 mod mcp_serve;
 mod race;
+mod receipt;
 mod recipes;
 mod replay;
 mod rules_test;
@@ -2107,6 +2119,11 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             html,
             jsonl,
         }) => run_export(out, session, format.as_deref(), html, jsonl),
+        Some(CliCommand::Receipt {
+            strand,
+            format,
+            output,
+        }) => run_receipt(strand, &format, output),
         Some(CliCommand::Skill { cmd }) => skills::run_skill(cmd),
         Some(CliCommand::Install { cmd }) => skills::run_install(cmd),
         Some(CliCommand::Import {
@@ -4667,6 +4684,62 @@ fn run_export(
             println!("wrote {}", path.display());
         }
         None => print!("{md}"),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Generate a structured Change Receipt from a strand and its workspace diff.
+fn run_receipt(
+    strand: Option<String>,
+    format: &str,
+    output: Option<PathBuf>,
+) -> Result<ExitCode, String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+    let target = match strand {
+        Some(id) => match resolve_session(&cwd, &id)? {
+            ka_engine::StrandChoice::Path(path) => path,
+            _ => unreachable!("resolve_session returns a path"),
+        },
+        None => match ka_engine::read_waypoint() {
+            Some((way_cwd, path)) if same_dir(&way_cwd, &cwd) && path.exists() => path,
+            _ => {
+                ka_strand::latest(&cwd)
+                    .map_err(|e| format!("listing strands: {e}"))?
+                    .ok_or_else(|| "no strands for this directory".to_string())?
+                    .path
+            }
+        },
+    };
+    let records = ka_strand::read(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+    let diff_cwd = records
+        .iter()
+        .find_map(|r| match r {
+            ka_strand::Record::Header { cwd: h_cwd, .. } if !h_cwd.is_empty() => {
+                let p = PathBuf::from(h_cwd);
+                p.exists().then_some(p)
+            }
+            _ => None,
+        })
+        .unwrap_or(cwd);
+    let git_stats = receipt::collect_git_diff_stats(&diff_cwd);
+    let change_receipt = receipt::build_receipt(&records, &git_stats);
+    let rendered = match format {
+        "json" => serde_json::to_string_pretty(&change_receipt)
+            .map_err(|e| format!("serialize receipt: {e}"))?,
+        _ => receipt::format_markdown(&change_receipt),
+    };
+    match output {
+        Some(path) => {
+            std::fs::write(&path, &rendered).map_err(|e| format!("{}: {e}", path.display()))?;
+            println!("wrote {}", path.display());
+        }
+        None => {
+            if rendered.ends_with('\n') {
+                print!("{rendered}");
+            } else {
+                println!("{rendered}");
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

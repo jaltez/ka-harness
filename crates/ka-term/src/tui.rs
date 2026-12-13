@@ -12082,6 +12082,10 @@ fn builtin_slash_commands() -> Vec<(String, String)> {
             "session file diff (excerpt + spill pointer as a note)".to_string(),
         ),
         (
+            "/receipt".to_string(),
+            "generate a structured change receipt [--format json]".to_string(),
+        ),
+        (
             "/hunks".to_string(),
             "interactive hunk-level diff review: accept, reject, or comment".to_string(),
         ),
@@ -13141,6 +13145,7 @@ pub fn slash_command(text: &str) -> Option<Slash> {
             | "/settings"
             | "/key"
             | "/export"
+            | "/receipt"
             | "/spills"
             | "/fork"
             | "/name"
@@ -13976,6 +13981,42 @@ blocker > major > minor > nit, each as `file:line — issue — concrete fix`, \
                     out: (!path.is_empty()).then(|| std::path::PathBuf::from(path)),
                     html,
                 }),
+                quit: false,
+                followup: None,
+                modal: None,
+            })
+        }
+        "/receipt" => {
+            let rest = rest.unwrap_or_default().trim();
+            let format = if rest == "json" || rest == "--format json" || rest == "--json" {
+                "json"
+            } else {
+                "markdown"
+            };
+            let note = match std::env::current_exe().ok().and_then(|exe| {
+                std::process::Command::new(exe)
+                    .args(["receipt", "--format", format])
+                    .output()
+                    .ok()
+            }) {
+                Some(out) if out.status.success() => {
+                    String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+                }
+                Some(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if err.is_empty() {
+                        "receipt · run `ka receipt` from the CLI to generate a change receipt"
+                            .to_string()
+                    } else {
+                        format!("receipt · {err}")
+                    }
+                }
+                None => "receipt · run `ka receipt` from the CLI to generate a change receipt"
+                    .to_string(),
+            };
+            Some(Slash {
+                note: Some(note),
+                event: None,
                 quit: false,
                 followup: None,
                 modal: None,
@@ -18366,6 +18407,7 @@ pub(crate) fn help_modal_rows(width: usize) -> Vec<ratatui::text::Line<'static>>
             ("/checkpoint", "snapshot the working tree (git)"),
             ("/restore", "restore a checkpoint [id | list]"),
             ("/export", "save this session to markdown [path]"),
+            ("/receipt", "structured change receipt [--format json]"),
             ("/compact", "digest the context now"),
             ("/retry", "resend the last prompt"),
         ],
