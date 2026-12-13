@@ -880,6 +880,16 @@ pub struct Tui {
     /// `HERDR_ENV=1` and its pane variables, so it is inert outside
     /// Herdr). Default off.
     pub herdr: Option<bool>,
+    /// Auto-dock the live side-by-side `/diff` pane beside the transcript
+    /// on wide terminals (`>= 120` cols) whenever the session has changed
+    /// files. Default `false`.
+    #[serde(default)]
+    pub diff_dock: Option<bool>,
+    /// Soft diff-churn warning threshold (`added + removed` lines). When
+    /// cumulative session edits cross it, highlights the status-line
+    /// `diff` badge in warning color and shows a one-time notice.
+    #[serde(default)]
+    pub diff_budget_lines: Option<usize>,
 }
 
 impl Sandbox {
@@ -1629,7 +1639,7 @@ impl Config {
     fn validate(&self) -> Result<(), String> {
         const STATUS_SEGMENTS: &[&str] = &[
             "model", "mode", "session", "effort", "context", "cost", "tokens", "cache", "toggles",
-            "update",
+            "update", "diff",
         ];
         if let Some(segments) = &self.tui.status_line {
             for segment in segments {
@@ -2175,6 +2185,12 @@ impl Config {
         if other.tui.notify_unfocused.is_some() {
             self.tui.notify_unfocused = other.tui.notify_unfocused;
         }
+        if other.tui.diff_dock.is_some() {
+            self.tui.diff_dock = other.tui.diff_dock;
+        }
+        if other.tui.diff_budget_lines.is_some() {
+            self.tui.diff_budget_lines = other.tui.diff_budget_lines;
+        }
         if other.keybindings.as_ref().is_some_and(|k| !k.is_empty()) {
             let mut merged = other.keybindings.clone().unwrap_or_default();
             if let Some(base) = &mut self.keybindings {
@@ -2338,6 +2354,17 @@ impl Config {
     /// on while a popup or modal is open).
     pub fn effective_mouse_capture(&self) -> bool {
         self.tui.mouse.unwrap_or_default() == MouseMode::Capture
+    }
+
+    /// Whether wide terminals (`>= 120` cols) auto-dock the live diff pane
+    /// beside the transcript when the session has changed files (default false).
+    pub fn effective_diff_dock(&self) -> bool {
+        self.tui.diff_dock.unwrap_or(false)
+    }
+
+    /// Optional soft diff-churn warning threshold (`added + removed` lines).
+    pub fn effective_diff_budget_lines(&self) -> Option<usize> {
+        self.tui.diff_budget_lines
     }
 
     /// Whether web fetches may target private hosts (default false).
@@ -4564,6 +4591,39 @@ mod tui_config_tests {
             Some("f4"),
             "lower keys survive"
         );
+    }
+
+    #[test]
+    fn tui_diff_dock_and_budget_strict_toml_parse_and_overlay() {
+        let mut base = Config::parse_layer(
+            "[tui]\ndiff_dock = true\ndiff_budget_lines = 300\nstatus_line = [\"model\", \"diff\", \"cost\"]\n",
+            "user",
+        )
+        .unwrap();
+        assert_eq!(base.tui.diff_dock, Some(true));
+        assert_eq!(base.tui.diff_budget_lines, Some(300));
+        assert!(base.effective_diff_dock());
+        assert_eq!(base.effective_diff_budget_lines(), Some(300));
+        assert_eq!(
+            base.tui.status_line,
+            Some(vec!["model".into(), "diff".into(), "cost".into()])
+        );
+
+        // defaults when unset
+        let def = Config::default();
+        assert!(!def.effective_diff_dock());
+        assert_eq!(def.effective_diff_budget_lines(), None);
+
+        // overlay: upper layer overrides while unset keys inherit
+        base.overlay(Config::parse_layer("[tui]\ndiff_budget_lines = 500\n", "project").unwrap());
+        assert!(base.effective_diff_dock(), "lower diff_dock survives");
+        assert_eq!(base.effective_diff_budget_lines(), Some(500));
+
+        // strict TOML rejects typos under [tui]
+        let err = Config::parse_layer("[tui]\ndiff_budget_linez = 300\n", "user")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("diff_budget_linez"), "{err}");
     }
 
     #[test]

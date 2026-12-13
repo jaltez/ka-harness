@@ -131,6 +131,23 @@ pub fn status_text(meters: &Meters) -> String {
     )) {
         parts.push(pill);
     }
+    if !meters.diff.is_empty() {
+        let over = meters.diff.over_budget(meters.diff_budget_lines);
+        let prefix = if over {
+            "diff budget exceeded "
+        } else {
+            "diff "
+        };
+        let files = if meters.diff.files > 0 {
+            format!(" ({}f)", meters.diff.files)
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "{prefix}+{} -{}{files}",
+            meters.diff.added, meters.diff.removed
+        ));
+    }
     parts.join(" · ")
 }
 

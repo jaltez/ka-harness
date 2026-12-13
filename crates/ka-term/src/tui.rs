@@ -3263,6 +3263,114 @@ pub struct Meters {
     /// spawn dispatch, counted down by each `tan · ` completion,
     /// failure, or cancellation note. 0 hides the `tan:N` pill.
     pub tan: u32,
+    /// Cumulative session diff churn (`+added -removed (Nf)`), refreshed
+    /// from structured session hunks. Empty hides the status segment.
+    pub diff: DiffChurn,
+    /// Soft diff-churn warning threshold (`[tui] diff_budget_lines`).
+    pub diff_budget_lines: Option<usize>,
+}
+
+/// Minimum terminal width (columns) to display the side-by-side `/diff` dock
+/// beside the transcript. Below this threshold the dock collapses cleanly to
+/// single-column mode so narrow-TUI invariants stay intact.
+pub const DIFF_DOCK_MIN_COLS: u16 = 120;
+
+/// Cumulative session diff churn counted from structured diff hunks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiffChurn {
+    /// Added lines across session diff hunks.
+    pub added: usize,
+    /// Removed lines across session diff hunks.
+    pub removed: usize,
+    /// Distinct modified files across session diff hunks.
+    pub files: usize,
+}
+
+impl DiffChurn {
+    /// Total changed lines (`added + removed`).
+    pub fn total_lines(self) -> usize {
+        self.added.saturating_add(self.removed)
+    }
+
+    /// True when no session changes are tracked.
+    pub fn is_empty(self) -> bool {
+        self.added == 0 && self.removed == 0 && self.files == 0
+    }
+
+    /// True when a soft diff budget is configured and `added + removed`
+    /// exceeds it.
+    pub fn over_budget(self, budget: Option<usize>) -> bool {
+        budget.is_some_and(|limit| self.total_lines() > limit)
+    }
+
+    /// Summarize cumulative churn from structured review hunks.
+    pub fn from_hunks(hunks: &[ka_protocol::ReviewHunk]) -> Self {
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let mut files: Vec<&str> = Vec::new();
+        for hunk in hunks {
+            if !files.contains(&hunk.file.as_str()) {
+                files.push(hunk.file.as_str());
+            }
+            for line in &hunk.lines {
+                if line.starts_with('+') {
+                    added = added.saturating_add(1);
+                } else if line.starts_with('-') {
+                    removed = removed.saturating_add(1);
+                }
+            }
+        }
+        Self {
+            added,
+            removed,
+            files: files.len(),
+        }
+    }
+}
+
+/// Live state for the toggleable side-by-side `/diff` dock pane (`>= 120` cols).
+#[derive(Debug, Clone, Default)]
+pub struct DiffDockState {
+    /// Whether the dock is enabled (`/diff dock`, `/dock`, or auto-enabled via
+    /// `[tui] diff_dock = true` when the session has changed files).
+    pub enabled: bool,
+    /// Whether the dock holds keyboard scroll focus (`Alt+\` or clicking the
+    /// dock pane; `Alt+[/]` and mouse wheel over the right pane always scroll
+    /// the dock regardless of focus).
+    pub focused: bool,
+    /// Current session diff hunks rendered in the right pane.
+    pub hunks: Vec<ka_protocol::ReviewHunk>,
+    /// Vertical line scroll offset within the rendered dock body.
+    pub scroll: usize,
+    /// Screen rect occupied by the dock on the last rendered frame (used for
+    /// mouse-wheel hit testing and focus clicks).
+    pub zone: std::cell::Cell<Option<ratatui::layout::Rect>>,
+}
+
+impl DiffDockState {
+    /// True when the dock should split the transcript pane horizontally.
+    pub fn is_visible(&self, frame_width: u16) -> bool {
+        self.enabled && frame_width >= DIFF_DOCK_MIN_COLS
+    }
+
+    /// Replace the live hunks, resetting scroll if cleared.
+    pub fn set_hunks(&mut self, hunks: Vec<ka_protocol::ReviewHunk>) {
+        self.hunks = hunks;
+        if self.hunks.is_empty() {
+            self.scroll = 0;
+        }
+    }
+
+    /// Scroll the dock up by `lines` rows.
+    pub fn scroll_up(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_sub(lines);
+    }
+
+    /// Scroll the dock down by `lines` rows, clamped to the body height.
+    pub fn scroll_down(&mut self, lines: usize, total_rows: usize, visible_rows: usize) {
+        let max_scroll = total_rows.saturating_sub(visible_rows);
+        self.scroll = self.scroll.saturating_add(lines).min(max_scroll);
+    }
 }
 
 /// Running background-work counts behind the status-line pill (see
@@ -3316,6 +3424,8 @@ pub struct SidebarState {
     /// The active session's display title ([`Event::Title`]; stored
     /// record or auto-generated). None until the engine announces one.
     pub title: Option<String>,
+    /// Side-by-side live `/diff` dock pane (`>= 120` cols).
+    pub diff_dock: DiffDockState,
 }
 
 /// Clickable strip buttons on the composer's bottom border, recorded at
@@ -5526,6 +5636,7 @@ pub enum Modal {
 enum PendingModal {
     Tasks,
     Debug,
+    Review,
 }
 
 /// Visible rows in the TaskDetail/Debug pager modals — the render
@@ -5913,6 +6024,8 @@ pub async fn run(
     // OSC 7577 terminal session-resume ([tui] osc_resume, default true).
     let osc_resume_enabled = surface.tui.osc_resume.unwrap_or(true);
     let status_order = surface.tui.status_line.clone();
+    let auto_diff_dock = surface.tui.diff_dock.unwrap_or(false);
+    let diff_budget_lines = surface.tui.diff_budget_lines;
     // Register raw mode in THIS crate's crossterm before ratatui flips
     // it through its own (0.28) copy: crossterm's parser decides whether
     // `\n` means Enter or Ctrl+J by reading its own per-crate raw-mode
@@ -5990,6 +6103,8 @@ pub async fn run(
         title_enabled,
         osc_resume_enabled,
         status_order,
+        auto_diff_dock,
+        diff_budget_lines,
         session_cwd.clone(),
     )
     .await;
@@ -6078,6 +6193,8 @@ async fn app(
     title_enabled: bool,
     osc_resume_enabled: bool,
     status_order: Option<Vec<String>>,
+    auto_diff_dock: bool,
+    diff_budget_lines: Option<usize>,
     session_cwd: std::path::PathBuf,
 ) -> std::io::Result<(Exit, Option<String>, Option<String>)> {
     use crossterm::event::{Event as TermEvent, KeyCode, KeyModifiers};
@@ -6111,8 +6228,14 @@ async fn app(
         // ModeChanged event re-renders this with the true state
         mode: mode_label(ka_protocol::Mode::Allow).to_string(),
         mode_kind: ka_protocol::Mode::Allow,
+        diff_budget_lines,
         ..Default::default()
     };
+    // Tracks whether the user explicitly toggled the diff dock (`/diff dock`
+    // or `/dock`), overriding `[tui] diff_dock` auto-activation for this session.
+    let mut dock_user_override: Option<bool> = None;
+    // Latches once per session after the one-time diff-budget warning notice fires.
+    let mut diff_budget_warned = false;
     // the reasoning segment must be visible from the first frame: the
     // bootstrap ModelChanged/EffortChanged events land only once the
     // engine finishes starting, so seed both fields from the catalog
@@ -6756,7 +6879,15 @@ async fn app(
                                         }
                                         KeyCode::Enter | KeyCode::Char('s') => {
                                             if let Some(cmd) = rev.into_apply_command() {
+                                                let starts_turn = matches!(
+                                                    &cmd,
+                                                    Command::ReviewApply { comments, .. }
+                                                        if !comments.is_empty()
+                                                );
                                                 let _ = commands.send(cmd).await;
+                                                if !starts_turn {
+                                                    let _ = commands.send(Command::ReviewOpen).await;
+                                                }
                                             }
                                             modal = None;
                                         }
@@ -8246,6 +8377,111 @@ async fn app(
                             transcript.set_thoughts_open(!transcript.thoughts_open);
                             continue;
                         }
+                        (KeyCode::Char('['), KeyModifiers::ALT)
+                            if sidebar.diff_dock.zone.get().is_some() =>
+                        {
+                            sidebar.diff_dock.scroll_up(4);
+                            continue;
+                        }
+                        (KeyCode::Char(']'), KeyModifiers::ALT)
+                            if sidebar.diff_dock.zone.get().is_some() =>
+                        {
+                            if let Some(dock_rect) = sidebar.diff_dock.zone.get() {
+                                let body_h = dock_rect.height.saturating_sub(2) as usize;
+                                let total = diff_dock_body_len(&sidebar.diff_dock.hunks);
+                                sidebar.diff_dock.scroll_down(4, total, body_h);
+                            }
+                            continue;
+                        }
+                        (KeyCode::Char('\\'), KeyModifiers::ALT)
+                            if sidebar.diff_dock.zone.get().is_some() =>
+                        {
+                            sidebar.diff_dock.focused = !sidebar.diff_dock.focused;
+                            pop_toast(
+                                &mut toast,
+                                if sidebar.diff_dock.focused {
+                                    "diff dock · focused (↑/↓/PgUp/PgDn scroll, Esc returns)"
+                                } else {
+                                    "diff dock · unfocused"
+                                },
+                            );
+                            continue;
+                        }
+                        // When the side-by-side diff dock holds focus, scroll keys
+                        // drive the right pane and Esc returns focus to the composer.
+                        (KeyCode::Esc, _)
+                            if sidebar.diff_dock.focused
+                                && slash_popup.is_none()
+                                && path_popup.is_none()
+                                && !input.searching() =>
+                        {
+                            sidebar.diff_dock.focused = false;
+                            continue;
+                        }
+                        (KeyCode::Up, KeyModifiers::NONE)
+                            if sidebar.diff_dock.focused
+                                && sidebar.diff_dock.zone.get().is_some()
+                                && slash_popup.is_none()
+                                && path_popup.is_none()
+                                && !input.searching() =>
+                        {
+                            sidebar.diff_dock.scroll_up(1);
+                            continue;
+                        }
+                        (KeyCode::Down, KeyModifiers::NONE)
+                            if sidebar.diff_dock.focused
+                                && sidebar.diff_dock.zone.get().is_some()
+                                && slash_popup.is_none()
+                                && path_popup.is_none()
+                                && !input.searching() =>
+                        {
+                            if let Some(dock_rect) = sidebar.diff_dock.zone.get() {
+                                let body_h = dock_rect.height.saturating_sub(2) as usize;
+                                let total = diff_dock_body_len(&sidebar.diff_dock.hunks);
+                                sidebar.diff_dock.scroll_down(1, total, body_h);
+                            }
+                            continue;
+                        }
+                        (KeyCode::PageUp, _)
+                            if sidebar.diff_dock.focused
+                                && sidebar.diff_dock.zone.get().is_some() =>
+                        {
+                            if let Some(dock_rect) = sidebar.diff_dock.zone.get() {
+                                let step = dock_rect.height.saturating_sub(3).max(1) as usize;
+                                sidebar.diff_dock.scroll_up(step);
+                            }
+                            continue;
+                        }
+                        (KeyCode::PageDown, _)
+                            if sidebar.diff_dock.focused
+                                && sidebar.diff_dock.zone.get().is_some() =>
+                        {
+                            if let Some(dock_rect) = sidebar.diff_dock.zone.get() {
+                                let body_h = dock_rect.height.saturating_sub(2) as usize;
+                                let step = body_h.saturating_sub(1).max(1);
+                                let total = diff_dock_body_len(&sidebar.diff_dock.hunks);
+                                sidebar.diff_dock.scroll_down(step, total, body_h);
+                            }
+                            continue;
+                        }
+                        (KeyCode::Home, _)
+                            if sidebar.diff_dock.focused
+                                && sidebar.diff_dock.zone.get().is_some() =>
+                        {
+                            sidebar.diff_dock.scroll = 0;
+                            continue;
+                        }
+                        (KeyCode::End, _)
+                            if sidebar.diff_dock.focused
+                                && sidebar.diff_dock.zone.get().is_some() =>
+                        {
+                            if let Some(dock_rect) = sidebar.diff_dock.zone.get() {
+                                let body_h = dock_rect.height.saturating_sub(2) as usize;
+                                let total = diff_dock_body_len(&sidebar.diff_dock.hunks);
+                                sidebar.diff_dock.scroll = total.saturating_sub(body_h);
+                            }
+                            continue;
+                        }
                         (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
                             // ctrl+v reads the system clipboard into
                             // the input; terminals that intercept
@@ -8735,6 +8971,44 @@ async fn app(
                                 } else {
                                     "plain view off — decorated view restored".into()
                                 }));
+                                continue;
+                            }
+                            // Side-by-side live `/diff` dock toggle (`/diff dock [on|off]`
+                            // or `/dock [on|off]`): splits wide terminals (>= 120 cols)
+                            // 60/40 and refreshes session hunks silently.
+                            if let Some(action) = parse_dock_toggle(text.trim()) {
+                                match action {
+                                    Ok(next) => {
+                                        let enable = next.unwrap_or(!sidebar.diff_dock.enabled);
+                                        sidebar.diff_dock.enabled = enable;
+                                        dock_user_override = Some(enable);
+                                        if !enable {
+                                            sidebar.diff_dock.focused = false;
+                                        }
+                                        let term_w = terminal.size().map(|s| s.width).unwrap_or(0);
+                                        if enable {
+                                            let _ = commands.send(Command::ReviewOpen).await;
+                                            if term_w > 0 && term_w < DIFF_DOCK_MIN_COLS {
+                                                transcript.push_separated(Line::Info(format!(
+                                                    "diff dock on — terminal is {term_w} cols; pane appears at >= {DIFF_DOCK_MIN_COLS} cols"
+                                                )));
+                                            } else {
+                                                transcript.push_separated(Line::Info(
+                                                    "diff dock on — Alt+[/] or wheel over right pane to scroll, Alt+\\ to focus"
+                                                        .into(),
+                                                ));
+                                            }
+                                        } else {
+                                            transcript.push_separated(Line::Info(
+                                                "diff dock off — single-column transcript restored"
+                                                    .into(),
+                                            ));
+                                        }
+                                    }
+                                    Err(usage) => {
+                                        transcript.push_separated(Line::Warn(usage.into()));
+                                    }
+                                }
                                 continue;
                             }
                             // TUI-12 /recap: the one-line session recap on
@@ -9277,8 +9551,9 @@ async fn app(
                             }
                                             }
                         }
-                                // /tasks and /debug flag the roster event to
-                                // open its modal instead of transcript rows
+                                // /tasks, /debug, and /hunks flag their event
+                                // to open the modal instead of silently
+                                // updating background state
                                 if modal.is_none() {
                                     match cmd.event {
                                         Some(Command::ListTasks) => {
@@ -9286,6 +9561,9 @@ async fn app(
                                         }
                                         Some(Command::DebugRoster) => {
                                             pending_modal = Some(PendingModal::Debug)
+                                        }
+                                        Some(Command::ReviewOpen) => {
+                                            pending_modal = Some(PendingModal::Review)
                                         }
                                         _ => {}
                                     }
@@ -9306,7 +9584,14 @@ async fn app(
                                     if let Command::SetAutoCompact { pct } = &evt {
                                         auto_compact = Some(*pct);
                                     }
+                                    let refresh_diff = matches!(
+                                        evt,
+                                        Command::UndoFile | Command::RestoreCheckpoint { .. }
+                                    );
                                     let _ = commands.send(evt).await;
+                                    if refresh_diff {
+                                        let _ = commands.send(Command::ReviewOpen).await;
+                                    }
                                     if is_switch {
                                         busy = true;
                                     }
@@ -10079,8 +10364,21 @@ async fn app(
                             crossterm::event::MouseEventKind::Down(
                                 crossterm::event::MouseButton::Left,
                             ) if !rail_hit => {
-                                sel = None;
-                                press = Some((mouse_evt.column, mouse_evt.row));
+                                let in_dock = sidebar.diff_dock.zone.get().is_some_and(|r| {
+                                    r.contains(ratatui::layout::Position {
+                                        x: mouse_evt.column,
+                                        y: mouse_evt.row,
+                                    })
+                                });
+                                if in_dock {
+                                    sidebar.diff_dock.focused = true;
+                                    sel = None;
+                                    press = None;
+                                } else {
+                                    sidebar.diff_dock.focused = false;
+                                    sel = None;
+                                    press = Some((mouse_evt.column, mouse_evt.row));
+                                }
                             }
                             // right click pastes the clipboard into the
                             // input
@@ -10283,10 +10581,30 @@ async fn app(
                                 }
                             }
                             crossterm::event::MouseEventKind::ScrollUp => {
-                                line_up(&mut scroll, transcript.total_rows(), view_rows);
+                                if let Some(dock_rect) = sidebar.diff_dock.zone.get()
+                                    && dock_rect.contains(ratatui::layout::Position {
+                                        x: mouse_evt.column,
+                                        y: mouse_evt.row,
+                                    })
+                                {
+                                    sidebar.diff_dock.scroll_up(WHEEL_STEP);
+                                } else {
+                                    line_up(&mut scroll, transcript.total_rows(), view_rows);
+                                }
                             }
                             crossterm::event::MouseEventKind::ScrollDown => {
-                                line_down(&mut scroll, transcript.total_rows(), view_rows);
+                                if let Some(dock_rect) = sidebar.diff_dock.zone.get()
+                                    && dock_rect.contains(ratatui::layout::Position {
+                                        x: mouse_evt.column,
+                                        y: mouse_evt.row,
+                                    })
+                                {
+                                    let body_h = dock_rect.height.saturating_sub(2) as usize;
+                                    let total = diff_dock_body_len(&sidebar.diff_dock.hunks);
+                                    sidebar.diff_dock.scroll_down(WHEEL_STEP, total, body_h);
+                                } else {
+                                    line_down(&mut scroll, transcript.total_rows(), view_rows);
+                                }
                             }
                             _ => {}
                         }
@@ -10357,13 +10675,6 @@ async fn app(
                             }
                             Event::ModelChanged { selector } => {
                                 pop_toast(&mut toast, format!("model · {selector}"));
-                            }
-                            Event::ReviewHunks { hunks } => {
-                                if !hunks.is_empty() {
-                                    modal = Some(Modal::Review(crate::review::ReviewState::new(
-                                        hunks.clone(),
-                                    )));
-                                }
                             }
                                 Event::Tasks { rows }
                                     if pending_modal == Some(PendingModal::Tasks) =>
@@ -10474,6 +10785,46 @@ async fn app(
                                 for row in rows {
                                     transcript
                                         .push_separated(Line::Report(row.clone()));
+                                }
+                            }
+                            Event::ReviewHunks { hunks } => {
+                                let churn = DiffChurn::from_hunks(hunks);
+                                meters.diff = churn;
+                                sidebar.diff_dock.set_hunks(hunks.clone());
+                                if dock_user_override.is_none() && auto_diff_dock {
+                                    sidebar.diff_dock.enabled = !hunks.is_empty();
+                                }
+                                if let Some(limit) = meters.diff_budget_lines
+                                    && churn.over_budget(Some(limit))
+                                    && !diff_budget_warned
+                                {
+                                    diff_budget_warned = true;
+                                    transcript.push_separated(Line::Warn(
+                                        diff_budget_warning_note(churn, limit),
+                                    ));
+                                }
+                                if pending_modal == Some(PendingModal::Review) {
+                                    pending_modal = None;
+                                    if hunks.is_empty() {
+                                        transcript.push_separated(Line::Info(
+                                            "review: no pending session changes to review"
+                                                .to_string(),
+                                        ));
+                                    } else {
+                                        modal = Some(Modal::Review(
+                                            crate::review::ReviewState::new(hunks.clone()),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                            }
+                            Event::SessionInfo { id } if *id != meters.session => {
+                                meters.diff = DiffChurn::default();
+                                sidebar.diff_dock.set_hunks(Vec::new());
+                                sidebar.diff_dock.focused = false;
+                                diff_budget_warned = false;
+                                if dock_user_override.is_none() {
+                                    sidebar.diff_dock.enabled = false;
                                 }
                             }
                             _ => {}
@@ -10639,6 +10990,15 @@ async fn app(
                                     }
                                 }
                             }
+                        }
+                        // Refresh live session diff hunks & diff-churn status
+                        // badge cleanly once a turn settles without starting a
+                        // queued follow-up turn.
+                        if matches!(evt, Event::TurnFinished { .. })
+                            && !busy
+                            && pending.is_none()
+                        {
+                            let _ = commands.send(Command::ReviewOpen).await;
                         }
                         if matches!(evt, Event::TurnFinished { .. })
                             && meters.mode_kind == ka_protocol::Mode::Readonly
@@ -12107,7 +12467,11 @@ fn builtin_slash_commands() -> Vec<(String, String)> {
         ),
         (
             "/diff".to_string(),
-            "session file diff (excerpt + spill pointer as a note)".to_string(),
+            "session file diff (excerpt + spill pointer; /diff dock splits)".to_string(),
+        ),
+        (
+            "/dock".to_string(),
+            "toggle side-by-side live diff dock (>= 120 cols)".to_string(),
         ),
         (
             "/receipt".to_string(),
@@ -13174,6 +13538,7 @@ pub fn slash_command(text: &str) -> Option<Slash> {
             | "/loop"
             | "/contract"
             | "/diff"
+            | "/dock"
             | "/hunks"
             | "/bisect"
             | "/race"
@@ -13840,12 +14205,48 @@ blocker > major > minor > nit, each as `file:line — issue — concrete fix`, \
             }
         }
         "/diff" => {
-            // SES-01: cumulative session diff — the excerpt rides back
-            // as a Note (with a spill:// pointer for the full diff,
-            // browsable from /spills)
+            let arg = rest.map(str::trim).unwrap_or("");
+            if arg == "dock" || arg.starts_with("dock ") {
+                let note = match parse_dock_toggle(&format!("/diff {arg}")) {
+                    Some(Ok(Some(true))) => "diff dock · enabled (requires >= 120 cols)",
+                    Some(Ok(Some(false))) => "diff dock · hidden",
+                    Some(Ok(None)) => "diff dock · toggled (requires >= 120 cols)",
+                    Some(Err(usage)) => usage,
+                    None => "usage: /diff [dock [on|off]]",
+                };
+                Some(Slash {
+                    note: Some(note.to_string()),
+                    event: None,
+                    quit: false,
+                    followup: None,
+                    modal: None,
+                })
+            } else {
+                // SES-01: cumulative session diff — the excerpt rides back
+                // as a Note (with a spill:// pointer for the full diff,
+                // browsable from /spills)
+                Some(Slash {
+                    note: Some(
+                        "diff · computing session diff (excerpt arrives as a note)".to_string(),
+                    ),
+                    event: Some(Command::SessionDiff),
+                    quit: false,
+                    followup: None,
+                    modal: None,
+                })
+            }
+        }
+        "/dock" => {
+            let note = match parse_dock_toggle(text.trim()) {
+                Some(Ok(Some(true))) => "diff dock · enabled (requires >= 120 cols)",
+                Some(Ok(Some(false))) => "diff dock · hidden",
+                Some(Ok(None)) => "diff dock · toggled (requires >= 120 cols)",
+                Some(Err(usage)) => usage,
+                None => "usage: /dock [on|off]",
+            };
             Some(Slash {
-                note: Some("diff · computing session diff (excerpt arrives as a note)".to_string()),
-                event: Some(Command::SessionDiff),
+                note: Some(note.to_string()),
+                event: None,
                 quit: false,
                 followup: None,
                 modal: None,
@@ -15049,7 +15450,78 @@ fn status_left(meters: &Meters) -> Vec<ratatui::text::Span<'static>> {
         // answers arrive as notes; the pill counts off `tan · ` notes
         push(format!("tan:{}", meters.tan), crate::palette::TOOL);
     }
+    if let Some((text, color)) = diff_badge(meters) {
+        push(text, color);
+    }
     segs
+}
+
+/// Format the `diff` status-line badge when the session has changed files
+/// (`None` when empty). Switches to `WARN` color with a `⚠` prefix when
+/// `added + removed > diff_budget_lines`.
+pub fn diff_badge(meters: &Meters) -> Option<(String, ratatui::style::Color)> {
+    let d = meters.diff;
+    if d.is_empty() {
+        return None;
+    }
+    let files = if d.files > 0 {
+        format!(" ({}f)", d.files)
+    } else {
+        String::new()
+    };
+    if d.over_budget(meters.diff_budget_lines) {
+        Some((
+            format!("⚠ Δ +{} -{}{files}", d.added, d.removed),
+            crate::palette::WARN,
+        ))
+    } else {
+        Some((
+            format!("Δ +{} -{}{files}", d.added, d.removed),
+            crate::palette::META,
+        ))
+    }
+}
+
+/// One-time transcript warning emitted when session churn crosses `[tui] diff_budget_lines`.
+fn diff_budget_warning_note(churn: DiffChurn, limit: usize) -> String {
+    format!(
+        "diff budget exceeded: +{} -{} ({} lines across {} file{}) > {limit} line threshold — review with /hunks or /diff dock",
+        churn.added,
+        churn.removed,
+        churn.total_lines(),
+        churn.files,
+        if churn.files == 1 { "" } else { "s" },
+    )
+}
+
+/// Parse `/diff dock [on|off|toggle]` or `/dock [on|off|toggle]`.
+/// Returns `None` when the command is not a dock toggle; `Some(Ok(None))` to
+/// toggle, `Some(Ok(Some(true/false)))` to set explicitly, or `Some(Err(usage))`.
+fn parse_dock_toggle(input: &str) -> Option<Result<Option<bool>, &'static str>> {
+    let trimmed = input.trim();
+    let sub = if let Some(rest) = trimmed.strip_prefix("/dock") {
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest.trim()
+    } else {
+        let rest = trimmed.strip_prefix("/diff")?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let arg = rest.trim();
+        let after_dock = arg.strip_prefix("dock")?;
+        if !after_dock.is_empty() && !after_dock.starts_with(char::is_whitespace) {
+            return None;
+        }
+        after_dock.trim()
+    };
+    match sub {
+        "" | "toggle" => Some(Ok(None)),
+        "on" => Some(Ok(Some(true))),
+        "off" => Some(Ok(Some(false))),
+        _ => Some(Err("usage: /diff dock [on|off] or /dock [on|off]")),
+    }
 }
 
 /// The pill text for the status line, `None` (invisible) while no
@@ -15136,10 +15608,10 @@ fn status_right(meters: &Meters) -> Vec<ratatui::text::Span<'static>> {
 
 /// One status-line segment id ([tui] status_line): `model`, `mode`,
 /// `session`, `effort`, `context`, `cost`, `tokens`, `cache`,
-/// `toggles`, `update`, `jobs`.
+/// `toggles`, `update`, `jobs`, `diff`.
 const STATUS_SEGMENT_IDS: &[&str] = &[
     "model", "mode", "session", "effort", "context", "cost", "tokens", "cache", "toggles",
-    "update", "jobs",
+    "update", "jobs", "diff",
 ];
 
 /// Validate a `[tui] status_line` at the surface boundary: unknown ids
@@ -15291,6 +15763,11 @@ pub fn status_segments(meters: &Meters, order: &[String]) -> Vec<ratatui::text::
             "jobs" => {
                 if let Some(pill) = job_pill(meters) {
                     push(&mut segs, pill, crate::palette::TOOL);
+                }
+            }
+            "diff" => {
+                if let Some((text, color)) = diff_badge(meters) {
+                    push(&mut segs, text, color);
                 }
             }
             _ => {}
@@ -16036,7 +16513,31 @@ fn render(
     } else {
         (chunks[2], Rect::default())
     };
-    let tx_area = pane(tx_chunk, mode);
+    let full_tx_area = pane(tx_chunk, mode);
+    sidebar.diff_dock.zone.set(None);
+    let (tx_area, divider_x, dock_area) = if sidebar.diff_dock.is_visible(full.width) {
+        // 60% transcript left, 1-column hairline divider, 40% live diff dock right.
+        let total_w = full_tx_area.width;
+        let left_w = ((u32::from(total_w) * 60) / 100) as u16;
+        let div_x = full_tx_area.x.saturating_add(left_w);
+        let right_w = total_w.saturating_sub(left_w.saturating_add(1));
+        let left_rect = Rect {
+            x: full_tx_area.x,
+            y: full_tx_area.y,
+            width: left_w,
+            height: full_tx_area.height,
+        };
+        let right_rect = Rect {
+            x: div_x.saturating_add(1),
+            y: full_tx_area.y,
+            width: right_w,
+            height: full_tx_area.height,
+        };
+        sidebar.diff_dock.zone.set(Some(right_rect));
+        (left_rect, Some(div_x), Some(right_rect))
+    } else {
+        (full_tx_area, None, None)
+    };
     let composer = pane(chunks[3], mode);
     let status = chunks[5];
     // the transcript's text sits one column in from each side of its
@@ -16299,6 +16800,22 @@ fn render(
                 )),
             );
         }
+    }
+
+    // ── side-by-side live `/diff` dock (wide terminals >= 120 cols) ──
+    if let (Some(div_x), Some(dock_rect)) = (divider_x, dock_area) {
+        let div_style = if sidebar.diff_dock.focused {
+            Style::new().fg(crate::palette::BORDER_FOCUS)
+        } else {
+            Style::new().fg(crate::palette::BORDER)
+        };
+        let buf = frame.buffer_mut();
+        for y in full_tx_area.y..full_tx_area.bottom() {
+            if let Some(cell) = buf.cell_mut((div_x, y)) {
+                cell.set_symbol("│").set_style(div_style);
+            }
+        }
+        render_diff_dock(frame, dock_rect, &sidebar.diff_dock, meters);
     }
 
     // ── composer ─────────────────────────────────────────────────────
@@ -18457,6 +18974,14 @@ pub(crate) fn help_modal_rows(width: usize) -> Vec<ratatui::text::Line<'static>>
         ("ctrl+o".into(), "expand/collapse the last tool call".into()),
         ("alt+t".into(), "fold/unfold thinking".into()),
         (
+            "alt+[ / alt+]".into(),
+            "scroll side-by-side diff dock".into(),
+        ),
+        (
+            "alt+\\".into(),
+            "focus/unfocus side-by-side diff dock".into(),
+        ),
+        (
             "ctrl+↑ / ctrl+↓".into(),
             "jump between your messages".into(),
         ),
@@ -18531,7 +19056,11 @@ pub(crate) fn help_modal_rows(width: usize) -> Vec<ratatui::text::Line<'static>>
             ("/mcp", "refresh MCP tool lists (/mcp refresh)"),
             ("/prompt", "run an MCP prompt"),
             ("/spills", "browse spilled tool output (/spills <id> jumps)"),
-            ("/diff", "session file diff (excerpt + spill pointer)"),
+            (
+                "/diff",
+                "session file diff (excerpt + spill pointer; /diff dock splits)",
+            ),
+            ("/dock", "toggle side-by-side live diff dock (>= 120 cols)"),
             (
                 "/hunks",
                 "interactive hunk-level diff review (accept/reject/comment)",
@@ -18689,6 +19218,309 @@ fn modal_close_hit(rect: ratatui::layout::Rect, x: u16, y: u16) -> bool {
         height: 1,
     };
     !rect.contains(click) || chip.contains(click)
+}
+
+/// Exact line count produced by [`build_diff_dock_body`] for scroll clamping
+/// without allocating formatted spans.
+fn diff_dock_body_len(hunks: &[ka_protocol::ReviewHunk]) -> usize {
+    if hunks.is_empty() {
+        return 4;
+    }
+    let mut distinct_files: Vec<&str> = Vec::new();
+    for h in hunks {
+        if !distinct_files.contains(&h.file.as_str()) {
+            distinct_files.push(h.file.as_str());
+        }
+    }
+    // file summary lines + 1 dotted separator rule
+    let mut total = distinct_files.len().saturating_add(1);
+    let mut prev_file: Option<&str> = None;
+    for h in hunks {
+        if prev_file != Some(h.file.as_str()) {
+            if prev_file.is_some() {
+                total = total.saturating_add(1);
+            }
+            total = total.saturating_add(1); // file banner
+            prev_file = Some(h.file.as_str());
+        }
+        total = total.saturating_add(1); // hunk header
+        total = total.saturating_add(h.lines.len());
+        total = total.saturating_add(1); // trailing blank line
+    }
+    total
+}
+
+/// Build the scrollable body lines for the side-by-side `/diff` dock:
+/// per-file churn summary (`file.rs +12 -4`) followed by colorized unified
+/// diff hunks, clipped cleanly to `inner_w` display columns.
+fn build_diff_dock_body(
+    hunks: &[ka_protocol::ReviewHunk],
+    inner_w: usize,
+) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::{Line as TuiLine, Span};
+    use unicode_width::UnicodeWidthStr;
+
+    if hunks.is_empty() {
+        let dim = Style::new().fg(crate::palette::FAINT);
+        return vec![
+            TuiLine::default(),
+            TuiLine::styled(trunc_cols("  (no session changes yet)", inner_w), dim),
+            TuiLine::styled(
+                trunc_cols("  Edits appear here live after each turn.", inner_w),
+                dim,
+            ),
+            TuiLine::styled(
+                trunc_cols("  Use /diff dock or /dock to hide.", inner_w),
+                dim,
+            ),
+        ];
+    }
+
+    // Aggregate per-file churn in first-seen order.
+    let mut file_stats: Vec<(&str, usize, usize)> = Vec::new();
+    for h in hunks {
+        let mut add = 0usize;
+        let mut rem = 0usize;
+        for line in &h.lines {
+            if line.starts_with('+') {
+                add = add.saturating_add(1);
+            } else if line.starts_with('-') {
+                rem = rem.saturating_add(1);
+            }
+        }
+        if let Some(entry) = file_stats
+            .iter_mut()
+            .find(|(f, _, _)| *f == h.file.as_str())
+        {
+            entry.1 = entry.1.saturating_add(add);
+            entry.2 = entry.2.saturating_add(rem);
+        } else {
+            file_stats.push((h.file.as_str(), add, rem));
+        }
+    }
+
+    let mut rows: Vec<TuiLine<'static>> = Vec::with_capacity(diff_dock_body_len(hunks));
+    for (file, add, rem) in &file_stats {
+        let add_txt = format!(" +{add}");
+        let rem_txt = format!(" -{rem}");
+        let counts_w = add_txt.width().saturating_add(rem_txt.width());
+        let name_budget = inner_w.saturating_sub(counts_w);
+        let name = trunc_cols(file, name_budget);
+        rows.push(TuiLine::from(vec![
+            Span::styled(name, Style::new().fg(crate::palette::FG)),
+            Span::styled(add_txt, Style::new().fg(crate::palette::OK)),
+            Span::styled(rem_txt, Style::new().fg(crate::palette::ERR)),
+        ]));
+    }
+    rows.push(TuiLine::styled(
+        "┄".repeat(inner_w),
+        Style::new().fg(crate::palette::RULE),
+    ));
+
+    let mut prev_file: Option<&str> = None;
+    for h in hunks {
+        if prev_file != Some(h.file.as_str()) {
+            if prev_file.is_some() {
+                rows.push(TuiLine::default());
+            }
+            rows.push(TuiLine::styled(
+                trunc_cols(&format!("── {}", h.file), inner_w),
+                Style::new()
+                    .fg(crate::palette::ACCENT)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            prev_file = Some(h.file.as_str());
+        }
+        rows.push(TuiLine::styled(
+            trunc_cols(&h.header, inner_w),
+            Style::new().fg(crate::palette::LINK),
+        ));
+        for raw in &h.lines {
+            let style = if raw.starts_with('+') {
+                Style::new().fg(crate::palette::OK)
+            } else if raw.starts_with('-') {
+                Style::new().fg(crate::palette::ERR)
+            } else {
+                Style::new().fg(crate::palette::INK_DIM)
+            };
+            let detabbed = if raw.contains('\t') {
+                raw.replace('\t', "    ")
+            } else {
+                raw.clone()
+            };
+            rows.push(TuiLine::styled(trunc_cols(&detabbed, inner_w), style));
+        }
+        rows.push(TuiLine::default());
+    }
+    rows
+}
+
+/// Render the side-by-side live `/diff` dock into `dock_rect`: sticky churn
+/// header, horizontal rule, scrollable file summary + colorized hunks, and a
+/// compact scrollbar rail when content exceeds the viewport.
+fn render_diff_dock(
+    frame: &mut ratatui::Frame,
+    dock_rect: ratatui::layout::Rect,
+    dock: &DiffDockState,
+    meters: &Meters,
+) {
+    use ratatui::layout::Rect;
+    use ratatui::style::{Modifier, Style};
+    use ratatui::text::{Line as TuiLine, Span};
+    use ratatui::widgets::Paragraph;
+    use unicode_width::UnicodeWidthStr;
+
+    if dock_rect.width < 4 || dock_rect.height == 0 {
+        return;
+    }
+
+    let inner_x = dock_rect.x.saturating_add(1);
+    let inner_w = dock_rect.width.saturating_sub(2) as usize;
+    let body_h = dock_rect.height.saturating_sub(2) as usize;
+    let body = build_diff_dock_body(&dock.hunks, inner_w);
+    let total = body.len();
+    let max_scroll = total.saturating_sub(body_h);
+    let offset = dock.scroll.min(max_scroll);
+
+    // Derive churn from live hunks if populated, else fall back to meters.diff.
+    let churn = if dock.hunks.is_empty() {
+        meters.diff
+    } else {
+        DiffChurn::from_hunks(&dock.hunks)
+    };
+    let over_budget = churn.over_budget(meters.diff_budget_lines);
+
+    // Row 0: sticky header (`◆ diff  +42 -11 (3f)` + scroll % / hint).
+    let mut header_spans: Vec<Span<'static>> = Vec::new();
+    let title_label = if dock.focused {
+        "◆ diff ●"
+    } else {
+        "◆ diff"
+    };
+    header_spans.push(Span::styled(
+        title_label,
+        Style::new()
+            .fg(if dock.focused {
+                crate::palette::STRONG
+            } else {
+                crate::palette::ACCENT
+            })
+            .add_modifier(Modifier::BOLD),
+    ));
+    if !churn.is_empty() {
+        let files_txt = if churn.files > 0 {
+            format!(" ({}f)", churn.files)
+        } else {
+            String::new()
+        };
+        if over_budget {
+            header_spans.push(Span::styled(
+                format!(" ⚠ +{} -{}{files_txt}", churn.added, churn.removed),
+                Style::new()
+                    .fg(crate::palette::WARN)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            header_spans.push(Span::styled(
+                format!(" +{}", churn.added),
+                Style::new().fg(crate::palette::OK),
+            ));
+            header_spans.push(Span::styled(
+                format!(" -{}", churn.removed),
+                Style::new().fg(crate::palette::ERR),
+            ));
+            if !files_txt.is_empty() {
+                header_spans.push(Span::styled(
+                    files_txt,
+                    Style::new().fg(crate::palette::FAINT),
+                ));
+            }
+        }
+    }
+    let left_w: usize = header_spans.iter().map(|s| s.content.width()).sum();
+    let right_hint = if total > body_h && body_h > 0 {
+        let pct = (offset.saturating_mul(100) / max_scroll.max(1)).min(100);
+        format!("{pct}%")
+    } else if dock.focused {
+        "Esc".to_string()
+    } else {
+        "Alt+[/]".to_string()
+    };
+    let right_w = right_hint.width();
+    if left_w.saturating_add(right_w).saturating_add(1) <= inner_w {
+        let pad = inner_w.saturating_sub(left_w.saturating_add(right_w));
+        header_spans.push(Span::raw(" ".repeat(pad)));
+        header_spans.push(Span::styled(
+            right_hint,
+            Style::new().fg(crate::palette::FAINT),
+        ));
+    }
+    frame.render_widget(
+        Paragraph::new(TuiLine::from(header_spans)),
+        Rect {
+            x: inner_x,
+            y: dock_rect.y,
+            width: inner_w as u16,
+            height: 1,
+        },
+    );
+
+    // Row 1: horizontal rule beneath header.
+    if dock_rect.height >= 2 {
+        let rule_style = if dock.focused {
+            Style::new().fg(crate::palette::BORDER_FOCUS)
+        } else {
+            Style::new().fg(crate::palette::RULE)
+        };
+        frame.render_widget(
+            Paragraph::new(TuiLine::styled("─".repeat(inner_w), rule_style)),
+            Rect {
+                x: inner_x,
+                y: dock_rect.y.saturating_add(1),
+                width: inner_w as u16,
+                height: 1,
+            },
+        );
+    }
+
+    // Rows 2..height: scrollable file summary + colorized unified hunks.
+    if body_h > 0 {
+        let end = offset.saturating_add(body_h).min(total);
+        let slice = body[offset..end].to_vec();
+        frame.render_widget(
+            Paragraph::new(slice),
+            Rect {
+                x: inner_x,
+                y: dock_rect.y.saturating_add(2),
+                width: inner_w as u16,
+                height: body_h as u16,
+            },
+        );
+
+        // Compact scrollbar rail on the rightmost column when scrollable.
+        if total > body_h {
+            let (thumb_pos, thumb_len) = rail_thumb(body_h, total, body_h, offset);
+            let rail: Vec<TuiLine> = (0..body_h)
+                .map(|i| {
+                    if (thumb_pos..thumb_pos.saturating_add(thumb_len)).contains(&i) {
+                        TuiLine::from(vec![Span::styled("┃", crate::palette::FAINT)])
+                    } else {
+                        TuiLine::from(vec![Span::styled("│", crate::palette::BORDER_QUIET_STYLE)])
+                    }
+                })
+                .collect();
+            frame.render_widget(
+                Paragraph::new(rail),
+                Rect {
+                    x: dock_rect.right().saturating_sub(1),
+                    y: dock_rect.y.saturating_add(2),
+                    width: 1,
+                    height: body_h as u16,
+                },
+            );
+        }
+    }
 }
 
 /// What an undispatched left press (released without dragging) acts
@@ -30408,5 +31240,363 @@ mod tests {
             5,
             "non-streamed block follows the global flag"
         );
+    }
+
+    fn sample_review_hunks() -> Vec<ka_protocol::ReviewHunk> {
+        vec![
+            ka_protocol::ReviewHunk {
+                file: "crates/ka-term/src/tui.rs".to_string(),
+                hunk_index: 0,
+                header: "@@ -10,3 +10,5 @@ fn demo()".to_string(),
+                lines: vec![
+                    " fn demo() {".to_string(),
+                    "-    old_call();".to_string(),
+                    "+    new_call();".to_string(),
+                    "+    extra_check();".to_string(),
+                    " }".to_string(),
+                ],
+            },
+            ka_protocol::ReviewHunk {
+                file: "crates/ka-engine/src/config.rs".to_string(),
+                hunk_index: 0,
+                header: "@@ -800,2 +800,3 @@ pub struct Tui".to_string(),
+                lines: vec![
+                    "     pub herdr: Option<bool>,".to_string(),
+                    "+    pub diff_dock: Option<bool>,".to_string(),
+                    " }".to_string(),
+                ],
+            },
+        ]
+    }
+
+    fn render_buffer_text(buf: &ratatui::buffer::Buffer) -> Vec<String> {
+        let mut rows = Vec::with_capacity(buf.area.height as usize);
+        for y in 0..buf.area.height {
+            let mut s = String::new();
+            for x in 0..buf.area.width {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            rows.push(s);
+        }
+        rows
+    }
+
+    #[test]
+    fn diff_dock_renders_side_by_side_on_wide_140x36_terminal() {
+        let hunks = sample_review_hunks();
+        let churn = DiffChurn::from_hunks(&hunks);
+        assert_eq!(
+            churn,
+            DiffChurn {
+                added: 3,
+                removed: 1,
+                files: 2
+            }
+        );
+
+        let mut transcript = Transcript::default();
+        transcript.push_separated(Line::User("Refactor demo and add diff_dock".into()));
+        transcript.push_separated(Line::Assistant("Updated `tui.rs` and `config.rs`.".into()));
+
+        let mut sidebar = SidebarState {
+            cwd: "~/ka".into(),
+            branch: Some("wt/seed-10".into()),
+            ..Default::default()
+        };
+        sidebar.diff_dock.enabled = true;
+        sidebar.diff_dock.set_hunks(hunks.clone());
+
+        let meters = Meters {
+            model: "zai/glm-5.4".into(),
+            mode: "allow".into(),
+            diff: churn,
+            diff_budget_lines: Some(400),
+            ..Default::default()
+        };
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 36)).unwrap();
+        let tx_content = std::cell::Cell::new(None::<(ratatui::layout::Rect, usize)>);
+        let tx_width = std::cell::Cell::new(0u16);
+        terminal
+            .draw(|f| {
+                super::render(
+                    f,
+                    &mut transcript,
+                    None,
+                    "",
+                    0,
+                    false,
+                    None,
+                    Instant::now(),
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &meters,
+                    &sidebar,
+                    false,
+                    true,
+                    "◆",
+                    &std::cell::Cell::new(None::<StripZones>),
+                    None,
+                    &std::cell::Cell::new(None::<TitleArrows>),
+                    &std::cell::Cell::new(None::<ratatui::layout::Rect>),
+                    &std::cell::Cell::new(None::<ratatui::layout::Rect>),
+                    &tx_content,
+                    &std::cell::Cell::new(None::<RailZone>),
+                    &tx_width,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
+
+        let dock_rect = sidebar
+            .diff_dock
+            .zone
+            .get()
+            .expect("dock zone must be published on 140x36");
+        let (tx_rect, _) = tx_content
+            .get()
+            .expect("transcript content rect must be published");
+        assert!(
+            tx_rect.right() < dock_rect.x,
+            "transcript ({tx_rect:?}) and diff dock ({dock_rect:?}) must not overlap"
+        );
+        assert!(
+            dock_rect.right() <= 140,
+            "diff dock must fit inside 140 cols: {dock_rect:?}"
+        );
+
+        let rows = render_buffer_text(terminal.backend().buffer());
+        let joined = rows.join("\n");
+        assert!(
+            joined.contains("Refactor demo"),
+            "left transcript missing: {joined}"
+        );
+        assert!(
+            joined.contains("◆ diff"),
+            "right dock header missing: {joined}"
+        );
+        assert!(
+            joined.contains("crates/ka-term/src/tui.rs"),
+            "file summary missing: {joined}"
+        );
+        assert!(
+            joined.contains("+    new_call();"),
+            "added hunk line missing: {joined}"
+        );
+        assert!(
+            joined.contains("-    old_call();"),
+            "removed hunk line missing: {joined}"
+        );
+        assert!(
+            joined.contains("Δ +3 -1 (2f)"),
+            "status-line diff badge missing: {joined}"
+        );
+
+        // Verify hairline divider cell sits cleanly between left and right panes.
+        let div_x = dock_rect.x - 1;
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(div_x, dock_rect.y)].symbol(), "│");
+
+        // Verify body length helper agrees 1:1 with actual rendered body lines.
+        let body = build_diff_dock_body(&hunks, 50);
+        assert_eq!(body.len(), diff_dock_body_len(&hunks));
+        assert_eq!(build_diff_dock_body(&[], 50).len(), diff_dock_body_len(&[]));
+    }
+
+    #[test]
+    fn diff_dock_collapses_cleanly_on_narrow_80x24_and_50x16_terminals() {
+        let hunks = sample_review_hunks();
+        for (w, h) in [(80u16, 24u16), (50u16, 16u16)] {
+            let mut transcript = Transcript::default();
+            transcript.push_separated(Line::User("Keep narrow layout intact".into()));
+            let mut sidebar = SidebarState {
+                cwd: "~/ka".into(),
+                ..Default::default()
+            };
+            sidebar.diff_dock.enabled = true;
+            sidebar.diff_dock.set_hunks(hunks.clone());
+            assert!(
+                !sidebar.diff_dock.is_visible(w),
+                "dock must stay hidden below 120 cols (width {w})"
+            );
+
+            let meters = Meters {
+                model: "zai/glm-5.4".into(),
+                mode: "allow".into(),
+                diff: DiffChurn::from_hunks(&hunks),
+                ..Default::default()
+            };
+
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            let tx_content = std::cell::Cell::new(None::<(ratatui::layout::Rect, usize)>);
+            let tx_width = std::cell::Cell::new(0u16);
+            terminal
+                .draw(|f| {
+                    super::render(
+                        f,
+                        &mut transcript,
+                        None,
+                        "",
+                        0,
+                        false,
+                        None,
+                        Instant::now(),
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &meters,
+                        &sidebar,
+                        false,
+                        true,
+                        "◆",
+                        &std::cell::Cell::new(None::<StripZones>),
+                        None,
+                        &std::cell::Cell::new(None::<TitleArrows>),
+                        &std::cell::Cell::new(None::<ratatui::layout::Rect>),
+                        &std::cell::Cell::new(None::<ratatui::layout::Rect>),
+                        &tx_content,
+                        &std::cell::Cell::new(None::<RailZone>),
+                        &tx_width,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                    )
+                })
+                .unwrap();
+
+            assert_eq!(
+                sidebar.diff_dock.zone.get(),
+                None,
+                "dock zone must be None on {w}x{h}"
+            );
+            let joined = render_buffer_text(terminal.backend().buffer()).join("\n");
+            assert!(
+                joined.contains("Keep narrow layout intact"),
+                "single-column transcript must render on {w}x{h}: {joined}"
+            );
+            assert!(
+                !joined.contains("◆ diff"),
+                "dock header must not appear on {w}x{h}: {joined}"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_budget_badge_switches_to_warning_style_when_over_budget() {
+        let mut meters = Meters {
+            model: "zai/glm-5.4".into(),
+            diff: DiffChurn {
+                added: 42,
+                removed: 11,
+                files: 3,
+            },
+            diff_budget_lines: Some(400),
+            ..Default::default()
+        };
+
+        // Under budget: normal META badge, no warning glyph.
+        let (text, color) = diff_badge(&meters).expect("badge visible when churn non-empty");
+        assert_eq!(text, "Δ +42 -11 (3f)");
+        assert_eq!(color, crate::palette::META);
+        assert!(!meters.diff.over_budget(meters.diff_budget_lines));
+
+        // Explicit [tui] status_line segment `"diff"` is valid and renders the badge.
+        assert!(status_ids_valid(&["model".into(), "diff".into(), "cost".into()]).is_ok());
+        let segs = status_segments(&meters, &["diff".into()]);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].content.as_ref(), "Δ +42 -11 (3f)");
+        assert_eq!(segs[0].style.fg, Some(crate::palette::META));
+
+        // Over budget (480 + 50 = 530 > 400): shifts to WARN color + `⚠` prefix.
+        meters.diff = DiffChurn {
+            added: 480,
+            removed: 50,
+            files: 3,
+        };
+        assert!(meters.diff.over_budget(meters.diff_budget_lines));
+        let (warn_text, warn_color) = diff_badge(&meters).expect("badge visible over budget");
+        assert_eq!(warn_text, "⚠ Δ +480 -50 (3f)");
+        assert_eq!(warn_color, crate::palette::WARN);
+
+        let warn_segs = status_segments(&meters, &["diff".into()]);
+        assert_eq!(warn_segs.len(), 1);
+        assert_eq!(warn_segs[0].content.as_ref(), "⚠ Δ +480 -50 (3f)");
+        assert_eq!(warn_segs[0].style.fg, Some(crate::palette::WARN));
+
+        // Default status_left also carries the warning-styled badge.
+        let left = status_left(&meters);
+        let diff_span = left
+            .iter()
+            .find(|s| s.content.contains("⚠ Δ +480 -50"))
+            .expect("status_left must carry over-budget diff badge");
+        assert_eq!(diff_span.style.fg, Some(crate::palette::WARN));
+
+        // One-time notice carries counts + limit.
+        let notice = diff_budget_warning_note(meters.diff, 400);
+        assert!(notice.contains("530 lines"), "{notice}");
+        assert!(notice.contains("400"), "{notice}");
+    }
+
+    #[test]
+    fn diff_dock_slash_commands_and_scroll_clamping() {
+        // Bare `/diff` keeps dispatching SessionDiff unchanged.
+        let bare = slash_command("/diff").expect("/diff parses");
+        assert!(matches!(bare.event, Some(Command::SessionDiff)));
+
+        // `/diff dock` and `/dock` parse cleanly as local dock toggles.
+        for cmd in [
+            "/diff dock",
+            "/diff dock on",
+            "/diff dock off",
+            "/dock",
+            "/dock on",
+            "/dock off",
+        ] {
+            let s = slash_command(cmd).unwrap_or_else(|| panic!("{cmd} must parse"));
+            assert!(s.event.is_none(), "{cmd} should toggle locally");
+            assert!(s.note.is_some(), "{cmd} should report a note");
+        }
+        assert_eq!(parse_dock_toggle("/diff dock"), Some(Ok(None)));
+        assert_eq!(parse_dock_toggle("/diff dock on"), Some(Ok(Some(true))));
+        assert_eq!(parse_dock_toggle("/diff dock off"), Some(Ok(Some(false))));
+        assert_eq!(parse_dock_toggle("/dock"), Some(Ok(None)));
+        assert_eq!(parse_dock_toggle("/dock on"), Some(Ok(Some(true))));
+        assert_eq!(parse_dock_toggle("/dock off"), Some(Ok(Some(false))));
+        assert_eq!(parse_dock_toggle("/diff"), None);
+        assert!(matches!(parse_dock_toggle("/dock bogus"), Some(Err(_))));
+
+        // Catalog includes `/dock`.
+        let catalog = available_slash_commands();
+        assert!(catalog.iter().any(|(c, _)| c == "/dock"));
+
+        // Dock scroll clamps cleanly.
+        let mut dock = DiffDockState::default();
+        dock.scroll_down(100, 20, 12);
+        assert_eq!(dock.scroll, 8);
+        dock.scroll_up(3);
+        assert_eq!(dock.scroll, 5);
+        dock.scroll_up(50);
+        assert_eq!(dock.scroll, 0);
     }
 }

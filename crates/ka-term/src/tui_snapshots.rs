@@ -487,6 +487,7 @@ fn live_sidebar() -> SidebarState {
         cwd: "…/projects/ka-harness".into(),
         branch: Some("main".into()),
         title: None,
+        diff_dock: DiffDockState::default(),
     }
 }
 

@@ -4069,18 +4069,10 @@ async fn handle_command(
                 let strand_guard = ctx.strand.lock();
                 collect_review_hunks(&ctx.voice, &ctx.cwd, &strand_guard)
             };
-            if hunks.is_empty() {
-                ctx.events
-                    .send(Event::Note {
-                        message: "review: no pending session changes to review".to_string(),
-                    })
-                    .await
-                    .ok();
-            } else {
-                ctx.events.send(Event::ReviewHunks { hunks }).await.ok();
-            }
+            ctx.events.send(Event::ReviewHunks { hunks }).await.ok();
             ctx.events.send(Event::Idle).await.ok();
         }
+
         Command::ReviewApply { rejected, comments } => {
             let summary = {
                 let strand_guard = ctx.strand.lock();

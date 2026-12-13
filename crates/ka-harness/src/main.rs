@@ -1431,6 +1431,8 @@ are file-edited only"
             });
         }
         "tui.herdr" => cfg.tui.herdr = Some(parse_bool(key, value)?),
+        "tui.diff_dock" => cfg.tui.diff_dock = Some(parse_bool(key, value)?),
+        "tui.diff_budget_lines" => cfg.tui.diff_budget_lines = Some(parse_value(key, value)?),
         "tools.max_parallel" => {
             cfg.tools.max_parallel = match value {
                 "unbounded" | "unlimited" | "off" => Some(0),
@@ -1768,6 +1770,12 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         }
         .to_string()),
         "tui.herdr" => Ok(cfg.tui.herdr.unwrap_or(false).to_string()),
+        "tui.diff_dock" => Ok(cfg.effective_diff_dock().to_string()),
+        "tui.diff_budget_lines" => Ok(cfg
+            .tui
+            .diff_budget_lines
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "(unset)".into())),
         "tools.max_parallel" => Ok(cfg
             .effective_max_parallel_tools()
             .map(|v| v.to_string())
