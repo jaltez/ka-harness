@@ -115,6 +115,10 @@ pub struct ClaudeEntry {
     pub unmapped_blocks: usize,
     /// A subagent transcript entry (`isSidechain: true`).
     pub sidechain: bool,
+    /// A non-message entry kept only to hold its place in the chain
+    /// (Pi `model_change`/`compaction`/… nodes other messages name as
+    /// their parent). Contributes no records.
+    pub bridge: bool,
 }
 
 /// Maximum source transcript file size (64 MiB).
@@ -252,6 +256,7 @@ pub fn parse_claude_line(line: &str) -> Result<Option<ClaudeEntry>, String> {
         mapped,
         unmapped_blocks,
         sidechain: obj.get("isSidechain").and_then(|s| s.as_bool()) == Some(true),
+        bridge: false,
     }))
 }
 
@@ -650,9 +655,11 @@ pub fn parse_codex(text: &str) -> Result<ParseOutcome, String> {
 // ---------------------------------------------------------------------------
 
 /// Parse one Pi / OMP JSONL line into a [`ClaudeEntry`] (reusing the same
-/// `id`/`parentId` tree representation). `Ok(None)` for non-message lines
-/// (`session`, `model_change`, `thinking_level_change`, `compaction`, …).
-/// `Err` for corrupt lines.
+/// `id`/`parentId` tree representation). Non-message lines (`session`,
+/// `model_change`, `thinking_level_change`, `compaction`, …) come back as
+/// empty bridge entries when they carry an `id`: later messages name them
+/// as `parentId`, so they must stay in the tree. Without an `id` the line
+/// maps to `Ok(None)`. `Err` for corrupt lines.
 pub fn parse_pi_line(line: &str) -> Result<Option<ClaudeEntry>, String> {
     let line = line.trim();
     if line.is_empty() {
@@ -664,7 +671,22 @@ pub fn parse_pi_line(line: &str) -> Result<Option<ClaudeEntry>, String> {
         .as_object()
         .ok_or_else(|| "line is not a JSON object".to_string())?;
     if obj.get("type").and_then(|t| t.as_str()) != Some("message") {
-        return Ok(None);
+        // Non-message entry: keep it as a chain bridge when it has an id,
+        // since later messages may name it as their parent.
+        let Some(id) = obj.get("id").and_then(|u| u.as_str()).map(str::to_string) else {
+            return Ok(None);
+        };
+        return Ok(Some(ClaudeEntry {
+            uuid: id,
+            parent: obj
+                .get("parentId")
+                .and_then(|p| p.as_str())
+                .map(str::to_string),
+            mapped: Vec::new(),
+            unmapped_blocks: 0,
+            sidechain: false,
+            bridge: true,
+        }));
     }
     let id = obj
         .get("id")
@@ -792,12 +814,13 @@ pub fn parse_pi_line(line: &str) -> Result<Option<ClaudeEntry>, String> {
         mapped,
         unmapped_blocks,
         sidechain: false,
+        bridge: false,
     }))
 }
 
-/// Parse a whole Pi / OMP JSONL session: corrupt and non-message lines
-/// are skipped with aggregated notes; surviving entries are ordered
-/// along the `parentId` tree chain.
+/// Parse a whole Pi / OMP JSONL session: corrupt lines are skipped with
+/// aggregated notes; non-message entries are kept as chain bridges;
+/// surviving entries are ordered along the `parentId` tree chain.
 pub fn parse_pi(text: &str) -> Result<ParseOutcome, String> {
     let mut entries = Vec::new();
     let mut skipped = 0usize;
@@ -811,7 +834,7 @@ pub fn parse_pi(text: &str) -> Result<ParseOutcome, String> {
         match parse_pi_line(line) {
             Ok(Some(entry)) => {
                 unmapped_blocks += entry.unmapped_blocks;
-                if entry.mapped.is_empty() {
+                if entry.mapped.is_empty() && !entry.bridge {
                     skipped += 1;
                 } else {
                     entries.push(entry);
@@ -952,7 +975,31 @@ fn map_opencode_message(msg: &serde_json::Value, unmapped_parts: &mut usize) -> 
             }
         }
     } else if let Some(serde_json::Value::String(s)) = msg.get("content") {
-        text.push_str(s);
+        if role == Role::Tool {
+            // A string-content tool message carries a tool result, not
+            // free text: map it to a StoredResult (keyed by the tool
+            // call id) so the Role::Tool record stays well-formed.
+            let call_id = msg
+                .get("toolCallId")
+                .or_else(|| msg.get("tool_call_id"))
+                .or_else(|| msg.get("call_id"))
+                .and_then(|i| i.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let is_error = msg
+                .get("isError")
+                .or_else(|| msg.get("is_error"))
+                .and_then(|e| e.as_bool())
+                == Some(true);
+            results.push(StoredResult {
+                call_id,
+                content: s.clone(),
+                is_error,
+                images: Vec::new(),
+            });
+        } else {
+            text.push_str(s);
+        }
     }
 
     let mut out = Vec::new();
@@ -1052,6 +1099,14 @@ pub fn parse_opencode(text: &str) -> Result<ParseOutcome, String> {
         }
     }
 
+    if mapped.is_empty() && corrupt > 0 {
+        // Nothing mapped and every line was corrupt: this is not a
+        // salvageable opencode transcript — fail rather than import an
+        // empty strand.
+        return Err(format!(
+            "opencode transcript unreadable: {corrupt} corrupt line(s), no messages mapped"
+        ));
+    }
     if corrupt > 0 {
         skipped += corrupt;
         notes.push(format!("{corrupt} corrupt line(s) skipped"));
@@ -1803,8 +1858,9 @@ mod session_import_tests {
         let records = sample_ka_records();
         let exported = export_pi(&records);
         let outcome = parse_pi(&exported).unwrap();
-        // session header line is skipped
-        assert_eq!(outcome.skipped, 1);
+        // The session header line is kept as an empty chain bridge,
+        // not skipped.
+        assert_eq!(outcome.skipped, 0);
         assert_eq!(outcome.mapped.len(), 4);
         assert_eq!(outcome.mapped[0].role, Role::User);
         assert_eq!(outcome.mapped[0].content, "list files");
@@ -1881,5 +1937,71 @@ mod session_import_tests {
             "notes: {:?}",
             outcome.notes
         );
+    }
+
+    #[test]
+    fn parse_pi_keeps_non_message_nodes_in_chain_order() {
+        // Out-of-order lines where messages hang off non-message nodes:
+        // without the bridge entries, m3/m1 detach into roots and the
+        // conversation order breaks.
+        let text = [
+            r#"{"type":"session","id":"s1","version":3}"#,
+            r#"{"type":"message","id":"m3","parentId":"m2c","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}"#,
+            r#"{"type":"model_change","id":"m2","parentId":"m1","message":{"provider":"x"}}"#,
+            r#"{"type":"message","id":"m1","parentId":"s1","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#,
+            r#"{"type":"thinking_level_change","id":"m2c","parentId":"m2","message":{"level":"high"}}"#,
+            r#"{"type":"message","id":"m4","parentId":"m3","message":{"role":"toolResult","toolCallId":"tc1","isError":false,"content":[{"type":"text","text":"ok"}]}}"#,
+        ]
+        .join("\n");
+        let outcome = parse_pi(&text).unwrap();
+        assert_eq!(outcome.skipped, 0);
+        assert_eq!(outcome.mapped.len(), 3);
+        assert_eq!(outcome.mapped[0].role, Role::User);
+        assert_eq!(outcome.mapped[0].content, "hi");
+        assert_eq!(outcome.mapped[1].role, Role::Assistant);
+        assert_eq!(outcome.mapped[1].content, "done");
+        assert_eq!(outcome.mapped[2].role, Role::Tool);
+        assert_eq!(outcome.mapped[2].results[0].call_id, "tc1");
+        assert_eq!(outcome.mapped[2].results[0].content, "ok");
+        assert!(!outcome.mapped[2].results[0].is_error);
+    }
+
+    #[test]
+    fn parse_opencode_string_tool_content_becomes_result() {
+        let doc = [
+            r#"{"role":"tool","content":"file contents","toolCallId":"call_9"}"#,
+            r#"{"role":"tool","content":"boom","call_id":"c2","isError":true}"#,
+        ]
+        .join("\n");
+        let outcome = parse_opencode(&doc).unwrap();
+        assert_eq!(outcome.mapped.len(), 2);
+        for rec in &outcome.mapped {
+            assert_eq!(rec.role, Role::Tool);
+            assert_eq!(rec.results.len(), 1);
+            assert_eq!(rec.content, "");
+            assert!(rec.calls.is_empty());
+        }
+        assert_eq!(outcome.mapped[0].results[0].call_id, "call_9");
+        assert_eq!(outcome.mapped[0].results[0].content, "file contents");
+        assert!(!outcome.mapped[0].results[0].is_error);
+        assert_eq!(outcome.mapped[1].results[0].call_id, "c2");
+        assert_eq!(outcome.mapped[1].results[0].content, "boom");
+        assert!(outcome.mapped[1].results[0].is_error);
+    }
+
+    #[test]
+    fn parse_opencode_all_corrupt_errors_instead_of_empty_strand() {
+        // A whole document that is not valid JSON falls back to JSONL
+        // parsing; when every line is corrupt there is nothing to import.
+        let doc = "{\n  \"session\": \"oc-9\",\n  \"messages\": [ broken";
+        assert!(parse_opencode(doc).is_err());
+
+        // Partial corruption is still tolerated when something mapped.
+        let mixed = [r#"{"role":"user","content":"ping"}"#, "not json at all"].join("\n");
+        let outcome = parse_opencode(&mixed).unwrap();
+        assert_eq!(outcome.mapped.len(), 1);
+        assert_eq!(outcome.mapped[0].role, Role::User);
+        assert_eq!(outcome.mapped[0].content, "ping");
+        assert_eq!(outcome.skipped, 1);
     }
 }

@@ -381,7 +381,10 @@ pub fn surface_config(cwd: &Path) -> Result<ka_engine::Config, String> {
         };
         let layer = ka_engine::Config::parse_layer(&text, &path.display().to_string())
             .map_err(|e| e.to_string())?;
-        cfg.overlay(layer);
+        // Merged layers re-validate (cross-field invariants like
+        // classifier thresholds): a broken overlay fails the surface
+        // load loudly instead of silently changing gate behavior.
+        cfg.overlay_checked(layer).map_err(|e| e.to_string())?;
     }
     Ok(cfg)
 }

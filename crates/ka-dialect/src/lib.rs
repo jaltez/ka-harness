@@ -11,6 +11,7 @@ pub mod json_repair;
 pub mod providers;
 pub mod speaker;
 mod sse;
+pub mod strict;
 pub mod wire_anthropic;
 pub mod wire_openai;
 pub mod wire_responses;

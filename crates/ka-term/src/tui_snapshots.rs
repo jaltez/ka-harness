@@ -1176,7 +1176,8 @@ fn config(toml_text: &str) -> ka_engine::Config {
     let mut cfg = ka_engine::Config::default();
     let layer =
         ka_engine::Config::parse_layer(toml_text, "snapshots").expect("the fixture config parses");
-    cfg.overlay(layer);
+    cfg.overlay_checked(layer)
+        .expect("fixture layer merges into a valid config");
     cfg
 }
 

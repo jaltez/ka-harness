@@ -182,7 +182,14 @@ async fn speak_responses(
                     "parameters": t.parameters,
                 });
                 if dialect.flags.strict_tools {
-                    tool["strict"] = json!(true);
+                    // Strict mode rejects plain JSON Schema (missing
+                    // additionalProperties:false, optional properties not
+                    // nullable) with a 400: normalize first, and skip
+                    // "strict" entirely when a schema cannot be normalized.
+                    if let Some(parameters) = crate::strict::strict_schema(&t.parameters) {
+                        tool["parameters"] = parameters;
+                        tool["strict"] = json!(true);
+                    }
                 }
                 tool
             })
@@ -198,8 +205,18 @@ async fn speak_responses(
         body["max_output_tokens"] = json!(dialect.max_output);
     }
     if let Some(schema) = &req.schema {
+        // Strict json_schema output enforces the same schema rules as
+        // strict tools (additionalProperties:false, all-required +
+        // nullable): normalize; ship the ORIGINAL schema with
+        // strict = false when normalization cannot produce a valid one.
+        let normalized = crate::strict::strict_schema(schema);
         body["text"] = json!({
-            "format": { "type": "json_schema", "name": "output", "strict": true, "schema": schema }
+            "format": {
+                "type": "json_schema",
+                "name": "output",
+                "strict": normalized.is_some(),
+                "schema": normalized.unwrap_or_else(|| schema.clone()),
+            }
         });
     }
     // same policy as the chat wire: only published levels, "off" keeps

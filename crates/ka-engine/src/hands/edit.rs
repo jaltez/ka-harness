@@ -38,7 +38,13 @@ fn normalize_edit_obj(
     allow_top_level_modes: bool,
     repairs: &mut Vec<String>,
 ) -> Map<String, Value> {
-    let mut map = obj.clone();
+    // Explicit nulls for optional args (strict mode requires every
+    // property) are dropped silently: they are absence, not a repair.
+    let mut map: Map<String, Value> = obj
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
 
     // Alias mapping (canonical key always wins if already present).
     if !map.contains_key("path") && map.get("file_path").is_some_and(Value::is_string) {
@@ -374,8 +380,65 @@ fn extract_patch_paths(patch: &str) -> Vec<String> {
     };
 
     let mut i = 0;
+    // Declared `@@ -o,len +n,len @@` counts of the hunk being scanned.
+    // While any remain, lines are hunk body and never reinterpreted as
+    // file headers — a literal `--- x` / `+++ x` pair inside a hunk must
+    // not fabricate a spurious path. Uncounted/headerless hunks keep the
+    // lenient scan below.
+    let mut hunk_counts: Option<(usize, usize)> = None;
     while i < lines.len() {
         let line = lines[i];
+        if let Some((old_left, new_left)) = hunk_counts {
+            if old_left > 0 || new_left > 0 {
+                // Codex directives stay unambiguous even mid-hunk.
+                if let Some(rest) = line
+                    .strip_prefix("*** Update File:")
+                    .or_else(|| line.strip_prefix("*** Add File:"))
+                    .or_else(|| line.strip_prefix("*** Delete File:"))
+                    .or_else(|| line.strip_prefix("*** Move to:"))
+                {
+                    push_unique(rest);
+                    i += 1;
+                    continue;
+                }
+                // A new multi-file diff section resets counted-hunk mode,
+                // exactly like parse_unified_patch — otherwise an
+                // over-counted hunk would swallow the next file's
+                // `--- a/x` / `+++ b/x` headers and hide it from the
+                // protected-path gates.
+                if line.starts_with("diff --git ") {
+                    hunk_counts = None;
+                    i += 1;
+                    continue;
+                }
+                if line == "@@" || line.starts_with("@@ ") {
+                    hunk_counts = parse_hunk_counts(line);
+                    i += 1;
+                    continue;
+                }
+                if line == "\\ No newline at end of file" {
+                    i += 1;
+                    continue;
+                }
+                if line.is_empty() {
+                    if !next_non_empty_is_unified_boundary(&lines, i + 1) {
+                        hunk_counts =
+                            Some((old_left.saturating_sub(1), new_left.saturating_sub(1)));
+                    }
+                    i += 1;
+                    continue;
+                }
+                if line.starts_with(' ') || line.starts_with('-') || line.starts_with('+') {
+                    let (old_used, new_used) = hunk_line_counts(line);
+                    hunk_counts = Some((
+                        old_left.saturating_sub(old_used),
+                        new_left.saturating_sub(new_used),
+                    ));
+                }
+                i += 1;
+                continue;
+            }
+        }
         if let Some(rest) = line
             .strip_prefix("*** Update File:")
             .or_else(|| line.strip_prefix("*** Add File:"))
@@ -394,6 +457,9 @@ fn extract_patch_paths(patch: &str) -> Vec<String> {
                 i += 2;
                 continue;
             }
+        }
+        if line == "@@" || line.starts_with("@@ ") {
+            hunk_counts = parse_hunk_counts(line);
         }
         i += 1;
     }
@@ -419,6 +485,44 @@ fn parse_hunk_header(line: &str) -> (Option<usize>, Option<String>) {
         (None, None)
     } else {
         (None, Some(rest.to_string()))
+    }
+}
+
+/// Parse the declared old/new line counts from a unified hunk header
+/// (`@@ -o[,ol] +n[,nl] @@`). `None` when either count is missing or
+/// unparseable — such headerless/broken hunks keep the lenient uncounted
+/// parse and never enter counted hunk mode.
+fn parse_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let after = line.strip_prefix("@@ -")?;
+    let close = after.find(" @@")?;
+    let mut ranges = after[..close].split(' ');
+    let old_range = ranges.next()?;
+    let new_range = ranges.next()?;
+    if ranges.next().is_some() {
+        return None;
+    }
+    let count = |range: &str| -> Option<usize> {
+        let mut parts = range.trim_start_matches('+').split(',');
+        parts.next()?.parse::<usize>().ok()?;
+        match parts.next() {
+            None => Some(1),
+            Some(len) if parts.next().is_none() => len.parse().ok(),
+            Some(_) => None,
+        }
+    };
+    Some((count(old_range)?, count(new_range)?))
+}
+
+/// Old/new line counts one classified unified hunk body line consumes:
+/// `-` lines only against old, `+` lines only against new, context lines
+/// (leading space) against both. Only valid for ' '/'-'/'+' lines.
+fn hunk_line_counts(line: &str) -> (usize, usize) {
+    if line.starts_with('-') {
+        (1, 0)
+    } else if line.starts_with('+') {
+        (0, 1)
+    } else {
+        (1, 1)
     }
 }
 
@@ -639,10 +743,95 @@ fn parse_unified_patch(lines: &[&str]) -> Result<Vec<(String, Vec<PatchHunk>)>, 
     let mut files: Vec<(String, Vec<PatchHunk>)> = Vec::new();
     let mut current_file: Option<(String, Vec<PatchHunk>)> = None;
     let mut current_hunk: Option<PatchHunk> = None;
+    // Declared `@@ -o,len +n,len @@` counts of the active hunk. While any
+    // remain, body lines are consumed against the counts and never
+    // reinterpreted as file headers; hunks without parseable counts keep
+    // the lenient uncounted parse below.
+    let mut hunk_counts: Option<(usize, usize)> = None;
 
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
+        if let Some((old_left, new_left)) = hunk_counts {
+            if old_left > 0 || new_left > 0 {
+                if line.starts_with("diff --git ") {
+                    if let Some((path, mut hunks)) = current_file.take() {
+                        push_hunk_if_nonempty(&mut hunks, &mut current_hunk);
+                        files.push((path, hunks));
+                    }
+                    hunk_counts = None;
+                    i += 1;
+                    continue;
+                }
+                if line == "@@" || line.starts_with("@@ ") {
+                    let Some((_, ref mut hunks)) = current_file else {
+                        return Err(format!(
+                            "edit: unexpected line before unified diff header: {line:?}"
+                        ));
+                    };
+                    push_hunk_if_nonempty(hunks, &mut current_hunk);
+                    let (line_hint, anchor_hint) = parse_hunk_header(line);
+                    hunk_counts = parse_hunk_counts(line);
+                    current_hunk = Some(PatchHunk {
+                        old_lines: Vec::new(),
+                        new_lines: Vec::new(),
+                        line_hint,
+                        anchor_hint,
+                        eof: false,
+                        no_trailing_newline: false,
+                    });
+                    i += 1;
+                    continue;
+                }
+                if line == "\\ No newline at end of file" {
+                    if let Some(h) = current_hunk.as_mut() {
+                        h.no_trailing_newline = true;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if line.is_empty() {
+                    if current_hunk.is_some() && !next_non_empty_is_unified_boundary(lines, i + 1) {
+                        if let Some(h) = current_hunk.as_mut() {
+                            h.old_lines.push(String::new());
+                            h.new_lines.push(String::new());
+                        }
+                        hunk_counts =
+                            Some((old_left.saturating_sub(1), new_left.saturating_sub(1)));
+                    }
+                    i += 1;
+                    continue;
+                }
+                if line.starts_with(' ') || line.starts_with('-') || line.starts_with('+') {
+                    let h = current_hunk.get_or_insert_with(|| PatchHunk {
+                        old_lines: Vec::new(),
+                        new_lines: Vec::new(),
+                        line_hint: None,
+                        anchor_hint: None,
+                        eof: false,
+                        no_trailing_newline: false,
+                    });
+                    if let Some(rest) = line.strip_prefix(' ') {
+                        h.old_lines.push(rest.to_string());
+                        h.new_lines.push(rest.to_string());
+                    } else if let Some(rest) = line.strip_prefix('-') {
+                        h.old_lines.push(rest.to_string());
+                    } else if let Some(rest) = line.strip_prefix('+') {
+                        h.new_lines.push(rest.to_string());
+                    }
+                    let (old_used, new_used) = hunk_line_counts(line);
+                    hunk_counts = Some((
+                        old_left.saturating_sub(old_used),
+                        new_left.saturating_sub(new_used),
+                    ));
+                    i += 1;
+                    continue;
+                }
+                return Err(format!(
+                    "edit: unexpected line in unified diff hunk: {line:?}"
+                ));
+            }
+        }
         if line.starts_with("diff --git ") {
             if let Some((path, mut hunks)) = current_file.take() {
                 push_hunk_if_nonempty(&mut hunks, &mut current_hunk);
@@ -657,6 +846,7 @@ fn parse_unified_patch(lines: &[&str]) -> Result<Vec<(String, Vec<PatchHunk>)>, 
                     push_hunk_if_nonempty(&mut hunks, &mut current_hunk);
                     files.push((path, hunks));
                 }
+                hunk_counts = None;
                 if old_raw == "/dev/null" {
                     return Err(
                         "edit: unified diff file creation (`--- /dev/null`) is not supported by edit (use the write tool)"
@@ -701,6 +891,7 @@ fn parse_unified_patch(lines: &[&str]) -> Result<Vec<(String, Vec<PatchHunk>)>, 
         if line == "@@" || line.starts_with("@@ ") {
             push_hunk_if_nonempty(hunks, &mut current_hunk);
             let (line_hint, anchor_hint) = parse_hunk_header(line);
+            hunk_counts = parse_hunk_counts(line);
             current_hunk = Some(PatchHunk {
                 old_lines: Vec::new(),
                 new_lines: Vec::new(),
@@ -1303,7 +1494,20 @@ impl EditHand {
                                     "old": { "type": "string" },
                                     "new": { "type": "string" },
                                     "replace_all": { "type": "boolean" },
-                                    "ops": { "type": "array" }
+                                    "ops": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "op": { "type": "string", "enum": ["replace", "insert_after", "delete"] },
+                                                "start": { "type": "string" },
+                                                "end": { "type": "string" },
+                                                "after": { "type": "string" },
+                                                "content": { "type": "string" }
+                                            },
+                                            "required": ["op"]
+                                        }
+                                    }
                                 },
                                 "required": ["path"]
                             }
@@ -1933,5 +2137,105 @@ mod tests {
         assert!(err.content.contains("write tool"), "{}", err.content);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn literal_header_lines_inside_hunk_stay_one_file() {
+        // Removing `-- foo` then adding `++ foo` produces hunk-body lines
+        // `--- foo` / `+++ foo`; hunk counts must keep them from being
+        // reinterpreted as a second file header.
+        let patch = "\
+--- notes.md
++++ notes.md
+@@ -1,4 +1,4 @@
+ intro
+--- foo
++++ foo
+ outro
+ tail
+--- other.md
++++ other.md
+@@ -1 +1 @@
+-hi
++bye
+";
+        let args = json!({ "patch": patch });
+        assert_eq!(target_paths(&args), vec!["notes.md", "other.md"]);
+
+        let specs = parse_patch_specs(patch).expect("literal ---/+++ inside hunks parses");
+        assert_eq!(specs.len(), 2, "exactly the two real files, no phantom");
+        assert_eq!(specs[0].path, "notes.md");
+        assert_eq!(specs[1].path, "other.md");
+        let FileEditMode::Patch { hunks } = &specs[0].mode else {
+            panic!("expected patch mode");
+        };
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].old_lines, vec!["intro", "-- foo", "outro", "tail"]);
+        assert_eq!(hunks[0].new_lines, vec!["intro", "++ foo", "outro", "tail"]);
+        let FileEditMode::Patch { hunks } = &specs[1].mode else {
+            panic!("expected patch mode");
+        };
+        assert_eq!(hunks[0].old_lines, vec!["hi"]);
+        assert_eq!(hunks[0].new_lines, vec!["bye"]);
+    }
+
+    #[test]
+    fn over_counted_hunk_then_diff_git_reports_both_files() {
+        // An over-counted first hunk must not swallow the next file's
+        // headers once `diff --git` starts a new section — the gate
+        // parser (extract_patch_paths via target_paths) must agree with
+        // the executor parser (parse_patch_specs).
+        let patch = "\
+diff --git a/one.txt b/one.txt
+--- a/one.txt
++++ b/one.txt
+@@ -1,5 +1,5 @@
+-alpha
++ALPHA
+diff --git a/.git/hooks/pre-commit b/.git/hooks/pre-commit
+--- a/.git/hooks/pre-commit
++++ b/.git/hooks/pre-commit
+@@ -1 +1 @@
+-echo old
++echo new
+";
+        let args = json!({ "patch": patch });
+        assert_eq!(
+            target_paths(&args),
+            vec!["one.txt", ".git/hooks/pre-commit"],
+            "both files must reach the protected-path gate"
+        );
+        let specs = parse_patch_specs(patch).expect("parses");
+        let spec_paths: Vec<&str> = specs.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(spec_paths, vec!["one.txt", ".git/hooks/pre-commit"]);
+        assert_eq!(
+            target_paths(&args),
+            spec_paths,
+            "gate and executor must agree"
+        );
+    }
+
+    #[test]
+    fn explicit_null_optional_args_do_not_log_repairs() {
+        // Strict mode makes every property required; models satisfy that
+        // by sending explicit nulls for optional args. Nulls are absence,
+        // not a repair — no x.ka.tool_repair entry may be produced.
+        let args = json!({
+            "path": "f.txt",
+            "ops": [{ "op": "replace", "start": "1:h", "content": "x" }],
+            "old": null,
+            "new": null,
+            "replace_all": null,
+            "edits": null,
+            "patch": null
+        });
+        let (norm, repairs) = normalize_edit_args(&args);
+        assert!(
+            repairs.is_empty(),
+            "null optionals must be silent: {repairs:?}"
+        );
+        assert!(norm.get("ops").is_some(), "real args survive");
+        assert!(norm.get("old").is_none());
+        assert!(norm.get("patch").is_none());
     }
 }

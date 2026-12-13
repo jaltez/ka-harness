@@ -120,7 +120,14 @@ async fn speak_openai(
                     "parameters": t.parameters,
                 });
                 if dialect.flags.strict_tools {
-                    function["strict"] = json!(true);
+                    // Strict mode rejects plain JSON Schema (missing
+                    // additionalProperties:false, optional properties not
+                    // nullable) with a 400: normalize first, and skip
+                    // "strict" entirely when a schema cannot be normalized.
+                    if let Some(parameters) = crate::strict::strict_schema(&t.parameters) {
+                        function["parameters"] = parameters;
+                        function["strict"] = json!(true);
+                    }
                 }
                 json!({
                     "type": "function",
@@ -132,9 +139,18 @@ async fn speak_openai(
     }
 
     if let Some(schema) = &req.schema {
+        // Strict json_schema output enforces the same schema rules as
+        // strict tools (additionalProperties:false, all-required +
+        // nullable): normalize; ship the ORIGINAL schema with
+        // strict = false when normalization cannot produce a valid one.
+        let normalized = crate::strict::strict_schema(schema);
         body["response_format"] = json!({
             "type": "json_schema",
-            "json_schema": { "name": "output", "strict": true, "schema": schema },
+            "json_schema": {
+                "name": "output",
+                "strict": normalized.is_some(),
+                "schema": normalized.unwrap_or_else(|| schema.clone()),
+            },
         });
     }
     // vision gate: images on the wire require an image-input dialect

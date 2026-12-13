@@ -7,12 +7,13 @@
 
 use std::collections::HashSet;
 use std::io::IsTerminal;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use ka_protocol::Event;
 use ka_strand::presence::{
-    LivePresence, LiveSession, LiveState, live_dir, now_ms, prune_stale_entries, sort_sessions,
+    LivePresence, LiveSession, LiveState, live_dir, marker_path, now_ms, prune_stale_entries,
+    remove_live_session, sort_sessions,
 };
 use ka_term::board::{BoardAction, run_board_tui};
 
@@ -197,11 +198,24 @@ pub fn current_git_branch(cwd: &Path) -> Option<String> {
 /// Tracks a running session's live marker across engine `Event` transitions
 /// and cleans it up on drop.
 pub struct PresenceTracker {
+    dir: PathBuf,
     guard: LivePresence,
 }
 
 impl PresenceTracker {
     pub fn start(
+        strand_id: String,
+        cwd: &Path,
+        title: String,
+        model: String,
+        serve_url: Option<String>,
+    ) -> Self {
+        Self::start_in(live_dir(), strand_id, cwd, title, model, serve_url)
+    }
+
+    /// `start` against an explicit live directory (tests).
+    fn start_in(
+        dir: PathBuf,
         strand_id: String,
         cwd: &Path,
         title: String,
@@ -223,13 +237,43 @@ impl PresenceTracker {
             updated_ms: now_ms(),
         };
         Self {
-            guard: LivePresence::start(live_dir(), session),
+            dir: dir.clone(),
+            guard: LivePresence::start(dir, session),
         }
     }
 
     /// Update the live marker from an engine `Event`.
     pub fn on_event(&mut self, event: &Event) {
         match event {
+            Event::SessionInfo { id } => {
+                // Runners bootstrap the marker as `pid-<pid>` before the
+                // strand exists; the engine announces the real strand id
+                // here. Migrate atomically: write the marker under the real
+                // id first (keeping pid/state/turns/cost), then drop the
+                // placeholder, so `ka board` never sees a dead id nor a
+                // gap where the session vanished.
+                let placeholder = self.guard.session().strand_id.clone();
+                if id.is_empty() || *id == placeholder {
+                    return;
+                }
+                self.guard.update(|s| s.strand_id = id.clone());
+                // Two distinct ids can sanitize to the same marker file
+                // name; removing the placeholder then would delete the
+                // marker we just rewrote for the real id.
+                if marker_path(&self.dir, id) != marker_path(&self.dir, &placeholder) {
+                    remove_live_session(&self.dir, &placeholder);
+                }
+            }
+            Event::Title { title } => {
+                // Absent titles deserialize empty; keep the current label.
+                if title.is_empty() {
+                    return;
+                }
+                self.guard.update(|s| s.title = title.clone());
+            }
+            Event::ModelChanged { selector } => {
+                self.guard.update(|s| s.model = selector.clone());
+            }
             Event::TurnStarted { .. } => {
                 self.guard.update(|s| {
                     s.state = LiveState::Working;
@@ -392,6 +436,138 @@ mod tests {
         assert!(table_out.contains("▸ WORKING"));
         assert!(table_out.contains("worktree-a@feat/auth"));
         assert!(table_out.contains("PROTECTED — .git/hooks/pre-commit"));
+        Ok(())
+    }
+
+    #[test]
+    fn session_info_migrates_marker_to_real_strand_and_updates_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ka_protocol::ContextMeter;
+
+        let dir = temp_live_dir("migrate")?;
+        let placeholder = format!("pid-{}", std::process::id());
+        let mut tracker = PresenceTracker::start_in(
+            dir.clone(),
+            placeholder.clone(),
+            Path::new("/repo/worktree-a"),
+            "interactive".to_string(),
+            "zai/glm-5.4".to_string(),
+            None,
+        );
+
+        // synthetic runner stream: turn in flight when identity lands —
+        // migration must keep the state it already recorded
+        tracker.on_event(&Event::TurnStarted {
+            context: ContextMeter {
+                used: 1,
+                window: 100,
+            },
+        });
+        tracker.on_event(&Event::SessionInfo {
+            id: "s-live-1".to_string(),
+        });
+        tracker.on_event(&Event::Title {
+            title: "fix board wiring".to_string(),
+        });
+        tracker.on_event(&Event::ModelChanged {
+            selector: "zai/glm-5.4-turbo".to_string(),
+        });
+
+        // what `ka board` reads: exactly one live row, under the real id,
+        // with the announced title/model and the working state preserved
+        let rows = prune_stale_entries(&dir)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].strand_id, "s-live-1");
+        assert_eq!(rows[0].title, "fix board wiring");
+        assert_eq!(rows[0].model, "zai/glm-5.4-turbo");
+        assert_eq!(rows[0].state, LiveState::Working);
+        // no residue from the bootstrap placeholder
+        assert!(!marker_path(&dir, &placeholder).exists());
+
+        // cleanup on drop targets the migrated marker only
+        drop(tracker);
+        assert!(!marker_path(&dir, "s-live-1").exists());
+        assert!(!marker_path(&dir, &placeholder).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn session_info_keeps_marker_when_ids_collide_after_sanitizing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_live_dir("migrate-collision")?;
+        // "pid-42?" sanitizes to the same marker file stem as "pid-42":
+        // migration must not delete the marker it just rewrote.
+        let placeholder = "pid-42".to_string();
+        let real_id = "pid-42?".to_string();
+        assert_eq!(
+            marker_path(&dir, &real_id),
+            marker_path(&dir, &placeholder),
+            "ids must collide after sanitizing for this test to be meaningful"
+        );
+        let mut tracker = PresenceTracker::start_in(
+            dir.clone(),
+            placeholder,
+            Path::new("/repo"),
+            "interactive".to_string(),
+            "zai/glm-5.4".to_string(),
+            None,
+        );
+
+        tracker.on_event(&Event::SessionInfo {
+            id: real_id.clone(),
+        });
+
+        let rows = prune_stale_entries(&dir)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].strand_id, real_id);
+        assert!(
+            marker_path(&dir, &real_id).exists(),
+            "migrated marker must survive a sanitized-id collision"
+        );
+
+        // cleanup on drop targets the single colliding marker only
+        drop(tracker);
+        assert!(!marker_path(&dir, &real_id).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn session_info_ignores_empty_and_current_ids() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_live_dir("migrate-noop")?;
+        let placeholder = format!("pid-{}", std::process::id());
+        let mut tracker = PresenceTracker::start_in(
+            dir.clone(),
+            placeholder.clone(),
+            Path::new("/repo"),
+            "interactive".to_string(),
+            "zai/glm-5.4".to_string(),
+            None,
+        );
+
+        // empty ids (older engines) and echoes of the current id are no-ops
+        tracker.on_event(&Event::SessionInfo { id: String::new() });
+        tracker.on_event(&Event::SessionInfo {
+            id: placeholder.clone(),
+        });
+        let rows = prune_stale_entries(&dir)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].strand_id, placeholder);
+
+        // absent titles deserialize empty and must not blank the label
+        tracker.on_event(&Event::Title {
+            title: String::new(),
+        });
+        tracker.on_event(&Event::Title {
+            title: "real title".to_string(),
+        });
+        let loaded = read_live_session(&marker_path(&dir, &placeholder))?;
+        assert_eq!(loaded.title, "real title");
+
+        drop(tracker);
+        assert!(!marker_path(&dir, &placeholder).exists());
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

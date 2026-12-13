@@ -283,13 +283,17 @@ pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeRece
                     .and_then(|v| v.as_str())
                     .unwrap_or("verify")
                     .to_string();
+                // Producer (`VerifyTracker::verify_run_record`) writes `ok`;
+                // `passed`/`exit_code` are legacy fallbacks for older strands.
                 let passed = data
-                    .get("passed")
+                    .get("ok")
                     .and_then(|v| v.as_bool())
                     .or_else(|| {
-                        data.get("exit_code")
-                            .and_then(|v| v.as_i64())
-                            .map(|code| code == 0)
+                        data.get("passed").and_then(|v| v.as_bool()).or_else(|| {
+                            data.get("exit_code")
+                                .and_then(|v| v.as_i64())
+                                .map(|code| code == 0)
+                        })
                     })
                     .unwrap_or(false);
                 if !passed {
@@ -696,7 +700,7 @@ mod tests {
             Record::Custom {
                 id: RecordId("r7".to_string()),
                 ns: "x.ka.verify_run".to_string(),
-                data: serde_json::json!({"command": "cargo clippy", "passed": true}),
+                data: serde_json::json!({"command": "cargo clippy", "ok": true}),
             },
             Record::Usage {
                 id: RecordId("r8".to_string()),
@@ -775,5 +779,94 @@ mod tests {
         assert_eq!(parsed["strand_id"], "strand-receipt-01");
         assert_eq!(parsed["usage"]["turns"], 1);
         Ok(())
+    }
+
+    #[test]
+    fn verify_run_falls_back_to_legacy_passed_and_exit_code_fields() {
+        let custom = |data: serde_json::Value| Record::Custom {
+            id: RecordId("rv".to_string()),
+            ns: "x.ka.verify_run".to_string(),
+            data,
+        };
+
+        let legacy_passed = build_receipt(
+            &[custom(
+                serde_json::json!({"command": "make test", "passed": true}),
+            )],
+            &GitDiffStats::default(),
+        );
+        assert!(legacy_passed.verifications[0].passed);
+        assert_eq!(legacy_passed.retries_and_errors, 0);
+
+        let legacy_exit_ok = build_receipt(
+            &[custom(
+                serde_json::json!({"command": "make test", "exit_code": 0}),
+            )],
+            &GitDiffStats::default(),
+        );
+        assert!(legacy_exit_ok.verifications[0].passed);
+
+        let legacy_exit_fail = build_receipt(
+            &[custom(
+                serde_json::json!({"command": "make test", "exit_code": 2}),
+            )],
+            &GitDiffStats::default(),
+        );
+        assert!(!legacy_exit_fail.verifications[0].passed);
+        assert_eq!(legacy_exit_fail.retries_and_errors, 1);
+
+        // No status field at all: fail closed as FAILED.
+        let unknown = build_receipt(
+            &[custom(serde_json::json!({"command": "make test"}))],
+            &GitDiffStats::default(),
+        );
+        assert!(!unknown.verifications[0].passed);
+        assert_eq!(unknown.retries_and_errors, 1);
+    }
+
+    /// Producer/consumer pinning: the receipt must consume real
+    /// `VerifyTracker::verify_run_record` output (which writes `ok`), not
+    /// only hand-synthesized records.
+    #[test]
+    fn engine_verify_run_record_reads_as_pass_and_fail() {
+        let mut tracker = ka_engine::verify::VerifyTracker::default();
+        tracker.record_mutation();
+        let pass_ev = tracker.record_verify(
+            "cargo test -p ka-harness",
+            true,
+            1_765_000_000_000,
+            "test result: ok. 18 passed; 0 failed",
+        );
+        let pass_record = tracker.verify_run_record(&pass_ev);
+        let fail_ev = tracker.record_verify(
+            "cargo test -p ka-harness",
+            false,
+            1_765_000_100_000,
+            "test result: FAILED. 1 of 18 failed",
+        );
+        let fail_record = tracker.verify_run_record(&fail_ev);
+
+        // The producer must keep writing the namespace the consumer matches.
+        let Record::Custom { ns, .. } = &pass_record else {
+            panic!("verify_run_record must produce a Custom record");
+        };
+        assert_eq!(ns, "x.ka.verify_run");
+
+        let passing = build_receipt(&[pass_record], &GitDiffStats::default());
+        assert_eq!(passing.verifications.len(), 1);
+        let entry = &passing.verifications[0];
+        assert_eq!(entry.command, "cargo test -p ka-harness");
+        assert_eq!(entry.source, "verify_run");
+        assert!(entry.passed, "producer `ok: true` must read as PASS");
+        assert!(entry.fresh_after_last_edit);
+        assert_eq!(passing.retries_and_errors, 0);
+
+        let failing = build_receipt(&[fail_record], &GitDiffStats::default());
+        assert_eq!(failing.verifications.len(), 1);
+        assert!(
+            !failing.verifications[0].passed,
+            "producer `ok: false` must read as FAIL"
+        );
+        assert_eq!(failing.retries_and_errors, 1);
     }
 }

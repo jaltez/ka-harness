@@ -3450,3 +3450,676 @@ fn bash_output_filter_contract() {
             .is_none()
     );
 }
+
+// ------------------------------------------------- WAL crash → restore (F1/F28)
+
+/// Resets the strand data-dir override and removes the temp tree on
+/// drop, so a failing assertion cannot leak global strand state into
+/// sibling tests of this binary.
+struct StrandDataDir(std::path::PathBuf);
+
+impl Drop for StrandDataDir {
+    fn drop(&mut self) {
+        ka_strand::set_data_dir_override(None);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A speaker whose stream never finishes: the turn parks mid-flight
+/// with the user record already on disk — standing in for a process
+/// killed mid-turn (no test hand hangs mid-tool deterministically).
+struct ParkedStream;
+
+impl Speaker for ParkedStream {
+    fn speak<'a>(
+        &'a self,
+        _req: SpeakRequest,
+        _out: tokio::sync::mpsc::Sender<StreamEvent>,
+    ) -> SpeakFuture<'a> {
+        Box::pin(async move { std::future::pending::<()>().await })
+    }
+}
+
+/// A speaker that counts every model round — the restore replay meter.
+struct CountingRounds(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Speaker for CountingRounds {
+    fn speak<'a>(
+        &'a self,
+        _req: SpeakRequest,
+        out: tokio::sync::mpsc::Sender<StreamEvent>,
+    ) -> SpeakFuture<'a> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            out.send(StreamEvent::Text("replayed".into())).await.ok();
+            out.send(StreamEvent::Finished {
+                stop: ka_protocol::Stop::Done,
+                usage: ka_protocol::Usage::default(),
+            })
+            .await
+            .ok();
+        })
+    }
+}
+
+/// Documented crash-recovery contract (README "Crash-safe two-phase
+/// tool WAL"), driven end to end through the real engine: a real
+/// dispatch turn persists its user prompt BEFORE the turn streams, so
+/// a crash mid-turn leaves a resumable strand; restoring a strand with
+/// a dangling NON-idempotent intent poses the confirmation Ask and
+/// warns about the interrupted tool; an unattended restore — the
+/// consumer aborts instead of answering, as a headless surface going
+/// away does — refuses the replay and leaves the WAL intent and the
+/// pending prompt exactly as the next interactive restore needs them.
+/// (The interactive confirm/pause choices are pinned at lib-test level
+/// by `crash_mid_tool_persists_user_prompt_and_restore_replays_on_confirmation`
+/// and `restore_after_non_idempotent_crash_pauses_warns_and_heals_on_ack`.)
+#[tokio::test]
+async fn wal_crash_restore_refuses_unattended_and_leaves_the_wal_dirty() {
+    let base = std::env::temp_dir().join(format!("ka-contract-wal-{}", std::process::id()));
+    std::fs::create_dir_all(base.join("work")).unwrap();
+    ka_strand::set_data_dir_override(Some(base.join("data")));
+    let _guard = StrandDataDir(base.clone());
+    let dir = base.join("work");
+    let mk_cfg = || ka_engine::Config {
+        cwd: Some(dir.display().to_string()),
+        model: Some("test/m".into()),
+        ..ka_engine::Config::default()
+    };
+
+    // The crash: the turn parks mid-stream with the user record already
+    // persisted — persist-before-tools is the contract (the strand is
+    // resumable while the turn is still running).
+    let prompt = "migrate the config schema";
+    let crashed = ka_engine::spawn_with_speaker(
+        mk_cfg(),
+        test_catalog(),
+        ka_engine::StrandChoice::New,
+        ka_dialect::Wire::OpenaiChat,
+        std::sync::Arc::new(ParkedStream),
+    );
+    crashed
+        .commands
+        .send(Command::Prompt {
+            allowed_tools: None,
+            model: None,
+            text: prompt.to_string(),
+            schema: None,
+            images: Vec::new(),
+            skills: Vec::new(),
+        })
+        .await
+        .unwrap();
+    // appends go through write+fsync, so a fresh reader observes them
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let path = loop {
+        let mut found = None;
+        if let Ok(Some(summary)) = ka_strand::latest(&dir) {
+            if let Ok(opened) = ka_strand::StrandFile::open(&summary.path) {
+                if opened.pending_user_prompt().as_deref() == Some(prompt) {
+                    found = Some(summary.path);
+                }
+            }
+        }
+        if let Some(path) = found {
+            break path;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "user record never reached the strand"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    drop(crashed);
+
+    // The dangling non-idempotent intent rides the same WAL API the
+    // executor uses (`run_admitted_call` → `record_tool_started`),
+    // leaving the strand exactly as a killed process leaves it.
+    let mut strand = ka_strand::StrandFile::open(&path).unwrap();
+    strand
+        .record_tool_started("bash-crash", "bash", "rm -rf target/tmp", false)
+        .unwrap();
+    drop(strand);
+
+    // Restore, unattended: the confirmation Ask arrives with a warning
+    // naming the interrupted tool, no model round runs, and aborting
+    // instead of answering refuses the replay while keeping the WAL
+    // dirty for the next interactive restore.
+    let rounds = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut handle = ka_engine::spawn_with_speaker(
+        mk_cfg(),
+        test_catalog(),
+        ka_engine::StrandChoice::Restore(path.clone()),
+        ka_dialect::Wire::OpenaiChat,
+        std::sync::Arc::new(CountingRounds(rounds.clone())),
+    );
+    let mut seen = Vec::new();
+    loop {
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(5), handle.events.recv())
+            .await
+            .expect("timed out waiting for the restore ask")
+            .expect("restore engine closed early");
+        let ask_arrived = matches!(&ev, Event::Ask { .. });
+        seen.push(ev);
+        if ask_arrived {
+            break;
+        }
+    }
+    assert_eq!(
+        rounds.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "restore must not replay before confirmation"
+    );
+    let notes: Vec<String> = seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::Note { message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("bash") && n.contains("bash-crash")),
+        "the warning must name the interrupted non-idempotent tool: {notes:?}"
+    );
+    // unattended: the consumer goes away instead of answering
+    handle.commands.send(Command::Abort).await.unwrap();
+    loop {
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(5), handle.events.recv())
+            .await
+            .expect("timed out waiting for idle")
+            .expect("restore engine closed early");
+        if let Event::Idle = ev {
+            break;
+        }
+    }
+    assert_eq!(
+        rounds.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "unattended restore must not replay the dangling turn"
+    );
+
+    let reopened = ka_strand::StrandFile::open(&path).unwrap();
+    let dangling = reopened.unfinished_tool_intents();
+    assert_eq!(
+        dangling.len(),
+        1,
+        "unattended restore must leave the WAL dirty for the next interactive restore: {dangling:?}"
+    );
+    assert!(!dangling[0].idempotent);
+    // the interrupted turn is not lost: the user record (persisted
+    // before the turn streamed) stays in the strand, and attach closed
+    // the dangling tail with the synthesized interruption marker
+    // instead of re-running it
+    assert!(
+        reopened.records().iter().any(|r| matches!(r,
+            ka_strand::Record::Message { role: ka_strand::Role::User, content, .. }
+                if content == prompt
+        )),
+        "the user record must survive the unattended restore"
+    );
+    assert!(
+        reopened.records().iter().any(|r| matches!(r,
+            ka_strand::Record::Message { role: ka_strand::Role::Assistant, content, .. }
+                if content == "(turn interrupted)"
+        )),
+        "attach must synthesize the interruption marker without replaying"
+    );
+}
+
+// --------------------------------------------- strict_tools over the real catalog (F11/F28)
+
+const CHAT_SSE: &str = r#"
+data: {"choices":[{"delta":{"role":"assistant","content":"ok"}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}
+
+data: [DONE]
+
+"#;
+
+const RESPONSES_SSE: &str = r#"
+data: {"type":"response.created","response":{"id":"resp_1"}}
+
+data: {"type":"response.output_item.added","item":{"type":"message","id":"msg_1"}}
+
+data: {"type":"response.output_text.delta","delta":"ok"}
+
+data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}
+
+"#;
+
+/// One canned SSE response served on a loopback listener; captures the
+/// raw request the wire POSTs. Stray connections (host port probers)
+/// are answered `404` and skipped — same fixture discipline as
+/// ka-dialect's wire suites.
+async fn serve_sse_capture(
+    response: &'static str,
+) -> (
+    std::net::SocketAddr,
+    Arc<parking_lot::Mutex<Option<String>>>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured: Arc<parking_lot::Mutex<Option<String>>> = Arc::new(parking_lot::Mutex::new(None));
+    let cap = captured.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                let read =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), sock.read(&mut tmp))
+                        .await;
+                let Ok(Ok(n)) = read else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if sse_request_complete(&buf) {
+                    break;
+                }
+            }
+            if !buf.starts_with(b"POST ") {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+                continue;
+            }
+            *cap.lock() = Some(String::from_utf8_lossy(&buf).into_owned());
+            let http = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{response}"
+            );
+            let _ = sock.write_all(http.as_bytes()).await;
+            let _ = sock.shutdown().await;
+            return;
+        }
+    });
+    (addr, captured)
+}
+
+/// Complete HTTP request detection for the capture fixture.
+fn sse_request_complete(buf: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(buf) else {
+        return false;
+    };
+    let Some(pos) = s.find("\r\n\r\n") else {
+        return false;
+    };
+    let lower = s.to_ascii_lowercase();
+    if let Some(cl) = lower
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        return buf.len() >= pos + 4 + cl;
+    }
+    if lower.lines().any(|l| l.starts_with("transfer-encoding:")) {
+        return s.ends_with("0\r\n\r\n");
+    }
+    true
+}
+
+/// Drain the wire's stream events for one request.
+async fn collect_stream(speaker: &dyn Speaker, req: SpeakRequest) -> Vec<StreamEvent> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+    speaker.speak(req, tx).await;
+    let mut out = Vec::new();
+    while let Ok(evt) = rx.try_recv() {
+        out.push(evt);
+    }
+    out
+}
+
+/// The real tool specs a default voice sends: the built-in registry
+/// minus the `context` hand (hidden unless `[context] model_edit`),
+/// with the edit hand swapped for its dialect variant — exactly the
+/// production `Voice::specs` build over the real hands.
+fn real_voice_tool_specs(
+    tool_dialect: ka_dialect::ToolDialect,
+) -> Vec<ka_dialect::speaker::ToolSpec> {
+    let registry = hands::registry_with_pathfinder(
+        Arc::new(parking_lot::RwLock::new(
+            hands::pathfinder::PathfinderSource::default(),
+        )),
+        ka_engine::hands::todo::slot(),
+        hands::Tables::new(),
+    );
+    registry
+        .iter()
+        .filter(|h| h.def().name != "context")
+        .map(|h| {
+            let base = h.def();
+            let def = if base.name == "edit" && tool_dialect != ka_dialect::ToolDialect::Native {
+                ka_engine::hands::edit::EditHand::def_for_dialect(tool_dialect)
+            } else {
+                base
+            };
+            ka_dialect::speaker::ToolSpec {
+                name: def.name,
+                description: def.description,
+                parameters: def.parameters,
+            }
+        })
+        .collect()
+}
+
+/// Recursively assert OpenAI strict-mode validity against the ORIGINAL
+/// (pre-normalization) schema: every object schema has
+/// `additionalProperties: false`, `required` covers every property,
+/// and every property that was optional in the original is nullable.
+fn assert_strict_valid(schema: &serde_json::Value, original: &serde_json::Value, where_: &str) {
+    let props = schema.get("properties");
+    let is_object =
+        schema.get("type").and_then(|v| v.as_str()) == Some("object") || props.is_some();
+    if is_object {
+        assert_eq!(
+            schema.get("additionalProperties"),
+            Some(&serde_json::json!(false)),
+            "{where_}: object missing additionalProperties:false"
+        );
+        let props = props.and_then(|v| v.as_object()).expect("properties");
+        let required = schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .expect("required array");
+        let orig_required: Vec<&str> = original
+            .get("required")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|r| r.as_str()).collect())
+            .unwrap_or_default();
+        for (name, def) in props {
+            assert!(
+                required.iter().any(|r| r.as_str() == Some(name.as_str())),
+                "{where_}: property {name} not in required"
+            );
+            let was_optional = !orig_required.contains(&name.as_str());
+            let nullable = match def.get("type") {
+                Some(serde_json::Value::String(t)) => t == "null",
+                Some(serde_json::Value::Array(types)) => {
+                    types.iter().any(|t| t.as_str() == Some("null"))
+                }
+                _ => def
+                    .get("anyOf")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("null"))
+                    })
+                    .unwrap_or(false),
+            };
+            assert!(
+                !was_optional || nullable,
+                "{where_}: optional property {name} must be nullable in strict mode"
+            );
+            // Arrays must carry `items` — strict mode fails closed on
+            // itemless arrays, so a normalized schema never has one.
+            let is_array = match def.get("type") {
+                Some(serde_json::Value::String(t)) => t == "array",
+                Some(serde_json::Value::Array(types)) => {
+                    types.iter().any(|t| t.as_str() == Some("array"))
+                }
+                _ => false,
+            };
+            assert!(
+                !is_array || def.get("items").is_some(),
+                "{where_}: array property {name} missing items in strict mode"
+            );
+            // The property's OWN original schema. (An enum check against
+            // the parent object schema never fires: the parent is an
+            // object schema, so `original.get("enum")` is always None.)
+            let orig_def = original
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .and_then(|p| p.get(name))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            // Optional enums keep their value domain across the nullable
+            // encoding AND actually allow null: a type-array widening
+            // beside an enum without null still forbids null by
+            // intersection, so the encoding must carry a null enum value
+            // or a `{"type":"null"}` union branch.
+            if let Some(enum_vals) = orig_def.get("enum") {
+                let branches = def.get("anyOf").and_then(|v| v.as_array());
+                let kept = def.get("enum") == Some(enum_vals)
+                    || branches.is_some_and(|a| a.iter().any(|b| b.get("enum") == Some(enum_vals)));
+                assert!(
+                    kept,
+                    "{where_}/{name}: enum domain lost in strict normalization: {def}"
+                );
+                assert!(
+                    !enum_vals.as_array().is_some_and(|a| a.is_empty()),
+                    "{where_}/{name}: empty enum must fail closed, never normalize"
+                );
+                if was_optional {
+                    let allows_null = def
+                        .get("enum")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| a.iter().any(|v| v.is_null()))
+                        || branches.is_some_and(|a| {
+                            a.iter().any(|b| {
+                                b.get("type").and_then(|t| t.as_str()) == Some("null")
+                                    || b.get("enum")
+                                        .and_then(|v| v.as_array())
+                                        .is_some_and(|a| a.iter().any(|v| v.is_null()))
+                            })
+                        });
+                    assert!(
+                        allows_null,
+                        "{where_}/{name}: optional enum must allow null (null enum \
+                         value or anyOf null branch): {def}"
+                    );
+                }
+            }
+            assert_strict_valid(def, &orig_def, &format!("{where_}.{name}"));
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        let orig_items = original
+            .get("items")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        assert_strict_valid(items, &orig_items, &format!("{where_}[]"));
+    }
+}
+
+/// strict_tools over the REAL producer→consumer path (README
+/// "tool-dialect adaptation"): a real shipped catalog entry
+/// (dialects.toml, `Catalog::embedded`) with the flag enabled drives
+/// the real wire against a capture fixture, and the emitted tool
+/// schemas must be strict-valid normalizations of the REAL built-in
+/// hand specs — `strict: true` on every tool (a fail-closed skip would
+/// ride without strict and fail this contract), every property
+/// required, optional ones nullable, recursively.
+#[tokio::test]
+async fn strict_tools_over_the_real_catalog_emits_strict_valid_schemas() {
+    for wire in [
+        ka_dialect::dialects::Wire::OpenaiChat,
+        ka_dialect::dialects::Wire::OpenaiResponses,
+    ] {
+        let fixture = if wire == ka_dialect::dialects::Wire::OpenaiChat {
+            CHAT_SSE
+        } else {
+            RESPONSES_SSE
+        };
+        let (addr, captured) = serve_sse_capture(fixture).await;
+        let catalog = Catalog::embedded();
+        let (id, mut dialect) = catalog
+            .dialects
+            .iter()
+            .find(|(_, d)| d.wire == wire)
+            .map(|(id, d)| (id.clone(), d.clone()))
+            .unwrap_or_else(|| panic!("the shipped catalog carries an entry for {wire:?}"));
+        let base = dialect.base_url.clone();
+        assert!(
+            base.as_deref().unwrap_or_default().starts_with("https://"),
+            "{id}: the catalog entry must be a real hosted model, got {base:?}"
+        );
+        dialect.base_url = Some(format!("http://{addr}/v1"));
+        dialect.flags.strict_tools = true;
+        let specs = real_voice_tool_specs(dialect.flags.tool_dialect);
+        let req = SpeakRequest {
+            model_id: id.clone(),
+            dialect,
+            effort: None,
+            system: "sys".into(),
+            messages: vec![ka_dialect::speaker::TurnMessage::user("hi")],
+            tools: specs.clone(),
+            token: Some("k-test-token".into()),
+            cache_key: None,
+            session_id: None,
+            schema: None,
+            native_search: false,
+            service_tier: None,
+        };
+        let speaker: Box<dyn Speaker> = if wire == ka_dialect::dialects::Wire::OpenaiChat {
+            Box::new(ka_dialect::OpenaiChat::new())
+        } else {
+            Box::new(ka_dialect::wire_responses::OpenaiResponses::new())
+        };
+        let _ = collect_stream(speaker.as_ref(), req).await;
+        let raw = captured
+            .lock()
+            .clone()
+            .expect("the wire POSTed its request");
+        let body: serde_json::Value = serde_json::from_str(
+            raw.split("\r\n\r\n")
+                .nth(1)
+                .expect("HTTP request with a body"),
+        )
+        .expect("the request body is JSON");
+        let tools = body["tools"].as_array().expect("tools array");
+        assert_eq!(
+            tools.len(),
+            specs.len(),
+            "{id}: every real tool rides the strict request"
+        );
+        let mut normalized: Vec<&str> = Vec::new();
+        let mut strictless: Vec<&str> = Vec::new();
+        for (tool, spec) in tools.iter().zip(&specs) {
+            let (name, strict, params) = if wire == ka_dialect::dialects::Wire::OpenaiChat {
+                let f = &tool["function"];
+                (
+                    f["name"].as_str().expect("tool name"),
+                    f.get("strict"),
+                    &f["parameters"],
+                )
+            } else {
+                (
+                    tool["name"].as_str().expect("tool name"),
+                    tool.get("strict"),
+                    &tool["parameters"],
+                )
+            };
+            assert_eq!(name, spec.name, "{id}: tool order/identity preserved");
+            if strict == Some(&serde_json::json!(true)) {
+                // normalized: the emitted schema must be strict-valid
+                assert_strict_valid(params, &spec.parameters, &format!("{id}/{}", spec.name));
+                normalized.push(name);
+            } else {
+                // fail-closed skip: strict absent, schema untouched —
+                // never an invalid strict request
+                assert_eq!(
+                    strict, None,
+                    "{id}/{}: strict must be true or absent, got {strict:?}",
+                    spec.name
+                );
+                assert_eq!(
+                    params, &spec.parameters,
+                    "{id}/{}: a strict-less tool must ride its schema untouched",
+                    spec.name
+                );
+                strictless.push(name);
+            }
+        }
+        // the core hands (the specs the ka-dialect wire suites pin)
+        // must normalize strict-valid, never ride strict-less
+        for core in ["read", "bash", "write", "glob", "grep", "code_map", "edit"] {
+            assert!(
+                normalized.contains(&core),
+                "{id}/{core}: the core hand must normalize strict-valid (strict-less: {strictless:?})"
+            );
+        }
+    }
+
+    // The real codex-patch path: flipping the shipped entry's
+    // `tool_dialect` (how dialects.toml adapts per-model edit dialects)
+    // must ride the codex edit variant, normalized strict-valid too.
+    let (addr, captured) = serve_sse_capture(CHAT_SSE).await;
+    let catalog = Catalog::embedded();
+    let (id, mut dialect) = catalog
+        .dialects
+        .iter()
+        .find(|(_, d)| d.wire == ka_dialect::dialects::Wire::OpenaiChat)
+        .map(|(id, d)| (id.clone(), d.clone()))
+        .expect("the shipped catalog carries an openai_chat entry");
+    dialect.base_url = Some(format!("http://{addr}/v1"));
+    dialect.flags.strict_tools = true;
+    dialect.flags.tool_dialect = ka_dialect::ToolDialect::CodexPatch;
+    let specs = real_voice_tool_specs(dialect.flags.tool_dialect);
+    let req = SpeakRequest {
+        model_id: id.clone(),
+        dialect,
+        effort: None,
+        system: "sys".into(),
+        messages: vec![ka_dialect::speaker::TurnMessage::user("hi")],
+        tools: specs.clone(),
+        token: Some("k-test-token".into()),
+        cache_key: None,
+        session_id: None,
+        schema: None,
+        native_search: false,
+        service_tier: None,
+    };
+    let _ = collect_stream(&ka_dialect::OpenaiChat::new(), req).await;
+    let raw = captured
+        .lock()
+        .clone()
+        .expect("the wire POSTed its request");
+    let body: serde_json::Value = serde_json::from_str(
+        raw.split("\r\n\r\n")
+            .nth(1)
+            .expect("HTTP request with a body"),
+    )
+    .expect("the request body is JSON");
+    let tools = body["tools"].as_array().expect("tools array");
+    let edit = tools
+        .iter()
+        .find(|t| t["function"]["name"] == "edit")
+        .expect("the edit hand rides the request");
+    assert_eq!(
+        edit["function"]["strict"],
+        serde_json::json!(true),
+        "{id}: the codex edit schema must normalize strict-valid"
+    );
+    let params = &edit["function"]["parameters"];
+    let patch_type = &params["properties"]["patch"]["type"];
+    let patch_is_string = match patch_type {
+        serde_json::Value::String(t) => t == "string",
+        serde_json::Value::Array(types) => types.iter().any(|t| t.as_str() == Some("string")),
+        _ => false,
+    };
+    assert!(
+        patch_is_string,
+        "{id}: the codex_patch edit variant must ride the request, got {patch_type}"
+    );
+    let orig = specs
+        .iter()
+        .find(|s| s.name == "edit")
+        .expect("edit spec")
+        .parameters
+        .clone();
+    assert_strict_valid(params, &orig, &format!("{id}/edit(codex)"));
+}

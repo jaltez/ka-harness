@@ -439,12 +439,16 @@ pub fn normalize_rel_path(raw: &str) -> String {
 
 /// Match a workspace-relative path against a contract glob pattern.
 ///
-/// Reuses [`crate::voice::glob_match`] while additionally handling:
+/// Segment-aware matching:
 /// - normalized `/` separators and stripped leading `./`,
-/// - trailing `/` directory prefixes (`src/` ≡ `src/**`),
-/// - `**/` matching zero or more directories (`src/**/*.rs` matches both
-///   `src/lib.rs` and `src/a/b.rs`; `**/Cargo.toml` matches both `Cargo.toml`
-///   and `crates/a/Cargo.toml`),
+/// - `*` and `?` match within ONE path segment, never across `/` —
+///   `src/*.rs` accepts `src/a.rs` but rejects `src/a/b.rs` (this is the
+///   documented `src/` vs `src/**` distinction),
+/// - `**` as a whole segment spans any number of segments: a trailing `/`
+///   directory prefix (`src/` ≡ `src/**`), and `**/` matching zero or more
+///   directories (`src/**/*.rs` matches both `src/lib.rs` and
+///   `src/a/b.rs`; `**/Cargo.toml` matches both `Cargo.toml` and
+///   `crates/a/Cargo.toml`),
 /// - rejecting outside-workspace paths (leading `/` or `..`) against
 ///   workspace-relative patterns.
 pub fn path_glob_match(pattern: &str, rel_path: &str) -> bool {
@@ -458,36 +462,46 @@ pub fn path_glob_match(pattern: &str, rel_path: &str) -> bool {
     if pat.is_empty() {
         return false;
     }
+    // A written `***` run collapses to `**`; `src/**/` above becomes
+    // `src/**/**`, and adjacent `**` segments dedup to one `**` below so
+    // `src/**/**` collapses back to `src/**`.
+    while pat.contains("***") {
+        pat = pat.replace("***", "**");
+    }
     let norm = normalize_rel_path(rel_path);
     let pat_is_outside = pat.starts_with('/') || pat == ".." || pat.starts_with("../");
     let path_is_outside = norm.starts_with('/') || norm == ".." || norm.starts_with("../");
     if path_is_outside && !pat_is_outside {
         return false;
     }
-    // Collapse redundant consecutive `**/**/` so branching stays tiny.
-    while pat.contains("**/**/") {
-        pat = pat.replace("**/**/", "**/");
-    }
-    match_doublestar_glob(&pat, &norm, 0)
+    let mut pat_segs: Vec<&str> = pat.split('/').collect();
+    // `**` spans any number of segments, so adjacent `**` segments
+    // (`src/**/**/x.rs`) match the same paths as one `**` — dedup them
+    // or every extra `**` multiplies the branch factor of
+    // `match_path_segments` (exponential backtracking on deep paths)
+    pat_segs.dedup_by(|a, b| *a == "**" && *b == "**");
+    let path_segs: Vec<&str> = norm.split('/').collect();
+    match_path_segments(&pat_segs, &path_segs)
 }
 
-fn match_doublestar_glob(pattern: &str, text: &str, depth: usize) -> bool {
-    const MAX_BRANCH_DEPTH: usize = 8;
-    if let Some(idx) = pattern.find("**/") {
-        if depth < MAX_BRANCH_DEPTH {
-            let prefix = &pattern[..idx];
-            let suffix = &pattern[idx + 3..];
-            // Zero directories: drop `**/`.
-            let zero = format!("{prefix}{suffix}");
-            if match_doublestar_glob(&zero, text, depth + 1) {
-                return true;
-            }
-            // One or more directory segments: replace `**/` with `*/`.
-            let one_or_more = format!("{prefix}*/{suffix}");
-            return match_doublestar_glob(&one_or_more, text, depth + 1);
-        }
+/// Match pattern segments against path segments one-to-one: a `**`
+/// segment spans any number of path segments (including none); every
+/// other pattern segment matches exactly one path segment via
+/// [`crate::voice::glob_match`] — safe for `*`/`?` staying in-segment
+/// because neither side contains a `/`.
+fn match_path_segments(pat: &[&str], path: &[&str]) -> bool {
+    let Some((first, rest)) = pat.split_first() else {
+        return path.is_empty();
+    };
+    if *first == "**" {
+        return (0..=path.len()).any(|skip| match_path_segments(rest, &path[skip..]));
     }
-    crate::voice::glob_match(pattern, text)
+    match path.split_first() {
+        Some((seg, tail)) => {
+            crate::voice::glob_match(first, seg) && match_path_segments(rest, tail)
+        }
+        None => false,
+    }
 }
 
 /// Evaluate a write target path (relative to workspace root) against a
@@ -846,6 +860,54 @@ unknown_yaml_key: 123
             check_write_path(&wildcard, "../escape.rs"),
             ContractVerdict::Ask(_)
         ));
+    }
+
+    /// F26: a single `*` must not cross `/`; `**` still spans segments.
+    #[test]
+    fn single_star_glob_stays_within_one_path_segment() {
+        assert!(path_glob_match("src/*.rs", "src/a.rs"));
+        assert!(!path_glob_match("src/*.rs", "src/a/b.rs"));
+        assert!(!path_glob_match("src/*.rs", "src/auth/internal/secrets.rs"));
+
+        // `**` patterns keep spanning directories (and match zero of them)
+        assert!(path_glob_match("src/**/*.rs", "src/a.rs"));
+        assert!(path_glob_match(
+            "src/**/*.rs",
+            "src/auth/internal/secrets.rs"
+        ));
+        assert!(path_glob_match("src/**", "src/auth/internal/secrets.rs"));
+        assert!(path_glob_match("src/", "src/auth/internal/secrets.rs"));
+        assert!(path_glob_match("**/Cargo.toml", "Cargo.toml"));
+        assert!(path_glob_match("**/Cargo.toml", "crates/a/Cargo.toml"));
+
+        // `*` still matches freely within its own segment; `?` too
+        assert!(path_glob_match("src/au*.rs", "src/auth.rs"));
+        assert!(!path_glob_match("src/au*.rs", "src/au/x.rs"));
+        assert!(path_glob_match("src/a?c.rs", "src/abc.rs"));
+        assert!(!path_glob_match("src/a?c.rs", "src/a/c.rs"));
+    }
+
+    /// Adjacent `**` pattern segments collapse to one `**`: the match
+    /// semantics are identical (`**` already spans any number of
+    /// segments) and the dedup keeps backtracking linear instead of
+    /// exponential on deep-nested patterns.
+    #[test]
+    fn adjacent_doublestar_segments_dedup_to_keep_matching_linear() {
+        // semantics: `**/**` ≡ `**`, matching zero directories too
+        assert!(path_glob_match("src/**/**/x.rs", "src/x.rs"));
+        assert!(path_glob_match("src/**/**/x.rs", "src/a/x.rs"));
+        assert!(path_glob_match("src/**/**/x.rs", "src/a/b/c/x.rs"));
+        assert!(path_glob_match("**/**/Cargo.toml", "crates/a/Cargo.toml"));
+        assert!(!path_glob_match("src/**/**/x.rs", "src/other.rs"));
+        // deep-nested `**` pattern against a deep path: without the
+        // adjacent-`**` dedup every extra `**` multiplies the branch
+        // factor (binomial backtracking) — this match would effectively
+        // hang the contract gate
+        let pat = "**/**/**/**/**/**/**/**/**/**/**/**/target.rs";
+        let path = "a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/target.rs";
+        assert!(path_glob_match(pat, path));
+        // a trailing `/` prefix expands to `**/**`; still matches
+        assert!(path_glob_match("src/**/", "src/auth/internal/secrets.rs"));
     }
 
     #[test]

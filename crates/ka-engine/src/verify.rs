@@ -1,9 +1,11 @@
 //! Deterministic post-edit verification evidence & done-claim honesty guard.
 //!
 //! Tracks a strictly monotonic sequence across file mutations (`edit`, `write`,
-//! `lsp_rename`, `lsp_actions`, `lsp_format`, and write-capable `bash`) and
-//! verification runs (`[verify] test` or a matching `bash` call), with zero
-//! extra LLM calls.
+//! `lsp_rename`, `lsp_actions`, `lsp_format`, write-capable `bash`, and the
+//! `code` / `external_agent` executors, which can mutate the workspace from
+//! inside a QuickJS script or ACP agent) and verification runs
+//! (`[verify] test` / contract `verify`, or a matching `bash` call), with
+//! zero extra LLM calls.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -180,7 +182,9 @@ pub fn summarize_verify_output(exit_ok: bool, output: &str) -> String {
 /// Classify a completed tool call into a mutation or verify-run observation.
 ///
 /// Only calls that actually executed (not permission-denied or aborted) should
-/// be passed here.
+/// be passed here. `code` and `external_agent` count as mutations whenever
+/// they succeed (fail closed: a script or subagent may mutate anywhere, and a
+/// false-stale freshness never silences the honesty guard).
 pub fn classify_tool_call(
     tool: &str,
     args: &serde_json::Value,
@@ -192,6 +196,10 @@ pub fn classify_tool_call(
         "edit" | "write" | "lsp_rename" | "lsp_actions" | "lsp_format" => {
             (!is_error).then_some(VerifyObservation::Mutation)
         }
+        // QuickJS scripts and ACP agents mutate through their own executors
+        // (`ka.write`, subagent edits) — a successful call invalidates any
+        // prior passing verification.
+        "code" | "external_agent" => (!is_error).then_some(VerifyObservation::Mutation),
         "bash" => {
             let cmd = args
                 .get("command")
@@ -399,6 +407,39 @@ mod tests {
         ));
         assert!(!matches_verify_command("cargo test", ""));
         assert!(!matches_verify_command("", "cargo test"));
+    }
+
+    #[test]
+    fn code_and_external_agent_success_marks_freshness_stale() {
+        for tool in ["code", "external_agent"] {
+            assert_eq!(
+                classify_tool_call(
+                    tool,
+                    &json!({"script": "ka.write('x.txt', 'y')"}),
+                    false,
+                    "ok",
+                    Some("cargo test"),
+                ),
+                Some(VerifyObservation::Mutation),
+                "{tool} success must count as a mutation"
+            );
+            assert_eq!(
+                classify_tool_call(tool, &json!({}), true, "err", Some("cargo test")),
+                None,
+                "{tool} error should not count as a mutation"
+            );
+        }
+        // A fresh passing verification goes stale the moment a `code`
+        // mutation lands — the honesty guard must see it.
+        let mut t = VerifyTracker::default();
+        t.record_verify("cargo test", true, 100, "passed");
+        assert!(t.is_fresh_pass());
+        assert_eq!(
+            classify_tool_call("code", &json!({}), false, "ok", Some("cargo test")),
+            Some(VerifyObservation::Mutation)
+        );
+        t.record_mutation();
+        assert!(!t.is_fresh_pass());
     }
 
     #[test]

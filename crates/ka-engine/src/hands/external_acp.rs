@@ -2,7 +2,9 @@
 //!
 //! Spawns a user-configured local ACP coding agent (`[[external_agents]]` in
 //! `ka.toml`) over stdio JSON-RPC 2.0 (`initialize` → `session/new` →
-//! `session/prompt`), aggregates `session/update` text deltas, auto-denies
+//! `session/prompt`) through the session `[sandbox]` policy exactly like
+//! bash (fail-closed when the enforcement backend is missing), aggregates
+//! `session/update` text deltas, auto-denies
 //! unexpected `session/request_permission` calls unless explicitly allowed in
 //! config, enforces `timeout_secs`, and kills the entire child process group
 //! on timeout or drop.
@@ -16,8 +18,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{ChildStdin, Command};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::process::Command;
 
 use super::{Clearance, Hand, HandContext, HandDef, ToolOutput};
 use crate::config::{ExternalAgentConfig, ShellEnvPolicy};
@@ -161,7 +163,7 @@ impl Hand for ExternalAcpHand {
                 .and_then(Value::as_str)
                 .map(|p| super::read::resolve(ctx, p))
                 .unwrap_or_else(|| ctx.cwd.clone());
-            match run_external_acp(agent_cfg, prompt, &cwd, &ctx.shell_env).await {
+            match run_external_acp(agent_cfg, prompt, &cwd, &ctx.shell_env, &ctx.sandbox).await {
                 Ok(text) if text.trim().is_empty() => {
                     ToolOutput::ok("(external agent returned empty response)")
                 }
@@ -250,7 +252,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     ))
 }
 
-async fn send_rpc(stdin: &mut ChildStdin, msg: &Value) -> Result<(), String> {
+async fn send_rpc<W: AsyncWrite + Unpin>(stdin: &mut W, msg: &Value) -> Result<(), String> {
     let mut line = serde_json::to_string(msg).map_err(|e| format!("serialize rpc: {e}"))?;
     line.push('\n');
     stdin
@@ -377,9 +379,9 @@ fn append_bounded(out: &mut String, truncated: &mut bool, chunk: &str) {
 /// Wait for the JSON-RPC response carrying `expected_id`, collecting any
 /// `session/update` text deltas and handling server-to-client requests along
 /// the way.
-async fn read_rpc_response<R: AsyncBufRead + Unpin>(
+async fn read_rpc_response<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
-    stdin: &mut ChildStdin,
+    stdin: &mut W,
     expected_id: u64,
     allow_permissions: bool,
     collected: &mut String,
@@ -443,7 +445,9 @@ async fn read_rpc_response<R: AsyncBufRead + Unpin>(
         }
 
         if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
-            if let Some(err) = msg.get("error") {
+            // JSON-RPC success results may carry `"error": null` (ACP
+            // agents have shipped it) — only a real error object is one.
+            if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
                 return Err(format!("acp error: {err}"));
             }
             return Ok(msg["result"].clone());
@@ -451,23 +455,60 @@ async fn read_rpc_response<R: AsyncBufRead + Unpin>(
     }
 }
 
+/// Single-quote a fragment for safe shell embedding (mirrors
+/// `bash::sh_quote`).
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 /// Run one bounded stdio ACP session (`initialize` → `session/new` →
 /// `session/prompt`) against `agent`, returning the aggregated assistant text.
+/// The launch routes through the session `[sandbox]` policy exactly like
+/// bash; a policy that cannot be enforced fails the call closed.
 pub async fn run_external_acp(
     agent: &ExternalAgentConfig,
     prompt: &str,
     cwd: &Path,
     shell_env: &ShellEnvPolicy,
+    sandbox: &ka_sandbox::Policy,
 ) -> Result<String, String> {
     let timeout = agent.effective_timeout();
-    let mut cmd = Command::new(&agent.command);
-    cmd.args(&agent.args)
+    // Wrap the launch like bash: `wrap_command` fail-closes when the
+    // policy is on but no enforcement tool is available, and the proxy
+    // env rides the backend itself for env-clearing backends.
+    let mut script = sh_quote(&agent.command);
+    for arg in &agent.args {
+        script.push(' ');
+        script.push_str(&sh_quote(arg));
+    }
+    let argv = ka_sandbox::wrap_command(sandbox, &script, cwd)
+        .map_err(|e| format!("external_agent {}: sandbox: {e}", agent.name))?;
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
     shell_env.apply_to(&mut cmd);
+    // [sandbox] PERM-03: a domain-restricted policy keeps the loopback
+    // proxy live and injects its URL (applied LAST so the policy wins
+    // over inherited or [shell] env_set proxy vars); Err fails the call
+    // closed rather than running the agent without its configured filter.
+    match ka_sandbox::proxy_env(sandbox) {
+        Ok(Some(env)) => {
+            for (name, value) in env.vars() {
+                cmd.env(name, value);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => return Err(format!("external_agent {}: sandbox proxy: {e}", agent.name)),
+    }
+    // CVE-2026-82533: propagate registered loopback control-plane ports
+    // to child processes so nested proxies enforce isolation.
+    if let Some(ports) = ka_sandbox::control_ports_env() {
+        cmd.env("KA_CONTROL_PORTS", ports);
+    }
     #[cfg(unix)]
     cmd.process_group(0);
 
@@ -899,6 +940,229 @@ for line in sys.stdin:
             }
         }
         let _ = std::fs::remove_file(&pid_file);
+    }
+
+    /// F21: a JSON-RPC success response carrying `"error": null` is
+    /// accepted (with its result), not treated as an RPC error; a real
+    /// error object still fails. Drives `read_rpc_response` directly
+    /// over an in-memory reader/writer.
+    #[tokio::test]
+    async fn rpc_null_error_field_is_not_an_rpc_error() {
+        let stream = concat!(
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":1,"error":null,"result":{"protocolVersion":2}}"#,
+            "\n",
+        );
+        let mut reader = stream.as_bytes();
+        let mut stdin = Vec::new();
+        let mut collected = String::new();
+        let mut truncated = false;
+        let mut denied = 0usize;
+        let result = read_rpc_response(
+            &mut reader,
+            &mut stdin,
+            1,
+            false,
+            &mut collected,
+            &mut truncated,
+            &mut denied,
+        )
+        .await;
+        assert_eq!(result.unwrap(), json!({"protocolVersion": 2}));
+        assert_eq!(collected, "hi");
+
+        // a server-to-client permission request still gets its
+        // fail-closed reply written to the writer
+        let stream = concat!(
+            r#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"options":[{"optionId":"deny-1","kind":"reject_once"}]}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"error":null,"result":{"stopReason":"end_turn"}}"#,
+            "\n",
+        );
+        let mut reader = stream.as_bytes();
+        let mut stdin = Vec::new();
+        let mut collected = String::new();
+        let mut truncated = false;
+        let mut denied = 0usize;
+        let result = read_rpc_response(
+            &mut reader,
+            &mut stdin,
+            3,
+            false,
+            &mut collected,
+            &mut truncated,
+            &mut denied,
+        )
+        .await;
+        assert_eq!(result.unwrap(), json!({"stopReason": "end_turn"}));
+        assert_eq!(denied, 1);
+        let reply: Value = serde_json::from_slice(&stdin).unwrap();
+        assert_eq!(reply["id"], json!(7));
+        assert_eq!(reply["result"]["optionId"], json!("deny-1"));
+
+        // a genuine error object still fails the call
+        let stream = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"nope"}}"#;
+        let mut reader = stream.as_bytes();
+        let mut stdin = Vec::new();
+        let mut collected = String::new();
+        let mut truncated = false;
+        let mut denied = 0usize;
+        let err = read_rpc_response(
+            &mut reader,
+            &mut stdin,
+            2,
+            false,
+            &mut collected,
+            &mut truncated,
+            &mut denied,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("acp error"), "{err}");
+    }
+
+    /// F12: a non-Off sandbox policy routes the launch through
+    /// `wrap_command` — an unresolvable write grant refuses before any
+    /// process is spawned (bash's fail-closed posture).
+    #[tokio::test]
+    async fn sandbox_policy_fails_closed_when_grant_cannot_resolve() {
+        // without the fix the python mock would simply run to success,
+        // so the guard keeps this test honest on pythonless hosts
+        if !python3_available() {
+            return;
+        }
+        let agent = ExternalAgentConfig {
+            name: "gated".to_string(),
+            command: "python3".to_string(),
+            args: vec![
+                "-u".to_string(),
+                "-c".to_string(),
+                "print('must never run')".to_string(),
+            ],
+            timeout_secs: Some(15),
+            description: None,
+            allow_permissions: None,
+        };
+        let hand = ExternalAcpHand::new(vec![agent], FeatureToggles::slot(Vec::new()));
+        let mut ctx = test_ctx(std::env::temp_dir());
+        ctx.sandbox = ka_sandbox::Policy::Fs {
+            // "/" is a broad root: wrap_command refuses the grant on
+            // every host, before backend detection
+            allow_write: vec!["/".into()],
+            allow_net: false,
+            pass_env: Vec::new(),
+            net: ka_sandbox::NetDomains::default(),
+            protect_git_internals: true,
+        };
+        let out = hand
+            .execute(&json!({"agent": "gated", "prompt": "hi"}), &ctx)
+            .await;
+        assert!(
+            out.is_error,
+            "sandboxed launch must fail closed: {}",
+            out.content
+        );
+        assert!(out.content.contains("sandbox"), "{}", out.content);
+    }
+
+    /// F12: a domain-restricted sandbox policy injects the loopback
+    /// proxy env into the external agent child (the policy wins over
+    /// [shell] env), mirroring bash's PERM-03 contract; Policy::Off
+    /// injects nothing.
+    #[tokio::test]
+    async fn domain_policy_injects_proxy_env_into_external_agent() {
+        // wrap_command needs an enforcement backend; on hosts without
+        // one the fs launch fails closed before any env is injected
+        if ka_sandbox::detect_tool().is_none() || !python3_available() {
+            return;
+        }
+        let script = r#"
+import json, os, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 2}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "sbx-1"}})
+    elif m == "session/prompt":
+        text = "proxy=" + (os.environ.get("HTTPS_PROXY") or "unset") \
+            + " no_proxy=" + (os.environ.get("NO_PROXY") or "unset")
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": text},
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}})
+        break
+"#;
+        let agent = ExternalAgentConfig {
+            name: "sbx".to_string(),
+            command: "python3".to_string(),
+            args: vec!["-u".to_string(), "-c".to_string(), script.to_string()],
+            timeout_secs: Some(15),
+            description: None,
+            allow_permissions: None,
+        };
+        let hand = ExternalAcpHand::new(vec![agent], FeatureToggles::slot(Vec::new()));
+        let mut ctx = test_ctx(std::env::temp_dir());
+        ctx.sandbox = ka_sandbox::Policy::Fs {
+            allow_write: vec!["/tmp".into()],
+            allow_net: false,
+            pass_env: Vec::new(),
+            net: ka_sandbox::NetDomains {
+                allow: vec!["example.com".into()],
+                deny: Vec::new(),
+            },
+            protect_git_internals: true,
+        };
+        // the policy proxy must win over [shell] env_set
+        ctx.shell_env
+            .set
+            .insert("HTTPS_PROXY".into(), "http://10.9.9.9:1".into());
+        let out = hand
+            .execute(&json!({"agent": "sbx", "prompt": "report env"}), &ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("proxy=http://127.0.0.1:"),
+            "policy proxy must reach the agent child: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains(&format!(
+                "no_proxy={}",
+                ka_sandbox::proxy::NO_PROXY_LOOPBACK
+            )),
+            "NO_PROXY loopback contract must hold: {}",
+            out.content
+        );
+
+        // Policy::Off injects nothing: a stripped shell env shows both
+        // proxy vars unset in the child
+        ctx.sandbox = ka_sandbox::Policy::Off;
+        ctx.shell_env.mode = crate::config::ShellEnvMode::None;
+        ctx.shell_env.set.remove("HTTPS_PROXY");
+        let out = hand
+            .execute(&json!({"agent": "sbx", "prompt": "report env"}), &ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("proxy=unset no_proxy=unset"),
+            "unrestricted policy must inject no proxy env: {}",
+            out.content
+        );
     }
 
     /// Registration gate: off when `external_agents` is empty, off in

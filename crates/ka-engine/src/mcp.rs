@@ -982,6 +982,12 @@ impl McpClient {
                     }
                     _ => {
                         if let Transport::StreamableHttp(rpc) = &mut self.transport {
+                            // A stateful server may echo an Mcp-Session-Id
+                            // header on the failed `server/discover`
+                            // response; the legacy initialize below must
+                            // establish its own session, not adopt it
+                            // (Streamable HTTP initialization semantics).
+                            rpc.session_id = None;
                             rpc.set_protocol_version(PROTOCOL_VERSION);
                         }
                     }
@@ -1306,8 +1312,11 @@ impl McpClient {
     ) -> Result<String, String> {
         match self.call_tool_outcome(tool, args, timeout).await? {
             ToolCallOutcome::Completed(text) => Ok(text),
+            // An unanswered elicitation is an aborted call, not a
+            // success: surface the structured message as an error so
+            // callers do not count it as a completed tool result.
             ToolCallOutcome::InputRequired(mrtr) => {
-                Ok(format_mrtr_unanswered(&self.server_name, tool, &mrtr))
+                Err(format_mrtr_unanswered(&self.server_name, tool, &mrtr))
             }
         }
     }
@@ -1659,8 +1668,9 @@ impl McpShared {
     /// Also drives SEP-2322 MRTR elicitation when the server answers
     /// `resultType: "input_required"`: surfaces prompts through the wired
     /// [`MrtrAskBridge`] (releasing the client lock while waiting for user
-    /// input) and retries `tools/call` with `inputResponses`, or returns a
-    /// clear structured message when running headless / unanswered.
+    /// input) and retries `tools/call` with `inputResponses`, or errors with
+    /// a clear structured message when running headless / unanswered (an
+    /// aborted elicitation is not a success).
     pub async fn call_model_tool(&self, tool: &str, args: Value) -> Result<String, String> {
         let timeout = self.cfg.effective_tool_timeout();
         let mut outcome = {
@@ -1694,10 +1704,10 @@ impl McpShared {
                     ToolCallOutcome::Completed(text) => break text,
                     ToolCallOutcome::InputRequired(mrtr) => {
                         let Some(bridge) = &self.elicit_bridge else {
-                            break format_mrtr_unanswered(&self.cfg.name, tool, &mrtr);
+                            return Err(format_mrtr_unanswered(&self.cfg.name, tool, &mrtr));
                         };
                         if mrtr.requests.is_empty() {
-                            break format_mrtr_unanswered(&self.cfg.name, tool, &mrtr);
+                            return Err(format_mrtr_unanswered(&self.cfg.name, tool, &mrtr));
                         }
                         if rounds >= MAX_MRTR_ROUNDS {
                             return Err(format!(
@@ -1736,7 +1746,7 @@ impl McpShared {
                             }
                         }
                         if unavailable {
-                            break format_mrtr_unanswered(&self.cfg.name, tool, &mrtr);
+                            return Err(format_mrtr_unanswered(&self.cfg.name, tool, &mrtr));
                         }
                         let mut guard = self.cell.lock().await;
                         outcome = match guard.as_mut() {
@@ -2538,7 +2548,12 @@ impl crate::hands::Hand for McpCallHand {
                      unknown, or the server is disconnected)"
                 ));
             };
-            let call_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            // An explicit `null` (strict-mode optional arg) means the
+            // same as an omitted one: no arguments.
+            let call_args = match args.get("arguments") {
+                Some(v) if !v.is_null() => v.clone(),
+                _ => json!({}),
+            };
             // EXT-04: the per-server timeout + output cap ride this path
             match shared.call_model_tool(&target.raw_name, call_args).await {
                 Ok(text) if text.trim().is_empty() => {
@@ -3016,6 +3031,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use crate::hands::Hand;
 
     /// A fake MCP stdio server in python: initialize, tools/list (one
     /// echo tool), tools/call returns the arguments as text.
@@ -3086,6 +3102,51 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(out, "echo: hello");
         assert!(client.alive().await);
+    }
+
+    #[tokio::test]
+    async fn mcp_call_hand_treats_null_arguments_as_empty_object() {
+        // Strict mode makes optional args explicit nulls; `arguments:
+        // null` must ride as an empty argument object, not as JSON null.
+        if !python3_available() {
+            return;
+        }
+        let (client, tools) = McpClient::spawn_connect(&cfg()).await.unwrap();
+        let hand = McpCallHand::new(
+            vec![McpShared::new(cfg(), client, tools)],
+            crate::features::FeatureToggles::slot(Vec::new()),
+        );
+        let ctx = crate::hands::HandContext {
+            cwd: std::env::temp_dir(),
+            ledger: std::sync::Arc::new(parking_lot::Mutex::new(crate::hands::Ledger::default())),
+            spill: std::sync::Arc::new(crate::hands::Spill::new()),
+            snapshots: std::sync::Arc::new(parking_lot::Mutex::new(
+                crate::hands::snapshots::Snapshots::inert(),
+            )),
+            jobs: std::sync::Arc::new(crate::hands::jobs::JobTable::new()),
+            bash_background_ms: 0,
+            bash_output_filter: true,
+            max_image_mb: 5,
+            web_allow_private: false,
+            sandbox: ka_sandbox::Policy::Off,
+            shell_env: Default::default(),
+        };
+        let null_out = hand
+            .execute(
+                &json!({"server": "fake", "tool": "echo", "arguments": null}),
+                &ctx,
+            )
+            .await;
+        assert!(!null_out.is_error, "{}", null_out.content);
+        assert_eq!(null_out.content, "echo: ");
+        let real_out = hand
+            .execute(
+                &json!({"server": "fake", "tool": "echo", "arguments": {"text": "hi"}}),
+                &ctx,
+            )
+            .await;
+        assert!(!real_out.is_error, "{}", real_out.content);
+        assert_eq!(real_out.content, "echo: hi");
     }
 
     #[tokio::test]
@@ -4351,6 +4412,128 @@ protocol_mode = "quantum"
         assert_eq!(tools[0].name, "auto26__ok");
     }
 
+    /// Auto-mode fallback: a stateful server that does not implement
+    /// `server/discover` may echo an `Mcp-Session-Id` on the error
+    /// response; the fallback `initialize` must not adopt it — it
+    /// establishes its own session.
+    #[tokio::test]
+    async fn auto_fallback_initialize_sends_no_stale_session_id() {
+        let rec: Arc<parking_lot::Mutex<Vec<(String, String)>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rec_srv = rec.clone();
+        tokio::spawn(serve_http(
+            listener,
+            Arc::new(move |head, body| {
+                let rec = rec_srv.clone();
+                Box::pin(async move {
+                    let msg: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let method = msg["method"].as_str().unwrap_or("").to_string();
+                    rec.lock().push((method.clone(), head));
+                    match method.as_str() {
+                        // Stateful server without stateless discover:
+                        // answers 404 while leaking a session id
+                        "server/discover" => {
+                            let body = json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "error": {"code": -32601, "message": "unsupported"}
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nMcp-Session-Id: stale-sid\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                            .into_bytes()
+                        }
+                        "initialize" => {
+                            let result = json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {
+                                    "protocolVersion": msg["params"]["protocolVersion"],
+                                    "capabilities": {"tools": {}},
+                                    "serverInfo": {"name": "stateful", "version": "1"}
+                                }
+                            });
+                            http_ok(
+                                "application/json",
+                                "Mcp-Session-Id: real-sid\r\n",
+                                &result.to_string(),
+                            )
+                        }
+                        "notifications/initialized" => {
+                            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_vec()
+                        }
+                        "tools/list" => {
+                            let result = json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": {"tools": [
+                                    {"name": "ok", "description": "ok", "inputSchema": {"type": "object"}}
+                                ]}
+                            });
+                            http_ok("application/json", "", &result.to_string())
+                        }
+                        other => panic!("unexpected method: {other:?}"),
+                    }
+                })
+            }),
+        ));
+
+        let server_cfg = McpServerConfig {
+            name: "autofb".to_string(),
+            command: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            url: Some(format!("http://{addr}/mcp")),
+            headers: Vec::new(),
+            enabled_tools: Vec::new(),
+            disabled_tools: Vec::new(),
+            approval: None,
+            tool_timeout_secs: None,
+            output_limit: None,
+            oauth: None,
+            oauth_client_id: None,
+            oauth_scopes: Vec::new(),
+            bearer_token_env: None,
+            headers_helper: None,
+            protocol_mode: Some(McpProtocolMode::Auto),
+        };
+        let (client, tools) = McpClient::spawn_connect(&server_cfg).await.unwrap();
+        assert!(
+            !client.is_stateless(),
+            "fallback must land in stateful mode"
+        );
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "autofb__ok");
+
+        let r = rec.lock();
+        let init = r
+            .iter()
+            .find(|(m, _)| m == "initialize")
+            .expect("initialize must be observed");
+        assert!(
+            !init.1.to_ascii_lowercase().contains("mcp-session-id:"),
+            "stale session id leaked into initialize: {}",
+            init.1
+        );
+        let list = r
+            .iter()
+            .find(|(m, _)| m == "tools/list")
+            .expect("tools/list must be observed");
+        assert!(
+            list.1
+                .to_ascii_lowercase()
+                .contains("mcp-session-id: real-sid"),
+            "stateful session from initialize must ride later requests: {}",
+            list.1
+        );
+    }
+
     /// SEP-2322 MRTR `resultType: "input_required"` parsing, response
     /// formatting, retry payload assembly, and headless structured rendering.
     #[test]
@@ -4427,7 +4610,8 @@ protocol_mode = "quantum"
     }
 
     /// Live HTTP MRTR roundtrip: `tools/call` answers `input_required`,
-    /// headless call returns a structured message, and wired `MrtrAskBridge`
+    /// headless/unanswered calls error with the structured message (an
+    /// aborted elicitation is not a success), and a wired `MrtrAskBridge`
     /// answers the ask and retries `tools/call` with `inputResponses`.
     #[tokio::test]
     async fn mrtr_stateless_http_elicitation_roundtrip_and_headless_fallback() {
@@ -4525,17 +4709,35 @@ protocol_mode = "quantum"
         };
         let (client, tools) = McpClient::spawn_connect(&server_cfg).await.unwrap();
 
-        // 1. Headless (no elicit bridge): returns structured message without retrying
+        // 1. Headless (no elicit bridge): errors with the structured
+        // message — an aborted elicitation is not a success
         let headless = McpShared::new(server_cfg.clone(), client, tools);
         let msg = headless
             .call_model_tool("release", json!({"tag": "v1"}))
             .await
-            .unwrap();
+            .unwrap_err();
         assert!(msg.contains("input_required"), "{msg}");
         assert!(msg.contains("Ship release?"), "{msg}");
         assert!(retry_payloads.lock().is_empty());
 
-        // 2. Interactive bridge: answers option 0 (true) and retries with inputResponses
+        // 2. Bridge wired but no interactive surface can answer
+        // (headless / dont_ask / prompt_policy = deny → Unavailable):
+        // the aborted elicitation errors, it is never a success
+        let (tx, mut rx) = mpsc::channel::<MrtrAskRequest>(4);
+        let interactive = headless.clone().with_elicit_bridge(tx);
+        let ask_driver = tokio::spawn(async move {
+            let req = rx.recv().await.expect("MRTR ask must arrive");
+            let _ = req.reply.send(MrtrAskReply::Unavailable);
+        });
+        let err = interactive
+            .call_model_tool("release", json!({"tag": "v1"}))
+            .await
+            .unwrap_err();
+        ask_driver.await.unwrap();
+        assert!(err.contains("input_required"), "{err}");
+        assert!(retry_payloads.lock().is_empty());
+
+        // 3. Interactive bridge: answers option 0 (true) and retries with inputResponses
         let (tx, mut rx) = mpsc::channel::<MrtrAskRequest>(4);
         let interactive = headless.with_elicit_bridge(tx);
         let ask_driver = tokio::spawn(async move {

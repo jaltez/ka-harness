@@ -1210,7 +1210,8 @@ fn load_config(
             Ok(text) => {
                 let layer = Config::parse_layer(&text, &path.display().to_string())
                     .map_err(|e| e.to_string())?;
-                cfg.overlay(layer);
+                cfg.overlay_checked(layer)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -1256,6 +1257,73 @@ fn load_config(
     // toggle snapshot still wins at attach, exactly like --model
     features.apply(&mut cfg);
     Ok(cfg)
+}
+
+/// F9 remainder: the merged config is re-validated after every layer
+/// overlay, so a cross-layer invariant violation (e.g. a classifier
+/// threshold inversion) fails `load_config` loudly instead of loading
+/// silently into an unreachable soft_deny band.
+#[cfg(test)]
+mod load_config_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    fn temp_layer_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ka-load-config-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn inverted_cross_layer_thresholds_fail_the_load() {
+        let dir = temp_layer_dir("inversion");
+        let user = dir.join("user.toml");
+        std::fs::write(
+            &user,
+            "[classifier]\nsoft_deny_threshold = 0.70\nhard_deny_threshold = 0.85\n",
+        )
+        .expect("write user layer");
+        let overlay = dir.join("overlay.toml");
+        std::fs::write(&overlay, "[classifier]\nhard_deny_threshold = 0.60\n")
+            .expect("write overlay layer");
+
+        let err = load_config(
+            std::slice::from_ref(&overlay),
+            None,
+            None,
+            None,
+            &FeatureFlags::default(),
+            true,
+            Some(user.clone()),
+        )
+        .expect_err("inverted cross-layer thresholds must fail the load");
+        assert!(err.contains("hard_deny_threshold"), "err was: {err}");
+
+        // A compatible overlay loads and keeps the merged threshold.
+        std::fs::write(&overlay, "[classifier]\nhard_deny_threshold = 0.90\n")
+            .expect("rewrite overlay layer");
+        let cfg = load_config(
+            &[overlay],
+            None,
+            None,
+            None,
+            &FeatureFlags::default(),
+            true,
+            Some(user),
+        )
+        .expect("compatible overlay must load");
+        assert!((cfg.classifier.effective_hard_deny_threshold() - 0.90).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn parse_mode(s: &str) -> Result<ka_protocol::Mode, String> {
@@ -3728,33 +3796,52 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
     let otel = otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), cli.offline);
     let handle = ka_engine::spawn_full(cfg, catalog, choice);
     let ka_engine::EngineHandle { commands, events } = handle;
-    // Opt-in telemetry event tap: completely inert (zero task/channel) when None.
-    let (events, otel_task) = match otel {
-        None => (events, None),
-        Some(mut exporter) => {
+    // Board presence marker: bootstraps as `pid-<pid>` and migrates to the
+    // real strand id on the engine's SessionInfo event (see board.rs), so
+    // `ka board` opens the actual session instead of a dead placeholder.
+    let mut presence = board::PresenceTracker::start(
+        format!("pid-{}", std::process::id()),
+        &session_cwd,
+        "interactive".to_string(),
+        model_label.clone(),
+        None,
+    );
+    // Event tap into the TUI: the OTel exporter (opt-in) and the board
+    // presence tracker consume each event before it is forwarded. The tap
+    // task owns the presence guard, so the live marker is removed once the
+    // TUI drops its receiver and the tap drains.
+    let (events, otel_task) = {
+        let (tap_tx, tap_rx) = tokio::sync::mpsc::channel(128);
+        let mut engine_events = events;
+        let mut exporter = otel;
+        if let Some(exporter) = exporter.as_mut() {
             if let Some(prompt) = &interactive {
                 exporter.record_prompt(prompt);
             }
-            let (tap_tx, tap_rx) = tokio::sync::mpsc::channel(128);
-            let mut engine_events = events;
-            let task = tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        biased;
-                        evt = engine_events.recv() => {
-                            let Some(event) = evt else { break };
-                            exporter.on_event(&event);
-                            if tap_tx.send(event).await.is_err() {
-                                break;
-                            }
-                        }
-                        _ = tap_tx.closed() => break,
-                    }
-                }
-                exporter.finish().await;
-            });
-            (tap_rx, Some(task))
         }
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    evt = engine_events.recv() => {
+                        let Some(event) = evt else { break };
+                        if let Some(exporter) = exporter.as_mut() {
+                            exporter.on_event(&event);
+                        }
+                        presence.on_event(&event);
+                        if tap_tx.send(event).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ = tap_tx.closed() => break,
+                }
+            }
+            if let Some(mut exporter) = exporter {
+                exporter.finish().await;
+            }
+            drop(presence);
+        });
+        (tap_rx, Some(task))
     };
     // `ka -i "<prompt>"`: one turn runs before the TUI opens — the
     // engine's event channel buffers it, so the TUI streams the turn
@@ -3816,13 +3903,6 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
     };
     // opt-in Herdr integration: inert unless [tui] herdr = true AND the
     // process runs inside a Herdr pane
-    let _presence = board::PresenceTracker::start(
-        format!("pid-{}", std::process::id()),
-        &session_cwd,
-        "interactive".to_string(),
-        model_label.clone(),
-        None,
-    );
     let mut herdr = herdr::init(tui_herdr, herdr_startup(&cli));
     if let Some(reporter) = &herdr {
         ka_term::tui::set_activity_sink(reporter.sink());

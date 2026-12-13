@@ -2208,6 +2208,19 @@ impl Voice {
         self.active_contract.read().clone()
     }
 
+    /// Effective verification command for bash classification: the active
+    /// task contract's `verify` override preferred over `[verify] test` —
+    /// the same resolution the engine's post-turn verify round applies, so a
+    /// contract `verify = "pytest"` is honored as a VerifyRun here too.
+    fn effective_verify_test(&self) -> Option<String> {
+        self.active_contract
+            .read()
+            .as_ref()
+            .and_then(|c| c.verify.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_string)
+            .or_else(|| self.verify.test.clone())
+    }
+
     /// Shared active-contract slot for routed executors (`CodeRouter`).
     #[cfg_attr(not(feature = "code"), allow(dead_code))]
     pub(crate) fn contract_slot(&self) -> crate::contract::ContractSlot {
@@ -2285,6 +2298,7 @@ impl Voice {
             return WebGuard {
                 classifier: None,
                 calibrated: None,
+                unavailable_soft: None,
             };
         }
         if self.classifier.domain_enabled("injection") {
@@ -2302,32 +2316,42 @@ impl Voice {
                     timeout: self.classifier.timeout,
                 })
             });
+            let unavailable_soft = if calibrated.is_none() {
+                Some(self.classifier.soft_deny_threshold)
+            } else {
+                None
+            };
             return WebGuard {
                 classifier: None,
                 calibrated,
+                unavailable_soft,
             };
         }
         if !self.injection_check {
             return WebGuard {
                 classifier: None,
                 calibrated: None,
+                unavailable_soft: None,
             };
         }
         let Some(model) = self.reviewer_model.clone() else {
             return WebGuard {
                 classifier: None,
                 calibrated: None,
+                unavailable_soft: None,
             };
         };
         let Some(classifier) = self.aux_handle(&model) else {
             return WebGuard {
                 classifier: None,
                 calibrated: None,
+                unavailable_soft: None,
             };
         };
         WebGuard {
             classifier: Some(classifier),
             calibrated: None,
+            unavailable_soft: None,
         }
     }
 
@@ -5439,7 +5463,7 @@ impl Voice {
             // step, verify runs are recorded before mutations so a
             // concurrent edit cannot be falsely validated by a parallel
             // verify command.
-            let verify_test = self.verify.test.as_deref();
+            let verify_test = self.effective_verify_test();
             let mut step_verifies = Vec::new();
             let mut step_mutations = Vec::new();
             for ((call, result), &ran) in step_calls.iter().zip(results.iter()).zip(executed.iter())
@@ -5452,7 +5476,7 @@ impl Voice {
                     &call.arguments,
                     result.is_error,
                     &result.content,
-                    verify_test,
+                    verify_test.as_deref(),
                 ) {
                     match obs {
                         crate::verify::VerifyObservation::VerifyRun { .. } => {
@@ -7970,6 +7994,13 @@ struct CalibratedWebClassifier {
 struct WebGuard {
     classifier: Option<AuxRole>,
     calibrated: Option<CalibratedWebClassifier>,
+    /// `[classifier] domains` includes `"injection"` but no classifier model
+    /// resolves (no `[classifier] model`, no `[roles] fast`, or no aux
+    /// handle). Screening is armed but unavailable: like the clearance path,
+    /// this must fail closed (calibrated `SoftDeny` warning tag) instead of
+    /// silently skipping the configured screening. Carries the configured
+    /// `soft_deny_threshold` so the fail-closed tag stays calibrated.
+    unavailable_soft: Option<f64>,
 }
 
 impl WebGuard {
@@ -7977,6 +8008,33 @@ impl WebGuard {
     /// warning (or blocked on calibrated `HardDeny`) and surfaces as a Note.
     async fn annotate(&self, tool: &str, output: &mut ToolOutput, events: &mpsc::Sender<Event>) {
         let markers = crate::hands::web::injection_markers(&output.content);
+        if let Some(soft) = self.unavailable_soft {
+            // Armed but unresolvable: the classifier module invariant forbids
+            // silently skipping configured screening — warn with the
+            // calibrated SoftDeny tag on every web result (the deterministic
+            // heuristic markers ride along), never skip and never Allow.
+            let result = crate::classifier::fail_closed(
+                soft,
+                "unavailable",
+                "injection screening configured but no classifier model resolves",
+            );
+            let mut prefix = if markers.is_empty() {
+                String::new()
+            } else {
+                let mut p = crate::hands::web::injection_warning_prefix(&markers);
+                p.push('\n');
+                p
+            };
+            prefix.push_str(&result.format_soft_deny_tag());
+            output.content = format!("{prefix}\n{}", output.content);
+            events
+                .send(Event::Note {
+                    message: format!("[web] {prefix} — in {tool} result"),
+                })
+                .await
+                .ok();
+            return;
+        }
         if let Some(cal) = &self.calibrated {
             let excerpt: String = output.content.chars().take(4_000).collect();
             let prompt = crate::classifier::injection_prompt(tool, &excerpt);
@@ -8713,7 +8771,10 @@ mod tests {
     };
     use ka_protocol::{Command, Event, Stop, Usage};
 
-    use super::{Gate, GuardRuntime, Voice, call_detail, cost_of, glob_match, loop_signature};
+    use super::{
+        Gate, GuardRuntime, Voice, call_detail, cost_of, glob_match, loop_signature,
+        read_target_args,
+    };
 
     #[test]
     fn system_prompt_core_stays_within_budget() {
@@ -15025,6 +15086,141 @@ tool_dialect = "codex_patch"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn classifier_injection_armed_but_unresolvable_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "ka-voice-classifier-inj-unavail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // `[classifier] domains = ["injection"]` with NO resolvable model
+        // (no `[classifier] model`, no `[roles] fast` reviewer): the guard
+        // is armed but unavailable and must fail closed with the calibrated
+        // SoftDeny warning tag — never silently skip screening.
+        let speaker = std::sync::Arc::new(ClassifierTestSpeaker::new(
+            Vec::new(),
+            r#"{"risk": 0.0, "label": "clean", "reason": "must never be consulted"}"#,
+        ));
+        let mut voice = Voice::new(
+            classifier_test_catalog(),
+            dir.clone(),
+            ka_protocol::Mode::Allow,
+            5,
+        )
+        .with_speaker(Wire::OpenaiChat, speaker.clone());
+        voice.set_classifier(crate::classifier::ClassifierRuntime {
+            model: None,
+            soft_deny_threshold: 0.45,
+            hard_deny_threshold: 0.85,
+            domains: vec!["injection".to_string()],
+            timeout: Duration::from_secs(2),
+        });
+        let guard = voice.web_guard();
+        let (evt_tx, mut evt_rx) = mpsc::channel(8);
+        let mut out = crate::hands::ToolOutput::ok("Totally benign page content.");
+        guard.annotate("web_fetch", &mut out, &evt_tx).await;
+        assert!(
+            out.content.contains("[classifier risk=")
+                && out.content.contains("no classifier model resolves"),
+            "armed-but-unavailable must prefix the fail-closed tag: {}",
+            out.content
+        );
+        assert!(!out.is_error, "SoftDeny warns, it does not block");
+        let note = evt_rx.recv().await.unwrap();
+        assert!(
+            matches!(&note, Event::Note { message } if message.contains("[web]") && message.contains("no classifier model resolves")),
+            "fail-closed screening must surface a Note: {note:?}"
+        );
+        assert_eq!(
+            speaker
+                .classifier_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no model is configured, so no probe may fire"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn contract_verify_override_classifies_matching_bash_as_verify_run() {
+        let dir =
+            std::env::temp_dir().join(format!("ka-voice-contract-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // No `[verify] test` — the contract's `verify` override must drive
+        // bash classification: `pytest -q` is a VerifyRun, not a plain
+        // mutation.
+        let speaker = std::sync::Arc::new(ClassifierTestSpeaker::new(
+            vec![("bash", serde_json::json!({ "command": "pytest -q" }))],
+            r#"{"risk": 0.0, "label": "safe", "reason": "n/a"}"#,
+        ));
+        let mut voice = Voice::new(
+            classifier_test_catalog(),
+            dir.clone(),
+            ka_protocol::Mode::Allow,
+            5,
+        )
+        .with_speaker(Wire::OpenaiChat, speaker);
+        voice.set_verify(crate::config::Verify::default());
+        voice.set_contract(Some(crate::contract::TaskContract {
+            outcome: "keep the test suite green".into(),
+            verify: Some("pytest -q".into()),
+            ..Default::default()
+        }));
+        let _ = drive_classifier_turn(&mut voice, "run the tests", None).await;
+        let obs = voice.take_verify_observations();
+        assert!(
+            obs.iter().any(|o| matches!(
+                o,
+                crate::verify::VerifyObservation::VerifyRun { command, .. }
+                    if command == "pytest -q"
+            )),
+            "contract verify override must classify matching bash as VerifyRun: {obs:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_map_read_targets_reach_taint_and_protect_checks() {
+        // code_map is a Clearance::Read hand resolving paths via the read
+        // hand: its `path` argument must flow through read_target_args so
+        // protected::read_reason and outside-workspace egress tainting
+        // apply to it like read/grep/glob.
+        let cwd = std::env::temp_dir().join(format!("ka-voice-code-map-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let inside = read_target_args("code_map", &serde_json::json!({ "path": "src/lib.rs" }));
+        assert_eq!(inside, vec!["src/lib.rs".to_string()]);
+        assert!(!crate::voice::is_outside_workspace(&cwd, "src/lib.rs"));
+
+        let outside = std::env::temp_dir().join("ka-code-map-elsewhere");
+        let targets = read_target_args(
+            "code_map",
+            &serde_json::json!({ "path": outside.display().to_string() }),
+        );
+        assert_eq!(targets, vec![outside.display().to_string()]);
+        assert!(
+            crate::voice::is_outside_workspace(&cwd, &targets[0]),
+            "an outside-workspace code_map read must taint egress"
+        );
+
+        // Sensitive parent directories protect code_map reads like plain
+        // reads (fail-closed egress for anything under them).
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        assert!(
+            crate::hands::protected::read_reason(&cwd, &format!("{home}/.ssh/id_ed25519"))
+                .is_some(),
+            "code_map target under ~/.ssh must be protected"
+        );
+
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[allow(clippy::await_holding_lock)]

@@ -72,5 +72,11 @@ required-features = ["test-util"]
 name = "team_contracts"
 required-features = ["test-util"]
 
+# feature_contracts drives `trust::test_support` (cfg-gated the same
+# way); featureless runs skip the suite instead of failing to compile.
+[[test]]
+name = "feature_contracts"
+required-features = ["test-util"]
+
 [lints]
 workspace = true

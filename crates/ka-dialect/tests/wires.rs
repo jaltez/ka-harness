@@ -1902,3 +1902,706 @@ async fn strict_tools_flag_emits_strict_on_openai_wires_only() {
         serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
     assert!(body["tools"][0].get("strict").is_none());
 }
+
+// ------------------------------------------------ strict schema validity
+
+/// REAL built-in tool parameter schemas, copied verbatim from
+/// ka-engine hands (read.rs, write.rs, bash.rs, glob.rs, grep.rs,
+/// map.rs, edit.rs). ka-dialect sits below ka-engine, so the specs
+/// ride as fixtures here; the edit entries cover all three
+/// ToolDialect variants. Strict-mode normalization must turn every
+/// one of these into an OpenAI strict-valid schema.
+fn real_builtin_tool_specs() -> Vec<ka_dialect::speaker::ToolSpec> {
+    fn spec(
+        name: &str,
+        description: &str,
+        parameters: serde_json::Value,
+    ) -> ka_dialect::speaker::ToolSpec {
+        ka_dialect::speaker::ToolSpec {
+            name: name.to_string(),
+            description: description.to_string(),
+            parameters,
+        }
+    }
+    vec![
+        spec(
+            "read",
+            "Read a file.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "offset": { "type": "integer" },
+                    "limit": { "type": "integer" },
+                    "hashes": { "type": "boolean" },
+                    "outline": { "type": "boolean" },
+                    "symbol": { "type": "string" },
+                    "archive_entry": { "type": "string" }
+                },
+                "required": ["path"]
+            }),
+        ),
+        spec(
+            "bash",
+            "Run a shell command.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "description": { "type": "string" },
+                    "timeout_ms": { "type": "integer" },
+                    "cwd": { "type": "string" },
+                    "raw": { "type": "boolean" }
+                },
+                "required": ["command"]
+            }),
+        ),
+        spec(
+            "write",
+            "Create or overwrite a file.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["path", "content"]
+            }),
+        ),
+        spec(
+            "glob",
+            "Find files by glob pattern.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" }
+                },
+                "required": ["pattern"]
+            }),
+        ),
+        spec(
+            "grep",
+            "Search file contents.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" },
+                    "glob": { "type": "string" }
+                },
+                "required": ["pattern"]
+            }),
+        ),
+        spec(
+            "code_map",
+            "Structural code map.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "symbol": { "type": "string" },
+                    "max_files": { "type": "integer" },
+                    "max_lines": { "type": "integer" }
+                }
+            }),
+        ),
+        spec(
+            "edit (native)",
+            "Edit files, native dialect.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "old": { "type": "string" },
+                    "new": { "type": "string" },
+                    "replace_all": { "type": "boolean" },
+                    "ops": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": { "type": "string", "enum": ["replace", "insert_after", "delete"] },
+                                "start": { "type": "string" },
+                                "end": { "type": "string" },
+                                "after": { "type": "string" },
+                                "content": { "type": "string" }
+                            },
+                            "required": ["op"]
+                        }
+                    },
+                    "edits": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "old": { "type": "string" },
+                                "new": { "type": "string" },
+                                "replace_all": { "type": "boolean" },
+                                "ops": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "op": { "type": "string", "enum": ["replace", "insert_after", "delete"] },
+                                            "start": { "type": "string" },
+                                            "end": { "type": "string" },
+                                            "after": { "type": "string" },
+                                            "content": { "type": "string" }
+                                        },
+                                        "required": ["op"]
+                                    }
+                                }
+                            },
+                            "required": ["path"]
+                        }
+                    }
+                }
+            }),
+        ),
+        spec(
+            "edit (claude)",
+            "Edit a file by exact replacement.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "file_path": { "type": "string" },
+                    "old_string": { "type": "string" },
+                    "new_string": { "type": "string" },
+                    "replace_all": { "type": "boolean" }
+                },
+                "required": ["file_path", "old_string", "new_string"],
+                "additionalProperties": false
+            }),
+        ),
+        spec(
+            "edit (codex)",
+            "Edit files via patch.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "patch": { "type": "string" },
+                    "path": { "type": "string" },
+                    "old": { "type": "string" },
+                    "new": { "type": "string" },
+                    "replace_all": { "type": "boolean" }
+                }
+            }),
+        ),
+        // delegate / debug: the hands whose OPTIONAL enum properties
+        // (delegate.agent, debug.mode) historically broke strict
+        // normalization — mirrors of the real hand schemas
+        // (delegate.rs `def()`, debug.rs `def()`).
+        spec(
+            "delegate",
+            "Run a subagent.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "enum": ["quick", "deep"],
+                        "description": "Which agent to run (required unless `tasks` is given)"
+                    },
+                    "task": { "type": "string" },
+                    "background": { "type": "boolean" },
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "agent": {
+                                    "type": "string",
+                                    "enum": ["quick", "deep"],
+                                    "description": "Which agent to run"
+                                },
+                                "task": { "type": "string" }
+                            },
+                            "required": ["agent", "task"]
+                        },
+                        "description": "Fan out: run several agents concurrently (max 4 at a time). Mutually exclusive with agent+task."
+                    }
+                },
+                "required": []
+            }),
+        ),
+        spec(
+            "debug",
+            "Drive the debugger.",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "probe", "break", "breaks", "clear", "continue", "next",
+                                 "step_in", "step_out", "pause", "threads", "stack", "vars",
+                                 "eval", "output", "sessions", "disconnect"]
+                    },
+                    "adapter": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["launch", "attach"], "description": "start (default launch)" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "breaks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "file": { "type": "string" },
+                                "lines": { "type": "array", "items": { "type": "integer" } }
+                            },
+                            "required": ["file", "lines"]
+                        }
+                    }
+                },
+                "required": ["action"]
+            }),
+        ),
+    ]
+}
+
+/// Recursively assert OpenAI strict-mode validity against the ORIGINAL
+/// (pre-normalization) schema: every object schema has
+/// `additionalProperties: false`, `required` covers every property, and
+/// every property that was optional in the original is nullable.
+fn assert_strict_valid(schema: &serde_json::Value, original: &serde_json::Value, where_: &str) {
+    let props = schema.get("properties");
+    let is_object =
+        schema.get("type").and_then(|v| v.as_str()) == Some("object") || props.is_some();
+    if is_object {
+        assert_eq!(
+            schema.get("additionalProperties"),
+            Some(&serde_json::json!(false)),
+            "{where_}: object missing additionalProperties:false"
+        );
+        let props = props.and_then(|v| v.as_object()).expect("properties");
+        let required = schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .expect("required array");
+        let orig_required: Vec<&str> = original
+            .get("required")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|r| r.as_str()).collect())
+            .unwrap_or_default();
+        for (name, def) in props {
+            assert!(
+                required.iter().any(|r| r.as_str() == Some(name.as_str())),
+                "{where_}: property {name} not in required"
+            );
+            let was_optional = !orig_required.contains(&name.as_str());
+            let nullable = match def.get("type") {
+                Some(serde_json::Value::String(t)) => t == "null",
+                Some(serde_json::Value::Array(types)) => {
+                    types.iter().any(|t| t.as_str() == Some("null"))
+                }
+                _ => def
+                    .get("anyOf")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("null"))
+                    })
+                    .unwrap_or(false),
+            };
+            assert!(
+                !was_optional || nullable,
+                "{where_}: optional property {name} must be nullable in strict mode"
+            );
+            // Arrays must carry `items` — strict mode fails closed on
+            // itemless arrays, so a normalized schema never has one.
+            let is_array = match def.get("type") {
+                Some(serde_json::Value::String(t)) => t == "array",
+                Some(serde_json::Value::Array(types)) => {
+                    types.iter().any(|t| t.as_str() == Some("array"))
+                }
+                _ => false,
+            };
+            assert!(
+                !is_array || def.get("items").is_some(),
+                "{where_}: array property {name} missing items in strict mode"
+            );
+            // The property's OWN original schema. (An enum check against
+            // the parent object schema never fires: the parent is an
+            // object schema, so `original.get("enum")` is always None.)
+            let orig_def = original
+                .get("properties")
+                .and_then(|v| v.as_object())
+                .and_then(|p| p.get(name))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            // Optional enums keep their value domain across the nullable
+            // encoding AND actually allow null: a type-array widening
+            // beside an enum without null still forbids null by
+            // intersection, so the encoding must carry a null enum value
+            // or a `{"type":"null"}` union branch.
+            if let Some(enum_vals) = orig_def.get("enum") {
+                let branches = def.get("anyOf").and_then(|v| v.as_array());
+                let kept = def.get("enum") == Some(enum_vals)
+                    || branches.is_some_and(|a| a.iter().any(|b| b.get("enum") == Some(enum_vals)));
+                assert!(
+                    kept,
+                    "{where_}/{name}: enum domain lost in strict normalization: {def}"
+                );
+                assert!(
+                    !enum_vals.as_array().is_some_and(|a| a.is_empty()),
+                    "{where_}/{name}: empty enum must fail closed, never normalize"
+                );
+                if was_optional {
+                    let allows_null = def
+                        .get("enum")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| a.iter().any(|v| v.is_null()))
+                        || branches.is_some_and(|a| {
+                            a.iter().any(|b| {
+                                b.get("type").and_then(|t| t.as_str()) == Some("null")
+                                    || b.get("enum")
+                                        .and_then(|v| v.as_array())
+                                        .is_some_and(|a| a.iter().any(|v| v.is_null()))
+                            })
+                        });
+                    assert!(
+                        allows_null,
+                        "{where_}/{name}: optional enum must allow null (null enum \
+                         value or anyOf null branch): {def}"
+                    );
+                }
+            }
+            assert_strict_valid(def, &orig_def, &format!("{where_}.{name}"));
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        let orig_items = original
+            .get("items")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        assert_strict_valid(items, &orig_items, &format!("{where_}[]"));
+    }
+}
+
+/// strict_tools over the REAL built-in tool specs: both OpenAI wires
+/// emit strict-valid normalized schemas (additionalProperties:false,
+/// required covers all props, optional props nullable) instead of the
+/// raw hand schemas that 400.
+#[tokio::test]
+async fn strict_tools_normalizes_real_builtin_tool_schemas() {
+    for (wire, speaker) in [
+        (
+            "openai_chat",
+            Box::new(OpenaiChat::new()) as Box<dyn ka_dialect::Speaker>,
+        ),
+        (
+            "openai_responses",
+            Box::new(OpenaiResponses::new()) as Box<dyn ka_dialect::Speaker>,
+        ),
+    ] {
+        let fixture = if wire == "openai_chat" {
+            OPENAI_BASIC
+        } else {
+            RESPONSES_BASIC
+        };
+        let (addr, captured) = serve_sse(fixture).await;
+        let dialect = dialect_for(
+            wire,
+            addr,
+            "[dialects.\"test/m\".flags]\nstrict_tools = true\n",
+        );
+        let mut req = request(dialect, "");
+        req.tools = real_builtin_tool_specs();
+        let _ = collect(speaker.as_ref(), req).await;
+        let raw = captured.lock().clone().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(
+            tools.len(),
+            11,
+            "{wire}: all built-in tools ride the request"
+        );
+        for tool in tools {
+            let (name, params) = if wire == "openai_chat" {
+                let f = &tool["function"];
+                assert_eq!(f["strict"], serde_json::json!(true));
+                (f["name"].as_str().unwrap().to_string(), &f["parameters"])
+            } else {
+                assert_eq!(tool["strict"], serde_json::json!(true));
+                (
+                    tool["name"].as_str().unwrap().to_string(),
+                    &tool["parameters"],
+                )
+            };
+            assert_eq!(
+                params["type"],
+                serde_json::json!("object"),
+                "{wire}/{name}: root must be an object schema"
+            );
+            let name_str = name.as_str();
+            let orig = real_builtin_tool_specs()
+                .into_iter()
+                .find(|s| s.name == name_str)
+                .unwrap_or_else(|| panic!("missing original spec for {name_str}"))
+                .parameters;
+            assert_strict_valid(params, &orig, &format!("{wire}/{name}"));
+        }
+        // Optional-property spot checks on the worst offenders.
+        let edit = tools
+            .iter()
+            .find(|t| {
+                let n = if wire == "openai_chat" {
+                    &t["function"]["name"]
+                } else {
+                    &t["name"]
+                };
+                n == "edit (native)"
+            })
+            .unwrap();
+        let edit_params = if wire == "openai_chat" {
+            &edit["function"]["parameters"]
+        } else {
+            &edit["parameters"]
+        };
+        assert_eq!(
+            edit_params["properties"]["ops"]["items"]["properties"]["op"]["enum"],
+            serde_json::json!(["replace", "insert_after", "delete"]),
+            "{wire}: enum carried through normalization"
+        );
+        let op_item = &edit_params["properties"]["ops"]["items"];
+        assert_eq!(
+            op_item["properties"]["end"]["type"],
+            serde_json::json!(["string", "null"]),
+            "{wire}: optional nested prop nullable via type array"
+        );
+        let edits_item = &edit_params["properties"]["edits"]["items"];
+        assert_eq!(
+            edits_item["properties"]["ops"]["type"],
+            serde_json::json!(["array", "null"]),
+            "{wire}: optional items prop normalized to array+null"
+        );
+        assert_eq!(
+            edits_item["properties"]["ops"]["items"]["properties"]["op"]["enum"],
+            serde_json::json!(["replace", "insert_after", "delete"]),
+            "{wire}: batch ops items schema carried through"
+        );
+        // delegate.agent / debug.mode: optional enums normalize to the
+        // anyOf(null-branch) shape — a type array beside an unchanged
+        // enum would forbid null by intersection and break constrained
+        // decoding of the optional property.
+        let delegate = tools
+            .iter()
+            .find(|t| {
+                let n = if wire == "openai_chat" {
+                    &t["function"]["name"]
+                } else {
+                    &t["name"]
+                };
+                n == "delegate"
+            })
+            .unwrap_or_else(|| panic!("{wire}: delegate rides the request"));
+        let delegate_params = if wire == "openai_chat" {
+            &delegate["function"]["parameters"]
+        } else {
+            &delegate["parameters"]
+        };
+        let agent = &delegate_params["properties"]["agent"];
+        assert_eq!(
+            agent["anyOf"],
+            serde_json::json!([
+                {
+                    "type": "string",
+                    "enum": ["quick", "deep"],
+                    "description": "Which agent to run (required unless `tasks` is given)"
+                },
+                { "type": "null" }
+            ]),
+            "{wire}: delegate.agent must normalize to anyOf with a null branch"
+        );
+        assert!(
+            agent.get("type").is_none(),
+            "{wire}: no type array beside the optional delegate.agent enum"
+        );
+        let debug = tools
+            .iter()
+            .find(|t| {
+                let n = if wire == "openai_chat" {
+                    &t["function"]["name"]
+                } else {
+                    &t["name"]
+                };
+                n == "debug"
+            })
+            .unwrap_or_else(|| panic!("{wire}: debug rides the request"));
+        let debug_params = if wire == "openai_chat" {
+            &debug["function"]["parameters"]
+        } else {
+            &debug["parameters"]
+        };
+        let mode = &debug_params["properties"]["mode"];
+        assert_eq!(
+            mode["anyOf"],
+            serde_json::json!([
+                {
+                    "type": "string",
+                    "enum": ["launch", "attach"],
+                    "description": "start (default launch)"
+                },
+                { "type": "null" }
+            ]),
+            "{wire}: debug.mode must normalize to anyOf with a null branch"
+        );
+        // The REQUIRED enum (debug.action) stays untouched — no null
+        // branch is added to a property the model must always supply.
+        assert_eq!(
+            debug_params["properties"]["action"]["enum"],
+            serde_json::json!([
+                "start",
+                "probe",
+                "break",
+                "breaks",
+                "clear",
+                "continue",
+                "next",
+                "step_in",
+                "step_out",
+                "pause",
+                "threads",
+                "stack",
+                "vars",
+                "eval",
+                "output",
+                "sessions",
+                "disconnect"
+            ]),
+            "{wire}: required debug.action enum carried verbatim"
+        );
+        assert!(
+            debug_params["properties"]["action"].get("anyOf").is_none(),
+            "{wire}: required enum gains no null branch"
+        );
+    }
+}
+
+/// Fallback: a tool whose schema cannot be normalized safely ($ref)
+/// rides WITHOUT "strict" and with its parameters untouched — an
+/// invalid strict request is never emitted.
+#[tokio::test]
+async fn strict_tools_skips_strict_for_unnormalizable_schema() {
+    let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+    let dialect = dialect_for(
+        "openai_chat",
+        addr,
+        "[dialects.\"test/m\".flags]\nstrict_tools = true\n",
+    );
+    let mut req = request(dialect, "");
+    req.tools = vec![ka_dialect::speaker::ToolSpec {
+        name: "external".into(),
+        description: "unnormalizable".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "a": { "$ref": "#/definitions/x" } }
+        }),
+    }];
+    let _ = collect(&OpenaiChat::new(), req).await;
+    let raw = captured.lock().clone().unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let f = &body["tools"][0]["function"];
+    assert!(f.get("strict").is_none(), "strict must be skipped");
+    assert_eq!(
+        f["parameters"]["properties"]["a"]["$ref"],
+        serde_json::json!("#/definitions/x"),
+        "original schema rides unchanged"
+    );
+}
+
+/// Structured output: a normalizable json_schema response schema is
+/// strict-normalized (additionalProperties:false, all-required +
+/// nullable) on both OpenAI wires.
+#[tokio::test]
+async fn structured_output_schema_is_strict_normalized() {
+    for (wire, speaker, fixture) in [
+        (
+            "openai_chat",
+            Box::new(OpenaiChat::new()) as Box<dyn ka_dialect::Speaker>,
+            OPENAI_BASIC,
+        ),
+        (
+            "openai_responses",
+            Box::new(OpenaiResponses::new()) as Box<dyn ka_dialect::Speaker>,
+            RESPONSES_BASIC,
+        ),
+    ] {
+        let (addr, captured) = serve_sse(fixture).await;
+        let dialect = dialect_for(wire, addr, "");
+        let req = request_with_schema(
+            request(dialect, ""),
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "answer": { "type": "integer" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["answer"]
+            }),
+        );
+        let _ = collect(speaker.as_ref(), req).await;
+        let raw = captured.lock().clone().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let schema = if wire == "openai_chat" {
+            &body["response_format"]["json_schema"]["schema"]
+        } else {
+            &body["text"]["format"]["schema"]
+        };
+        let strict = if wire == "openai_chat" {
+            &body["response_format"]["json_schema"]["strict"]
+        } else {
+            &body["text"]["format"]["strict"]
+        };
+        assert_eq!(*strict, serde_json::json!(true), "{wire}");
+        assert_eq!(
+            schema["additionalProperties"],
+            serde_json::json!(false),
+            "{wire}"
+        );
+        assert_eq!(
+            schema["required"],
+            serde_json::json!(["answer", "reason"]),
+            "{wire}: all props required"
+        );
+        assert_eq!(
+            schema["properties"]["reason"]["type"],
+            serde_json::json!(["string", "null"]),
+            "{wire}: optional prop nullable"
+        );
+    }
+}
+
+/// Structured output: an unnormalizable schema ($ref) rides with
+/// strict = false and unchanged — an invalid strict request is never
+/// emitted.
+#[tokio::test]
+async fn structured_output_skips_strict_for_unnormalizable_schema() {
+    let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+    let dialect = dialect_for("openai_chat", addr, "");
+    let req = request_with_schema(
+        request(dialect, ""),
+        serde_json::json!({
+            "type": "object",
+            "properties": { "a": { "$ref": "#/definitions/x" } }
+        }),
+    );
+    let _ = collect(&OpenaiChat::new(), req).await;
+    let raw = captured.lock().clone().unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let js = &body["response_format"]["json_schema"];
+    assert_eq!(
+        js["strict"],
+        serde_json::json!(false),
+        "strict must be skipped"
+    );
+    assert_eq!(
+        js["schema"]["properties"]["a"]["$ref"],
+        serde_json::json!("#/definitions/x"),
+        "original schema rides unchanged"
+    );
+}

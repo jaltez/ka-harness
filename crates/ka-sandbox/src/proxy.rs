@@ -48,13 +48,35 @@ const MAX_HEAD: usize = 32 * 1024;
 /// Cap on the first request line of a CONNECT.
 const MAX_LINE: usize = 8 * 1024;
 
-/// `NO_PROXY` value injected into sandbox children: loopback targets are
-/// exempt because the proxy itself always refuses loopback destinations
-/// (anti-rebinding guard) — routing them through the proxy would only
-/// produce a confusing 403 where a direct refusal is clearer. Whether a
-/// direct loopback connection succeeds is the backend's raw-socket
-/// stance, exactly as for any other bypass.
+/// `NO_PROXY` value injected into sandbox children WHILE NO control-plane
+/// ports are registered: loopback targets are exempt because the proxy
+/// itself always refuses loopback destinations (anti-rebinding guard) —
+/// routing them through the proxy would only produce a confusing 403
+/// where a direct refusal is clearer. Whether a direct loopback
+/// connection succeeds is the backend's raw-socket stance, exactly as
+/// for any other bypass. Once [`crate::register_control_port`] arms the
+/// registry (or `KA_CONTROL_PORTS` is inherited), [`no_proxy_value`]
+/// drops this exemption so loopback flows through the proxy and
+/// `check_control_port` can refuse it (CVE-2026-82533).
 pub const NO_PROXY_LOOPBACK: &str = "localhost,127.0.0.1,::1";
+
+/// The `NO_PROXY`/`no_proxy` value for sandbox children. With no
+/// registered control-plane ports this is [`NO_PROXY_LOOPBACK`]. Once
+/// ports are registered — in-process via `register_control_port`, or
+/// inherited through `KA_CONTROL_PORTS` — the loopback exemption is
+/// dropped: a proxy-honoring client (curl/wget/git/requests) with
+/// `localhost` in NO_PROXY would skip the proxy and connect straight to
+/// the control plane, bypassing `check_control_port`. The explicit
+/// empty value also overrides any NO_PROXY inherited from the parent
+/// environment (firejail keeps it; the vars are applied last) — fail
+/// closed.
+fn no_proxy_value() -> String {
+    if crate::control_ports_env().is_some() {
+        String::new()
+    } else {
+        NO_PROXY_LOOPBACK.to_string()
+    }
+}
 
 /// Normalized proxy domain lists: lowercase, `*.example.com` folded to
 /// `example.com` (the wildcard spelling and the bare suffix spelling
@@ -432,7 +454,8 @@ impl Drop for NetProxy {
 pub struct ProxyEnv {
     /// The bound loopback address of the live proxy.
     pub addr: SocketAddr,
-    /// `NO_PROXY` value (loopback exemption).
+    /// `NO_PROXY` value (loopback exemption unless control-plane ports
+    /// are registered — then empty so loopback rides the proxy).
     pub no_proxy: String,
 }
 
@@ -506,7 +529,7 @@ pub fn proxy_env(policy: &Policy) -> Result<Option<ProxyEnv>, String> {
     };
     Ok(Some(ProxyEnv {
         addr,
-        no_proxy: NO_PROXY_LOOPBACK.to_string(),
+        no_proxy: no_proxy_value(),
     }))
 }
 
@@ -1389,6 +1412,59 @@ pub(crate) mod tests {
         let revived = proxy_env(&restricted).unwrap().unwrap();
         assert_ne!(revived.addr, env.addr, "a fresh listener after shutdown");
         // leave the global clean for other tests
+        stop_proxy();
+    }
+
+    #[test]
+    fn proxy_env_drops_loopback_no_proxy_while_control_ports_registered() {
+        let _guard = PROXY_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        crate::clear_control_ports_for_tests();
+        let restricted = Policy::Fs {
+            allow_write: Vec::new(),
+            allow_net: false,
+            pass_env: Vec::new(),
+            net: NetDomains {
+                allow: vec!["example.com".into()],
+                deny: Vec::new(),
+            },
+            protect_git_internals: true,
+        };
+        // without registered control ports the loopback exemption stands
+        let env = proxy_env(&restricted)
+            .unwrap()
+            .expect("restricted policy starts the proxy");
+        assert_eq!(env.no_proxy, NO_PROXY_LOOPBACK);
+        assert_eq!(no_proxy_value(), NO_PROXY_LOOPBACK);
+        // registering a control-plane port (ka serve) drops the exemption:
+        // loopback must flow through the proxy so check_control_port can
+        // refuse requests to the control plane (CVE-2026-82533)
+        crate::register_control_port(9411);
+        assert!(crate::is_control_port(9411));
+        assert_eq!(
+            no_proxy_value(),
+            "",
+            "loopback exemption must go while control-plane ports are registered"
+        );
+        let env = proxy_env(&restricted).unwrap().expect("proxy live");
+        assert_eq!(env.no_proxy, "");
+        for name in ["NO_PROXY", "no_proxy"] {
+            assert!(
+                env.vars().iter().any(|(k, v)| k == name && v.is_empty()),
+                "{name} must be explicitly empty so an inherited NO_PROXY \
+                 cannot restore the exemption: {:?}",
+                env.vars()
+            );
+        }
+        // other NO_PROXY semantics untouched: the proxy URL vars stay
+        assert!(
+            env.vars()
+                .iter()
+                .any(|(k, v)| k == "HTTP_PROXY" && v.as_str() == env.url()),
+            "{:?}",
+            env.vars()
+        );
+        // leave the process-global state clean for sibling tests
+        crate::clear_control_ports_for_tests();
         stop_proxy();
     }
 

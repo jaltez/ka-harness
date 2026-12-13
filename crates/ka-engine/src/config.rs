@@ -2373,6 +2373,26 @@ impl Config {
         }
     }
 
+    /// Apply `other` on top of `self`, then re-validate the merged
+    /// configuration's cross-field invariants.
+    ///
+    /// [`Config::parse_layer`] validates each layer in isolation, so a
+    /// *cross-layer* inversion (e.g. the user sets
+    /// `soft_deny_threshold = 0.70` / `hard_deny_threshold = 0.85` and a
+    /// project overlay lowers `hard_deny_threshold` to `0.60`) passes both
+    /// per-layer checks while breaking the merged invariant — in
+    /// `decide_from_score` the hard threshold is checked first, making
+    /// `SoftDeny` unreachable. Layered loaders must use this instead of
+    /// bare [`Config::overlay`] so merged-config violations fail loudly
+    /// with the strict-config error style.
+    pub fn overlay_checked(&mut self, other: Config) -> Result<(), ConfigError> {
+        self.overlay(other);
+        self.validate().map_err(|message| ConfigError::Parse {
+            origin: "merged config".to_string(),
+            message,
+        })
+    }
+
     /// Merge-dedupe helper for the accumulate-style array keys
     /// (CFG-03): upper-layer entries append in order, exact duplicates
     /// stay single.
@@ -4623,7 +4643,7 @@ rules = [
 
 #[cfg(test)]
 mod tui_config_tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     /// Batch 5: [tui] theme/status_line/title/notify vocabulary is
@@ -5154,6 +5174,41 @@ timeout_ms = 2500
                 "config schema missing {key:?}"
             );
         }
+    }
+
+    #[test]
+    fn overlay_checked_rejects_cross_layer_threshold_inversion() {
+        let mut base = Config::parse_layer(
+            "[classifier]\nsoft_deny_threshold = 0.70\nhard_deny_threshold = 0.85\n",
+            "user",
+        )
+        .unwrap();
+
+        // A project overlay lowering `hard_deny_threshold` below the user's
+        // `soft_deny_threshold` inverts the merged invariant: per-layer
+        // validation cannot see it, so `overlay_checked` must re-validate
+        // and fail loudly.
+        let overlay =
+            Config::parse_layer("[classifier]\nhard_deny_threshold = 0.60\n", "project").unwrap();
+        let err = base
+            .overlay_checked(overlay)
+            .expect_err("inverted merged thresholds must fail loudly");
+        assert!(
+            err.to_string().contains("hard_deny_threshold"),
+            "error must name the inverted key: {err}"
+        );
+
+        // A compatible overlay merges cleanly.
+        let mut base = Config::parse_layer(
+            "[classifier]\nsoft_deny_threshold = 0.70\nhard_deny_threshold = 0.85\n",
+            "user",
+        )
+        .unwrap();
+        let compatible =
+            Config::parse_layer("[classifier]\nhard_deny_threshold = 0.90\n", "project").unwrap();
+        base.overlay_checked(compatible)
+            .expect("compatible overlay must validate");
+        assert!((base.classifier.effective_hard_deny_threshold() - 0.90).abs() < 1e-9);
     }
 
     #[test]

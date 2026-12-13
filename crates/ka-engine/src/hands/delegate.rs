@@ -163,7 +163,11 @@ track it with the tasks tool.",
                 "required": []
             }),
             clearance: Clearance::Read,
-            read_only: true,
+            // Delegates spawn worktree-isolated agents and background
+            // runners that mutate state, so crash recovery must NOT
+            // blind-retry an interrupted delegate call: `run_admitted_call`
+            // only marks WAL intents idempotent for read-only hands.
+            read_only: false,
         }
     }
 
@@ -1140,7 +1144,10 @@ mod tests {
         let d = hand().def();
         assert_eq!(d.name, "delegate");
         assert_eq!(d.clearance, Clearance::Read);
-        assert!(d.read_only);
+        assert!(
+            !d.read_only,
+            "delegate mutates worktrees; it is not read-only"
+        );
         assert!(
             d.description.contains("reviewer: reviews diffs"),
             "{}",
@@ -1154,6 +1161,22 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(enum_names, vec!["reviewer", "scout"]);
+    }
+
+    /// Mirrors `run_admitted_call`'s WAL idempotent computation: a hand is
+    /// only crash-recovery idempotent when it is read-only AND resolves to
+    /// `Clearance::Read`. Delegate must never qualify — it spawns
+    /// worktree-mutating agents and detached background runners.
+    #[test]
+    fn delegate_wal_intent_is_not_idempotent() {
+        let h = hand();
+        let d = h.def();
+        let idempotent = d.read_only && h.clearance_for(&serde_json::json!({})) == Clearance::Read;
+        assert!(
+            !idempotent,
+            "delegate WAL intents must not be marked idempotent"
+        );
+        assert!(!d.read_only);
     }
 
     #[tokio::test]

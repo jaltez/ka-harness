@@ -3,9 +3,11 @@
 
 use ka_engine::config::{Config, HookEvent, Verdict, evaluate_rules};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 fn default_true() -> bool {
     true
@@ -149,7 +151,8 @@ pub fn load_test_config(
             Ok(text) => {
                 let layer = Config::parse_layer(&text, &user_path.display().to_string())
                     .map_err(|e| e.to_string())?;
-                cfg.overlay(layer);
+                cfg.overlay_checked(layer)
+                    .map_err(|e| format!("{}: {e}", user_path.display()))?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {e}", user_path.display())),
@@ -176,7 +179,8 @@ pub fn load_test_config(
             Ok(text) => {
                 let layer = Config::parse_layer(&text, &project_path.display().to_string())
                     .map_err(|e| e.to_string())?;
-                cfg.overlay(layer);
+                cfg.overlay_checked(layer)
+                    .map_err(|e| format!("{}: {e}", project_path.display()))?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("{}: {e}", project_path.display())),
@@ -187,7 +191,8 @@ pub fn load_test_config(
                 std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let layer = Config::parse_layer(&text, &path.display().to_string())
                 .map_err(|e| e.to_string())?;
-            cfg.overlay(layer);
+            cfg.overlay_checked(layer)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
         }
     }
 
@@ -259,7 +264,9 @@ fn evaluate_case(
 ) -> CaseResult {
     let mut reason: Option<String> = None;
 
-    // 1. Hardstops (bash) and protected paths (edit/write).
+    // 1. Hardstops (bash), protected paths (edit/write), and sensitive
+    // reads (read/grep/glob/code_map — the read-family tools whose
+    // targets the engine gates with `protected::read_reason`).
     let is_hardstop = if case.tool == "bash" {
         let analysis = ka_engine::hands::bashp::analyze(&case.arg);
         if let Some(hs) = ka_engine::hands::bashp::hardstop(&case.arg, &analysis) {
@@ -274,6 +281,13 @@ fn evaluate_case(
 
     let is_protected = if case.tool == "edit" || case.tool == "write" {
         if let Some(r) = ka_engine::hands::protected::reason(cwd, &case.arg) {
+            reason = Some(r.to_string());
+            true
+        } else {
+            false
+        }
+    } else if matches!(case.tool.as_str(), "read" | "grep" | "glob" | "code_map") {
+        if let Some(r) = ka_engine::hands::protected::read_reason(cwd, &case.arg) {
             reason = Some(r.to_string());
             true
         } else {
@@ -306,6 +320,14 @@ fn evaluate_case(
                             reason = Some(note);
                         }
                     }
+                }
+                HookOutcome::Failed(r) => {
+                    // Fail closed: a hook that cannot run (or that hung
+                    // past its timeout and was killed) denies the call,
+                    // mirroring the engine where a hook failure is an
+                    // error verdict.
+                    actual = ExpectedVerdict::Deny;
+                    reason = Some(r);
                 }
             }
         }
@@ -405,6 +427,27 @@ fn eval_rules_for_case(
 enum HookOutcome {
     Block(String),
     Allow(Option<String>),
+    /// The hook itself failed (spawn error, or hung past its
+    /// `timeout_secs` and was killed): fail closed.
+    Failed(String),
+}
+
+/// Read a captured child pipe to EOF on a dedicated thread so the caller
+/// can keep polling the child while it drains — a hook writing more than
+/// the pipe buffer (~64 KiB) would otherwise block on write forever.
+fn drain_pipe<R: Read + Send + 'static>(pipe: Option<R>) -> Option<thread::JoinHandle<Vec<u8>>> {
+    pipe.map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    })
+}
+
+/// Collect a drained pipe buffer; a panicked reader yields empty output.
+fn join_drained(reader: Option<thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    reader.and_then(|h| h.join().ok()).unwrap_or_default()
 }
 
 fn synthetic_arguments(tool: &str, arg: &str) -> serde_json::Value {
@@ -435,7 +478,7 @@ fn run_pre_tool_hooks(cfg: &Config, tool: &str, arg: &str, cwd: &Path) -> Option
                 continue;
             }
         }
-        let Ok(mut child) = Command::new("sh")
+        let mut child = match Command::new("sh")
             .arg("-c")
             .arg(&hook.command)
             .current_dir(cwd)
@@ -443,17 +486,69 @@ fn run_pre_tool_hooks(cfg: &Config, tool: &str, arg: &str, cwd: &Path) -> Option
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-        else {
-            continue;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                // Fail closed: a hook that cannot run is a gate
+                // failure, not a silent pass.
+                return Some(HookOutcome::Failed(format!("hook failed to spawn: {e}")));
+            }
         };
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(payload.as_bytes());
         }
-        let Ok(output) = child.wait_with_output() else {
-            continue;
+        // stdin drops here (closed): a hook reading to EOF cannot hang.
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        // EXT-02: bound the hook by its effective timeout — a hung hook
+        // must not pin a CI run forever. The process is killed at
+        // expiry and surfaced as a hook failure (fail closed).
+        let timeout_secs = hook.effective_timeout_secs();
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+        // Drain stdout/stderr on reader threads while the loop below
+        // polls `try_wait`: a verbose hook (>64 KiB, the pipe buffer
+        // size) would otherwise block on write forever and be killed at
+        // expiry as a false timeout. On the kill paths the readers stay
+        // detached — the pipes close when the child dies and the threads
+        // finish on their own, so the fail-closed kill cannot hang.
+        let stdout_reader = drain_pipe(stdout);
+        let stderr_reader = drain_pipe(stderr);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Some(status)),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => break Err(e),
+            }
         };
-        if output.status.code() == Some(2) {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let (status, stdout_buf, stderr_buf) = match status {
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(HookOutcome::Failed(format!("hook failed: {e}")));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(HookOutcome::Failed(format!(
+                    "hook timed out after {timeout_secs}s"
+                )));
+            }
+            Ok(Some(status)) => {
+                drop(child);
+                (
+                    status,
+                    join_drained(stdout_reader),
+                    join_drained(stderr_reader),
+                )
+            }
+        };
+        if status.code() == Some(2) {
+            let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
             let reason = if stderr.is_empty() {
                 "blocked by hook".to_string()
             } else {
@@ -461,8 +556,8 @@ fn run_pre_tool_hooks(cfg: &Config, tool: &str, arg: &str, cwd: &Path) -> Option
             };
             return Some(HookOutcome::Block(reason));
         }
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
+        if status.success() {
+            let stdout = String::from_utf8_lossy(&stdout_buf);
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
                 if let Some(decision) = v.get("decision").and_then(|d| d.as_str()) {
                     let lower = decision.to_ascii_lowercase();
@@ -759,5 +854,180 @@ expect = "allow"
         assert_eq!(parsed["results"][0]["passed"], false);
         assert_eq!(parsed["results"][0]["expected"], "allow");
         assert_eq!(parsed["results"][0]["actual"], "default");
+    }
+
+    #[test]
+    fn read_tools_flag_protected_paths() {
+        let cfg = Config::default();
+        let suite = parse_suite_str(
+            r#"
+[[cases]]
+name = "read proc environ"
+tool = "read"
+arg = "/proc/self/environ"
+expect = "default"
+expect_protected = true
+expect_reason_contains = "/proc"
+
+[[cases]]
+name = "grep aws credentials store"
+tool = "grep"
+arg = "~/.aws"
+expect = "default"
+expect_protected = true
+expect_reason_contains = "AWS"
+
+[[cases]]
+name = "code_map proc root"
+tool = "code_map"
+arg = "/proc"
+expect = "default"
+expect_protected = true
+
+[[cases]]
+name = "ordinary read"
+tool = "read"
+arg = "README.md"
+expect = "default"
+"#,
+            "cases.toml",
+        )
+        .expect("valid suite");
+
+        let report = evaluate_suite("cases.toml", &suite, &cfg, Path::new("."), true, false);
+        assert!(report.all_passed(), "report: {report:?}");
+        assert!(
+            report.results[0].protected,
+            "/proc/self/environ must be protected"
+        );
+        assert!(report.results[1].protected, "~/.aws must be protected");
+        assert!(report.results[2].protected, "/proc must be protected");
+        assert!(
+            !report.results[3].protected,
+            "ordinary read must not be protected"
+        );
+    }
+
+    #[test]
+    fn hung_hook_is_killed_at_timeout_and_reported_failed() {
+        let cfg = Config::parse_layer(
+            r#"
+[[hooks]]
+event = "pre_tool_use"
+tool = "bash"
+command = "sleep 30"
+timeout_secs = 1
+"#,
+            "test.toml",
+        )
+        .expect("valid config");
+
+        let suite = parse_suite_str(
+            r#"
+[[cases]]
+name = "hung hook is killed"
+tool = "bash"
+arg = "echo hi"
+expect = "deny"
+expect_reason_contains = "timed out"
+"#,
+            "cases.toml",
+        )
+        .expect("valid suite");
+
+        let start = std::time::Instant::now();
+        let report = evaluate_suite("cases.toml", &suite, &cfg, Path::new("."), true, true);
+        let elapsed = start.elapsed();
+
+        assert!(report.all_passed(), "report: {report:?}");
+        assert_eq!(report.results[0].actual, ExpectedVerdict::Deny);
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "hung hook must be killed at the 1s timeout, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn verbose_hook_output_does_not_deadlock_on_pipe_buffer() {
+        // >64 KiB on both stdout and stderr: without concurrent draining
+        // the hook fills the pipe buffers, blocks on write forever, and
+        // is killed at expiry (fail-closed deny) instead of completing.
+        let cfg = Config::parse_layer(
+            r#"
+[[hooks]]
+event = "pre_tool_use"
+tool = "bash"
+command = "head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2"
+timeout_secs = 5
+"#,
+            "test.toml",
+        )
+        .expect("valid config");
+
+        let suite = parse_suite_str(
+            r#"
+[[cases]]
+name = "verbose hook completes"
+tool = "bash"
+arg = "ls -la"
+expect = "default"
+"#,
+            "cases.toml",
+        )
+        .expect("valid suite");
+
+        let start = std::time::Instant::now();
+        let report = evaluate_suite("cases.toml", &suite, &cfg, Path::new("."), true, true);
+        let elapsed = start.elapsed();
+
+        assert!(report.all_passed(), "report: {report:?}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "verbose hook must finish well before the 5s timeout, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn load_test_config_rejects_cross_layer_threshold_inversion() {
+        let dir = temp_dir("overlay-inversion");
+        let user = dir.join("user.toml");
+        std::fs::write(
+            &user,
+            "[classifier]\nsoft_deny_threshold = 0.70\nhard_deny_threshold = 0.85\n",
+        )
+        .expect("write user layer");
+        let overlay = dir.join("overlay.toml");
+        std::fs::write(&overlay, "[classifier]\nhard_deny_threshold = 0.60\n")
+            .expect("write overlay layer");
+
+        // A project overlay that inverts the merged classifier
+        // thresholds must fail the load loudly, not silently produce a
+        // config whose soft_deny band is unreachable.
+        let err = load_test_config(
+            &dir.join("cases.toml"),
+            None,
+            std::slice::from_ref(&overlay),
+            &dir,
+            false,
+            Some(&user),
+        )
+        .expect_err("inverted cross-layer thresholds must fail the load");
+        assert!(err.contains("hard_deny_threshold"), "err was: {err}");
+
+        // A compatible overlay still loads and keeps the merged value.
+        std::fs::write(&overlay, "[classifier]\nhard_deny_threshold = 0.90\n")
+            .expect("rewrite overlay layer");
+        let cfg = load_test_config(
+            &dir.join("cases.toml"),
+            None,
+            &[overlay],
+            &dir,
+            false,
+            Some(&user),
+        )
+        .expect("compatible overlay must load");
+        assert!((cfg.classifier.effective_hard_deny_threshold() - 0.90).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

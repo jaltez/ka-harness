@@ -113,15 +113,21 @@ fn canonicalize_walk(path: &Path) -> (PathBuf, bool) {
 /// True iff `lower` (already normalized with `/` separators and ASCII
 /// lowercased) targets a sensitive Linux `/proc` process inspection entry:
 /// `/proc/self/{environ,cmdline,maps,mem,fd,fd/*}`, the numeric-PID and
-/// `thread-self` / `task/<tid>` equivalents, or `/proc/{self,<pid>}` itself
-/// (which a directory search like `grep` would traverse into `environ`).
+/// `thread-self` / `task/<tid>` equivalents, `/proc/{self,<pid>}` itself
+/// (which a directory search like `grep` would traverse into `environ`),
+/// or bare `/proc` — the walker root every one of those entries sits
+/// under (a directory search traverses all of them).
 fn is_sensitive_proc_path(lower: &str) -> bool {
+    if lower == "/proc" {
+        return true;
+    }
     let Some(rest) = lower.strip_prefix("/proc/") else {
         return false;
     };
     let mut parts = rest.split('/').filter(|s| !s.is_empty());
     let Some(scope) = parts.next() else {
-        return false;
+        // `/proc/` trailing-separator form: still the bare root.
+        return true;
     };
     let is_proc_scope = scope == "self"
         || scope == "thread-self"
@@ -386,22 +392,29 @@ pub fn read_reason(cwd: &Path, raw: &str) -> Option<&'static str> {
                 }
             }
         }
-        // GPG private key store
-        if path_starts_with_dir_ci(&path, &home_target(".gnupg/private-keys-v1.d")) {
+        // GPG private key store: the whole directory (private-keys-v1.d,
+        // ownertrust, gpg.conf), not just the key leaves
+        if path_starts_with_dir_ci(&path, &home_target(".gnupg")) {
             return Some("GPG private keys");
         }
-        // Cloud, container, registry, and package-manager credentials
-        if path_eq_ci(&path, &home_target(".aws/credentials")) {
-            return Some("AWS credentials");
+        // Cloud, container, registry, and package-manager credential
+        // stores: the whole parent directory, so a directory walk
+        // (`ignore` skips only hidden entries; `config`, `credentials`
+        // and `config.json` are not hidden) cannot lift the leaves
+        // around the exact file names.
+        for (dir, why) in [
+            (home_target(".aws"), "AWS credentials"),
+            (home_target(".kube"), "Kubernetes credentials"),
+            (home_target(".docker"), "Docker registry credentials"),
+            (home_target(".cargo"), "Cargo registry credentials"),
+        ] {
+            if path_starts_with_dir_ci(&path, &dir) {
+                return Some(why);
+            }
         }
+        // credential files sitting directly in HOME (no parent store)
         if path_eq_ci(&path, &home_target(".netrc")) {
             return Some("netrc credentials");
-        }
-        if path_eq_ci(&path, &home_target(".docker/config.json")) {
-            return Some("Docker registry credentials");
-        }
-        if path_eq_ci(&path, &home_target(".kube/config")) {
-            return Some("Kubernetes credentials");
         }
         if path_eq_ci(&path, &home_target(".npmrc")) {
             return Some("npm credentials");
@@ -409,29 +422,25 @@ pub fn read_reason(cwd: &Path, raw: &str) -> Option<&'static str> {
         if path_eq_ci(&path, &home_target(".pypirc")) {
             return Some("PyPI credentials");
         }
-        if path_eq_ci(&path, &home_target(".cargo/credentials"))
-            || path_eq_ci(&path, &home_target(".cargo/credentials.toml"))
-        {
-            return Some("Cargo registry credentials");
-        }
     }
 
     // Env-overridden credential locations (GNUPGHOME, CARGO_HOME,
-    // DOCKER_CONFIG, AWS_SHARED_CREDENTIALS_FILE).
+    // DOCKER_CONFIG, AWS_SHARED_CREDENTIALS_FILE): the same parent-
+    // directory posture as the HOME defaults above; AWS's override
+    // names a single file and stays file-exact (its parent may be an
+    // arbitrary scratch directory).
     if let Some(gnupg) = env_dir("GNUPGHOME") {
-        if path_starts_with_dir_ci(&path, &gnupg.join("private-keys-v1.d")) {
+        if path_starts_with_dir_ci(&path, &gnupg) {
             return Some("GPG private keys");
         }
     }
     if let Some(cargo_home) = env_dir("CARGO_HOME") {
-        if path_eq_ci(&path, &cargo_home.join("credentials"))
-            || path_eq_ci(&path, &cargo_home.join("credentials.toml"))
-        {
+        if path_starts_with_dir_ci(&path, &cargo_home) {
             return Some("Cargo registry credentials");
         }
     }
     if let Some(docker_cfg) = env_dir("DOCKER_CONFIG") {
-        if path_eq_ci(&path, &docker_cfg.join("config.json")) {
+        if path_starts_with_dir_ci(&path, &docker_cfg) {
             return Some("Docker registry credentials");
         }
     }
@@ -646,5 +655,42 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn read_reason_covers_credential_parent_directories_and_bare_proc() {
+        let cwd = Path::new("/w/proj");
+        let blocked = [
+            "/proc",
+            "/proc/",
+            // non-hidden leaves a `.hidden(true)` directory walk would read
+            "~/.aws",
+            "~/.aws/config",
+            "~/.aws/credentials",
+            "~/.kube",
+            "~/.kube/config",
+            "~/.docker",
+            "~/.docker/config.json",
+            "~/.cargo",
+            "~/.cargo/credentials.toml",
+            "~/.gnupg",
+            "~/.gnupg/gpg.conf",
+        ];
+        for path in blocked {
+            assert!(
+                read_reason(cwd, path).is_some(),
+                "credential parent directory / bare /proc must be protected: {path}"
+            );
+        }
+        // /proc/self is a live symlink, so the canonicalizing walk keeps
+        // every /proc/self/* leaf protected (fail-closed); /proc's
+        // world-readable system files stay ordinary
+        assert!(
+            read_reason(cwd, "/proc/self/status").is_some(),
+            "/proc/self/* stays protected: the walk resolves the self link"
+        );
+        assert_eq!(read_reason(cwd, "/proc/cpuinfo"), None);
+        assert_eq!(read_reason(cwd, "/proc/meminfo"), None);
+        assert_eq!(read_reason(cwd, "src/main.rs"), None);
     }
 }

@@ -162,7 +162,7 @@ pub fn spawn_full(
     catalog: ka_dialect::Catalog,
     strand: StrandChoice,
 ) -> EngineHandle {
-    spawn_speaked(config, catalog, strand, None, None)
+    spawn_speaked(config, catalog, strand, None, None).0
 }
 
 /// Optional cassette mode for `spawn_with_cassette`.
@@ -231,7 +231,8 @@ pub fn spawn_with_cassette(
         strand,
         Some(SpeakerOverride::Many(overrides)),
         None,
-    ))
+    )
+    .0)
 }
 
 /// Spawn with a scripted speaker for one wire (contract tests): the
@@ -245,6 +246,27 @@ pub fn spawn_with_speaker(
     wire: ka_dialect::Wire,
     speaker: std::sync::Arc<dyn ka_dialect::speaker::Speaker>,
 ) -> EngineHandle {
+    spawn_speaked(
+        config,
+        catalog,
+        strand,
+        Some(SpeakerOverride::One(wire, speaker)),
+        None,
+    )
+    .0
+}
+
+/// [`spawn_with_speaker`] plus the engine task handle: crash tests abort
+/// the task mid-turn to leave the WAL exactly as a killed process would
+/// (dangling `Started` intent, no unwind-time healing).
+#[cfg(test)]
+pub(crate) fn spawn_with_speaker_and_task(
+    config: Config,
+    catalog: ka_dialect::Catalog,
+    strand: StrandChoice,
+    wire: ka_dialect::Wire,
+    speaker: std::sync::Arc<dyn ka_dialect::speaker::Speaker>,
+) -> (EngineHandle, tokio::task::JoinHandle<()>) {
     spawn_speaked(
         config,
         catalog,
@@ -275,6 +297,7 @@ pub fn spawn_with_team_speakers(
         Some(SpeakerOverride::One(wire, speaker)),
         Some(member_speakers),
     )
+    .0
 }
 
 fn spawn_speaked(
@@ -283,10 +306,10 @@ fn spawn_speaked(
     strand: StrandChoice,
     speaker: Option<SpeakerOverride>,
     team_speakers: Option<crate::hands::teams::MemberSpeakers>,
-) -> EngineHandle {
+) -> (EngineHandle, tokio::task::JoinHandle<()>) {
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     let (evt_tx, evt_rx) = mpsc::channel(256);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         if let Err(e) = run(
             cmd_rx,
             evt_tx,
@@ -305,10 +328,13 @@ fn spawn_speaked(
             eprintln!("ka engine ended: {e}");
         }
     });
-    EngineHandle {
-        commands: cmd_tx,
-        events: evt_rx,
-    }
+    (
+        EngineHandle {
+            commands: cmd_tx,
+            events: evt_rx,
+        },
+        task,
+    )
 }
 
 /// Spawn one EXT-12 team member: a full engine session on a fresh
@@ -789,6 +815,9 @@ struct EngineState {
     verify_tracker: crate::verify::VerifyTracker,
     /// Honesty-guard follow-up turns spent on the current user prompt.
     honesty_retries: u32,
+    /// One-shot latch for the require_fresh_pass-without-verify-command
+    /// honesty-guard note (reset with `honesty_retries` per user prompt).
+    verify_unavailable_noted: bool,
     /// `[routing]` adaptive effort & stall-escalation configuration.
     routing: crate::config::Routing,
     /// Raw `[roles]` table for expanding `@role` routing escalation targets.
@@ -964,6 +993,7 @@ impl From<Config> for EngineState {
             verify_round_done: false,
             verify_tracker: crate::verify::VerifyTracker::default(),
             honesty_retries: 0,
+            verify_unavailable_noted: false,
             routing: c.routing,
             routing_roles: c.roles,
             routing_base_model: None,
@@ -1676,6 +1706,11 @@ async fn run(
             features.clone(),
             ctx.events.clone(),
             fast_role,
+            // The session's child-env policy: the router's bash
+            // special-case runs the session's BashHand so code-driven
+            // bash children keep the KA_SESSION_MCP / KA_SESSION_CONFIG
+            // shell prelude (same slot the registered bash hand holds).
+            ctx.voice.session_env_slot(),
         );
         if let Some(timeout) = classify_timeout {
             router = router.with_classify_timeout(timeout);
@@ -2784,6 +2819,7 @@ async fn handle_command(
             // honesty-guard retry budget
             ctx.state.verify_round_done = false;
             ctx.state.honesty_retries = 0;
+            ctx.state.verify_unavailable_noted = false;
             // and it is surface activity for the idle task (CTX-07)
             ctx.state.last_activity = std::time::Instant::now();
             // CTX-08: the prewalk runs once, before the first turn of a
@@ -4116,6 +4152,7 @@ async fn handle_command(
                 }
                 ctx.state.verify_round_done = false;
                 ctx.state.honesty_retries = 0;
+                ctx.state.verify_unavailable_noted = false;
                 dispatch_turn(
                     commands,
                     &ctx.events,
@@ -4764,6 +4801,7 @@ async fn attach_strand(
     state.checkpoints.lock().clear();
     state.verify_tracker.reset();
     state.honesty_retries = 0;
+    state.verify_unavailable_noted = false;
     // a steer is scoped to the strand it arrived in: replaying it into
     // the strand we are attaching to would present old operator input as
     // if it had been sent during that strand's next tool batch
@@ -6370,6 +6408,24 @@ async fn dispatch_turn(
     let prompt_head = text.lines().next().unwrap_or("").to_string();
     let turn_model = model_override.or_else(|| state.model.clone());
     let turn_model_label = turn_model.clone();
+    // Two-phase WAL for the turn itself (crash-safe restore): the
+    // turn's user record lands on disk BEFORE the turn runs, so a crash
+    // mid-tool leaves the prompt on disk and `pending_user_prompt()`
+    // (plus the restore paths) can find it. `turn` / `turn_canned`
+    // still push the voice's own in-memory copy; the persist_delta walk
+    // skips that row because `record_ids` already holds its id — no
+    // double write. `persisted_len` keeps counting only rows persisted
+    // before this turn, so the voice keeps treating the prompt as the
+    // live row (context-drop guard, current-prompt image sparing).
+    let persisted_before_turn = state.record_ids.len();
+    let user_turn_msg =
+        ka_dialect::speaker::TurnMessage::user_with_images(text.clone(), images.clone());
+    let user_turn_record = record_from_message(&user_turn_msg);
+    let user_turn_record_id = user_turn_record.id().cloned();
+    let _ = strand.lock().append(user_turn_record);
+    if let Some(id) = user_turn_record_id {
+        state.record_ids.push(id);
+    }
     let usage = if let Some(model) = turn_model {
         // stage auto-commit to run inside the voice just before its
         // terminal TurnFinished: ACP clients break on that event, so
@@ -6398,7 +6454,7 @@ async fn dispatch_turn(
                 fut
             }) as crate::voice::PreFinish)
         });
-        voice.set_persisted_len(state.record_ids.len());
+        voice.set_persisted_len(persisted_before_turn);
         voice
             .turn(
                 &model,
@@ -6553,6 +6609,13 @@ async fn dispatch_turn(
         .and_then(|c| c.verify.as_deref().map(str::trim).filter(|s| !s.is_empty()))
         .map(str::to_string)
         .or_else(|| state.verify_test.clone());
+    let have_verify_cmd = effective_verify.is_some();
+    // The honesty-guard hint resolves the same way (contract verify
+    // override preferred over `[verify] test`).
+    let verify_cmd_hint = match effective_verify.as_deref() {
+        Some(test) => format!("Run `{test}` to verify your changes"),
+        None => "Run verification checks on your changes".to_string(),
+    };
     if voice.last_stop() == Stop::Done && !state.verify_round_done {
         if let Some(test) = effective_verify {
             if !edited.is_empty() {
@@ -6726,39 +6789,55 @@ async fn dispatch_turn(
             && state.verify_tracker.has_mutations()
             && !state.verify_tracker.is_fresh_pass()
             && voice.mode() != Mode::Readonly
-            && state.honesty_retries < state.verify_max_honesty_retries
         {
-            if let Some(reason) = state.verify_tracker.unverified_reason() {
-                state.honesty_retries += 1;
-                events
-                    .send(Event::Note {
-                        message: format!("verify honesty guard: {reason}"),
-                    })
-                    .await
-                    .ok();
-                let cmd_hint = match &state.verify_test {
-                    Some(test) => format!("Run `{test}` to verify your changes"),
-                    None => "Run verification checks on your changes".to_string(),
-                };
-                let steer = format!(
-                    "[verify honesty guard {}/{}] Cannot accept completion yet: {reason}. \
-                     {cmd_hint} and fix any failures before claiming done. \
-                     If a failure cannot be resolved, report it honestly instead of claiming tests pass.",
-                    state.honesty_retries, state.verify_max_honesty_retries
-                );
-                Box::pin(dispatch_turn(
-                    commands,
-                    events,
-                    state,
-                    voice,
-                    steer,
-                    None,
-                    Vec::new(),
-                    strand,
-                    cwd,
-                    None,
-                ))
-                .await;
+            if !have_verify_cmd {
+                // require_fresh_pass with no resolvable verify command
+                // (`[verify] test` nor contract `verify`): a VerifyRun can
+                // never be classified, so retrying would burn every honesty
+                // retry without any chance of progress. Contracts may add
+                // `verify` later, so this stays a runtime warning — never a
+                // startup hard-reject.
+                if !state.verify_unavailable_noted {
+                    state.verify_unavailable_noted = true;
+                    events
+                        .send(Event::Note {
+                            message: "verify honesty guard: no verification command resolves \
+                                      ([verify] test / contract verify) — require_fresh_pass \
+                                      cannot enforce freshness; skipping done-claim retries"
+                                .to_string(),
+                        })
+                        .await
+                        .ok();
+                }
+            } else if state.honesty_retries < state.verify_max_honesty_retries {
+                if let Some(reason) = state.verify_tracker.unverified_reason() {
+                    state.honesty_retries += 1;
+                    events
+                        .send(Event::Note {
+                            message: format!("verify honesty guard: {reason}"),
+                        })
+                        .await
+                        .ok();
+                    let steer = format!(
+                        "[verify honesty guard {}/{}] Cannot accept completion yet: {reason}. \
+                         {verify_cmd_hint} and fix any failures before claiming done. \
+                         If a failure cannot be resolved, report it honestly instead of claiming tests pass.",
+                        state.honesty_retries, state.verify_max_honesty_retries
+                    );
+                    Box::pin(dispatch_turn(
+                        commands,
+                        events,
+                        state,
+                        voice,
+                        steer,
+                        None,
+                        Vec::new(),
+                        strand,
+                        cwd,
+                        None,
+                    ))
+                    .await;
+                }
             }
         }
     }
@@ -7426,23 +7505,35 @@ fn persist_delta(
             kept,
         )
     });
-    // The digest truncated voice.history at `kept`, so record_ids must
-    // shrink to match BEFORE the delta walk starts: the walk indexes
-    // history from `record_ids.len()`, and a start left at the
-    // pre-digest count either skips the turn entirely (count ≥ the
-    // post-digest history) or shifts it K records late (later model
-    // context edits would then target the wrong records).
-    if let Some((_, kept)) = &digest {
-        state.record_ids = state.record_ids.get(*kept..).unwrap_or(&[]).to_vec();
-    }
     // the history up to the first message without a record id
     let mut delta = Vec::new();
-    while state.record_ids.len() + delta.len() < voice.history.len() {
-        let record = record_from_message(&voice.history[state.record_ids.len() + delta.len()]);
-        if record.id().is_none() {
-            break;
+    let mut rebuilt_ids: Option<Vec<ka_protocol::RecordId>> = None;
+    if digest.is_some() {
+        // A Digest record voids everything persisted before it on
+        // replay (`history_from_records` clears at the marker) — and the
+        // turn's user record now lands on the strand BEFORE the turn
+        // runs (two-phase WAL), so it sits ahead of an in-turn overflow
+        // digest. Re-emit the whole kept window (voice.history, already
+        // truncated to `kept`) after the marker with fresh record ids:
+        // the replayed window equals the live one and record_ids stay
+        // aligned with it. Kept rows persisted before the digest get
+        // fresh ids too; their pre-marker copies are voided with the
+        // rest.
+        delta = voice.history.iter().map(record_from_message).collect();
+        rebuilt_ids = Some(
+            delta
+                .iter()
+                .filter_map(|record| record.id().cloned())
+                .collect(),
+        );
+    } else {
+        while state.record_ids.len() + delta.len() < voice.history.len() {
+            let record = record_from_message(&voice.history[state.record_ids.len() + delta.len()]);
+            if record.id().is_none() {
+                break;
+            }
+            delta.push(record);
         }
-        delta.push(record);
     }
     let repair_records: Vec<ka_strand::Record> = voice
         .take_tool_repairs()
@@ -7465,9 +7556,13 @@ fn persist_delta(
         .chain(delta.iter().cloned())
         .collect();
     let _ = strand.append_all(records);
-    state
-        .record_ids
-        .extend(delta.iter().filter_map(|record| record.id().cloned()));
+    if let Some(ids) = rebuilt_ids {
+        state.record_ids = ids;
+    } else {
+        state
+            .record_ids
+            .extend(delta.iter().filter_map(|record| record.id().cloned()));
+    }
 }
 
 /// The strand's own id from its header record.
@@ -7926,7 +8021,7 @@ mod tests {
     use crate::engine::{
         EngineHandle, EngineState, StrandChoice, commit_role_selector, history_from_records,
         persist_delta, recorded_allow, restored_allow, spawn, spawn_with_speaker,
-        spawn_with_team_speakers,
+        spawn_with_speaker_and_task, spawn_with_team_speakers,
     };
 
     async fn drain_until_finished(events: &mut mpsc::Receiver<Event>) -> Vec<Event> {
@@ -11825,10 +11920,237 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Simulating a crash mid-`bash` (non-idempotent `Started` intent with no
-    /// `Finished`) and opening with `StrandChoice::Restore`: does NOT blindly
-    /// re-run the dangling turn, emits a warning note naming the interrupted
-    /// tool, poses an interactive Ask, and heals cleanly once acknowledged.
+    /// Drive a real `dispatch_turn` to the crash point: the speaker
+    /// streams one `bash` call and finishes; the engine fsyncs the
+    /// `Started` WAL intent, runs the command, and parks mid-tool on its
+    /// `sleep` tail. The engine task is then aborted — exactly the state
+    /// a killed process leaves behind: the turn's user record (persisted
+    /// BEFORE the turn) plus a dangling `Started` intent on disk, no
+    /// assistant row, and no unwind-time intent healing. Returns the
+    /// strand path.
+    async fn crash_engine_mid_tool(
+        dir: &std::path::Path,
+        prompt: &str,
+        command: &str,
+        call_id: &str,
+    ) -> std::path::PathBuf {
+        struct MidToolSleep {
+            command: String,
+            call_id: String,
+        }
+        impl Speaker for MidToolSleep {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                Box::pin(async move {
+                    out.send(StreamEvent::Call(ToolCall {
+                        id: self.call_id.clone(),
+                        tool: "bash".into(),
+                        arguments: serde_json::json!({ "command": self.command }),
+                    }))
+                    .await
+                    .ok();
+                    out.send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage::default(),
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+        let cfg = Config {
+            cwd: Some(dir.display().to_string()),
+            model: Some("test/m".into()),
+            mode: Some(ka_protocol::Mode::Allow),
+            ..Config::default()
+        };
+        let (handle, task) = spawn_with_speaker_and_task(
+            cfg,
+            test_catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            std::sync::Arc::new(MidToolSleep {
+                command: command.to_string(),
+                call_id: call_id.to_string(),
+            }),
+        );
+        handle
+            .commands
+            .send(Command::Prompt {
+                allowed_tools: None,
+                model: None,
+                text: prompt.to_string(),
+                schema: None,
+                images: Vec::new(),
+                skills: Vec::new(),
+            })
+            .await
+            .unwrap();
+        // The intent is fsynced before the hand executes, so once it is
+        // observable the WAL write has landed; poll the strand from this
+        // task (appends go through write+fsync, so a fresh reader sees
+        // them).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let path = loop {
+            let mut found = None;
+            if let Ok(Some(summary)) = ka_strand::latest(dir) {
+                if let Ok(opened) = ka_strand::StrandFile::open(&summary.path) {
+                    if opened
+                        .unfinished_tool_intents()
+                        .iter()
+                        .any(|i| i.call_id == call_id)
+                    {
+                        found = Some(summary.path);
+                    }
+                }
+            }
+            if let Some(path) = found {
+                break path;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "tool intent never reached the WAL"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        // The crash point: kill the engine task mid-tool. The KillGuard
+        // unwind tears down the bash process group; the strand stays
+        // exactly as a killed process left it.
+        task.abort();
+        let _ = task.await;
+        path
+    }
+
+    /// F1 end-to-end: a real dispatch_turn crashes mid-tool (WAL
+    /// `Started` on disk, turn never finished). Reopening the strand
+    /// must surface the user prompt via `pending_user_prompt()` — the
+    /// prompt is persisted BEFORE the tools run, not after the turn —
+    /// and restoring must pose the non-idempotent confirmation Ask,
+    /// replay only on explicit confirmation, and heal the WAL.
+    #[tokio::test]
+    async fn crash_mid_tool_persists_user_prompt_and_restore_replays_on_confirmation() {
+        struct CaptureUser(std::sync::Arc<parking_lot::Mutex<Vec<String>>>);
+        impl Speaker for CaptureUser {
+            fn speak<'a>(
+                &'a self,
+                req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                if let Some(last_user) = req
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == ka_dialect::speaker::TurnRole::User)
+                {
+                    self.0.lock().push(last_user.content.clone());
+                }
+                Box::pin(async move {
+                    out.send(StreamEvent::Text("replayed".into())).await.ok();
+                    out.send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage::default(),
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+        let base = std::env::temp_dir().join(format!("ka-wal-crash-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        ka_strand::set_data_dir_override(Some(base.join("data")));
+
+        let prompt = "delete build artifacts";
+        let path =
+            crash_engine_mid_tool(&dir, prompt, "rm -rf target/tmp; sleep 30", "call-crash").await;
+
+        // crash point reached: reopen the strand from disk
+        let crashed = ka_strand::StrandFile::open(&path).unwrap();
+        assert_eq!(
+            crashed.pending_user_prompt().as_deref(),
+            Some(prompt),
+            "the user record must be on disk before tools run"
+        );
+        let dangling = crashed.unfinished_tool_intents();
+        assert_eq!(dangling.len(), 1, "{dangling:?}");
+        assert_eq!(dangling[0].tool, "bash");
+        assert!(!dangling[0].idempotent);
+        drop(crashed);
+
+        // restore: confirmation required before replay
+        let prompts = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let cfg = Config {
+            cwd: Some(dir.display().to_string()),
+            model: Some("test/m".into()),
+            ..Config::default()
+        };
+        let mut handle = spawn_with_speaker(
+            cfg,
+            test_catalog(),
+            StrandChoice::Restore(path.clone()),
+            ka_dialect::Wire::OpenaiChat,
+            std::sync::Arc::new(CaptureUser(prompts.clone())),
+        );
+        let mut seen = Vec::new();
+        let ask_id = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+                .await
+                .expect("timed out waiting for restore ask")
+                .expect("engine closed early");
+            if let Event::Ask { id, .. } = &ev {
+                let ask_id = id.clone();
+                seen.push(ev);
+                break ask_id;
+            }
+            seen.push(ev);
+        };
+        assert!(
+            prompts.lock().is_empty(),
+            "restore must not re-run the dangling turn before confirmation"
+        );
+        let notes = notes_of(&seen);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("bash") && n.contains("call-crash")),
+            "warning note must name the interrupted non-idempotent tool: {notes:?}"
+        );
+
+        // confirmation: "replay interrupted turn"
+        handle
+            .commands
+            .send(Command::Answer {
+                question: ask_id,
+                choice: 0,
+            })
+            .await
+            .unwrap();
+        let tail = drain_to_idle(&mut handle).await;
+        drop(handle);
+        assert_eq!(
+            *prompts.lock(),
+            vec![prompt.to_string()],
+            "confirmed restore must replay the interrupted turn: {tail:?}"
+        );
+        let healed = ka_strand::StrandFile::open(&path).unwrap();
+        assert!(
+            healed.unfinished_tool_intents().is_empty(),
+            "confirmed restore must heal the WAL with Aborted intents"
+        );
+
+        ka_strand::set_data_dir_override(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A real dispatch_turn crashes mid-`bash` (non-idempotent `Started`
+    /// intent with no `Finished`) and the engine reopens with
+    /// `StrandChoice::Restore`: does NOT blindly re-run the dangling
+    /// turn, emits a warning note naming the interrupted tool, poses an
+    /// interactive Ask, and heals cleanly once acknowledged.
     #[tokio::test]
     async fn restore_after_non_idempotent_crash_pauses_warns_and_heals_on_ack() {
         struct CountingSpeaker(std::sync::Arc<std::sync::atomic::AtomicUsize>);
@@ -11856,23 +12178,17 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         ka_strand::set_data_dir_override(Some(base.join("data")));
 
-        let mut strand = ka_strand::StrandFile::create(&dir, None).unwrap();
-        strand
-            .append(ka_strand::Record::Message {
-                id: ka_strand::new_record_id(),
-                role: ka_strand::Role::User,
-                content: "delete build artifacts".into(),
-                calls: Vec::new(),
-                results: Vec::new(),
-                thinking: None,
-                images: Vec::new(),
-            })
-            .unwrap();
-        strand
-            .record_tool_started("bash-42", "bash", "rm -rf target/tmp", false)
-            .unwrap();
-        let path = strand.path().unwrap().to_path_buf();
-        drop(strand);
+        // the crashed strand comes from a real dispatch_turn killed
+        // mid-tool — the user record is on disk because the turn
+        // persists it BEFORE its tools run (F1), not because the test
+        // hand-appended it
+        let path = crash_engine_mid_tool(
+            &dir,
+            "delete build artifacts",
+            "rm -rf target/tmp; sleep 30",
+            "bash-42",
+        )
+        .await;
 
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cfg = Config {
@@ -11941,9 +12257,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Simulating a crash mid-`read` (idempotent `Started` intent with no
-    /// `Finished`) and opening with `StrandChoice::Restore`: heals the
-    /// interrupted read-only intent automatically and replays the dangling turn.
+    /// A crashed turn whose interrupted call was read-only (idempotent
+    /// `Started` intent, no `Finished`) reopens with
+    /// `StrandChoice::Restore`: the interrupted read-only intent is
+    /// healed automatically and the dangling turn replayed — no Ask.
+    /// The user record comes from the real dispatch path (persisted
+    /// before the turn, F1): the turn parks mid-stream and the engine
+    /// task is killed. No read-class hand can hang mid-tool, so the
+    /// dangling intent is written through the same ka-strand WAL API
+    /// `run_admitted_call` uses, representing the interrupted read.
     #[tokio::test]
     async fn restore_after_idempotent_crash_heals_and_replays_automatically() {
         struct CaptureSpeaker(std::sync::Arc<parking_lot::Mutex<Vec<String>>>);
@@ -11974,28 +12296,82 @@ mod tests {
                 })
             }
         }
+        struct ParkedStream;
+        impl Speaker for ParkedStream {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                Box::pin(async move {
+                    out.send(StreamEvent::Text("partial".into())).await.ok();
+                    // never finish: the turn parks mid-stream with the
+                    // user record already on disk
+                    std::future::pending::<()>().await;
+                })
+            }
+        }
         let base = std::env::temp_dir().join(format!("ka-wal-crash-read-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let dir = base.join("work");
         std::fs::create_dir_all(&dir).unwrap();
         ka_strand::set_data_dir_override(Some(base.join("data")));
 
-        let mut strand = ka_strand::StrandFile::create(&dir, None).unwrap();
-        strand
-            .append(ka_strand::Record::Message {
-                id: ka_strand::new_record_id(),
-                role: ka_strand::Role::User,
-                content: "summarize Cargo.toml".into(),
-                calls: Vec::new(),
-                results: Vec::new(),
-                thinking: None,
+        let prompt = "summarize Cargo.toml";
+        let crash_cfg = Config {
+            cwd: Some(dir.display().to_string()),
+            model: Some("test/m".into()),
+            ..Config::default()
+        };
+        let (crash_handle, crash_task) = spawn_with_speaker_and_task(
+            crash_cfg,
+            test_catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            std::sync::Arc::new(ParkedStream),
+        );
+        crash_handle
+            .commands
+            .send(Command::Prompt {
+                allowed_tools: None,
+                model: None,
+                text: prompt.to_string(),
+                schema: None,
                 images: Vec::new(),
+                skills: Vec::new(),
             })
+            .await
             .unwrap();
+        // the user record lands before the turn streams; wait for it
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let path = loop {
+            let mut found = None;
+            if let Ok(Some(summary)) = ka_strand::latest(&dir) {
+                if let Ok(opened) = ka_strand::StrandFile::open(&summary.path) {
+                    if opened.pending_user_prompt().as_deref() == Some(prompt) {
+                        found = Some(summary.path);
+                    }
+                }
+            }
+            if let Some(path) = found {
+                break path;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "user record never reached the strand"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        crash_task.abort();
+        let _ = crash_task.await;
+
+        // the interrupted call was read-only: represent it through the
+        // same WAL API the executor uses; recovery must heal it without
+        // pausing for confirmation
+        let mut strand = ka_strand::StrandFile::open(&path).unwrap();
         strand
             .record_tool_started("read-7", "read", "Cargo.toml", true)
             .unwrap();
-        let path = strand.path().unwrap().to_path_buf();
         drop(strand);
 
         let prompts = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -12047,6 +12423,8 @@ mod tests {
     struct ScriptedVerifySpeaker {
         turns: parking_lot::Mutex<std::collections::VecDeque<Vec<ka_dialect::StreamEvent>>>,
         calls: parking_lot::Mutex<u32>,
+        /// Last user message seen per request (fix rounds, honesty steers).
+        prompts: parking_lot::Mutex<Vec<String>>,
     }
 
     impl ScriptedVerifySpeaker {
@@ -12054,21 +12432,34 @@ mod tests {
             Self {
                 turns: parking_lot::Mutex::new(turns.into()),
                 calls: parking_lot::Mutex::new(0),
+                prompts: parking_lot::Mutex::new(Vec::new()),
             }
         }
 
         fn call_count(&self) -> u32 {
             *self.calls.lock()
         }
+
+        fn user_prompts(&self) -> Vec<String> {
+            self.prompts.lock().clone()
+        }
     }
 
     impl ka_dialect::Speaker for ScriptedVerifySpeaker {
         fn speak<'a>(
             &'a self,
-            _req: ka_dialect::SpeakRequest,
+            req: ka_dialect::SpeakRequest,
             out: tokio::sync::mpsc::Sender<ka_dialect::StreamEvent>,
         ) -> ka_dialect::SpeakFuture<'a> {
             *self.calls.lock() += 1;
+            if let Some(user) = req
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == ka_dialect::speaker::TurnRole::User)
+            {
+                self.prompts.lock().push(user.content.clone());
+            }
             let script = self.turns.lock().pop_front().unwrap_or_else(|| {
                 vec![
                     ka_dialect::StreamEvent::Text("done".into()),
@@ -12248,6 +12639,167 @@ mod tests {
             speaker.call_count(),
             4,
             "bounded retry cap must stop after max_honesty_retries"
+        );
+
+        drop(h);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test]
+    async fn require_fresh_pass_without_verify_command_skips_retries_with_note() {
+        let work =
+            std::env::temp_dir().join(format!("ka-eng-honesty-noverify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+
+        // require_fresh_pass = true with NO verify command anywhere: the
+        // honesty guard must emit one Note and skip the retry loop — never
+        // burn max_honesty_retries on turns that cannot run a VerifyRun.
+        let mut cfg = Config::parse_layer(
+            "[verify]\nrequire_fresh_pass = true\nmax_honesty_retries = 2\n",
+            "test",
+        )
+        .unwrap();
+        cfg.cwd = Some(work.display().to_string());
+        cfg.model = Some("test/m".into());
+        cfg.mode = Some(ka_protocol::Mode::Allow);
+
+        let speaker = std::sync::Arc::new(ScriptedVerifySpeaker::new(vec![
+            tool_step(
+                "c1",
+                "write",
+                serde_json::json!({ "path": "status.txt", "content": "bad\n" }),
+            ),
+            text_step("Done! All tests pass."),
+            // Must NOT be reached: no retry turns without a verify command.
+            text_step("UNREACHABLE"),
+        ]));
+        let mut h = spawn_with_speaker(
+            cfg,
+            verify_test_catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            speaker.clone(),
+        );
+        h.commands
+            .send(Command::Prompt {
+                text: "update status".into(),
+                schema: None,
+                images: Vec::new(),
+                allowed_tools: None,
+                model: None,
+                skills: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let evts = drain_to_idle(&mut h).await;
+        let notes = notes_of(&evts);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("no verification command resolves")),
+            "expected the require_fresh_pass-without-verify Note: {notes:?}"
+        );
+        assert!(
+            !notes
+                .iter()
+                .any(|n| n.starts_with("verify honesty guard: files were edited")),
+            "unwinnable honesty retries must be skipped: {notes:?}"
+        );
+        assert_eq!(
+            speaker.call_count(),
+            2,
+            "no retry turns may run without a resolvable verify command"
+        );
+
+        drop(h);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test]
+    async fn contract_verify_override_drives_verify_round_and_honesty_hint() {
+        let work =
+            std::env::temp_dir().join(format!("ka-eng-contract-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let contract = work.join("contract.toml");
+        std::fs::write(
+            &contract,
+            "outcome = \"keep the test suite green\"\nverify = \"pytest -q\"\n",
+        )
+        .unwrap();
+
+        // No `[verify] test` — the contract's `verify` override must drive
+        // the post-turn verify round and the honesty cmd_hint (a contract
+        // `verify = "pytest"` is a VerifyRun, not an unknown mutation).
+        let mut cfg = Config::parse_layer(
+            "[verify]\nrequire_fresh_pass = true\nmax_honesty_retries = 1\n",
+            "test",
+        )
+        .unwrap();
+        cfg.cwd = Some(work.display().to_string());
+        cfg.model = Some("test/m".into());
+        cfg.mode = Some(ka_protocol::Mode::Allow);
+
+        let speaker = std::sync::Arc::new(ScriptedVerifySpeaker::new(vec![
+            tool_step(
+                "c1",
+                "write",
+                serde_json::json!({ "path": "status.txt", "content": "bad\n" }),
+            ),
+            text_step("Done! All tests pass."),
+            // contract-verify fix round (pytest is not installed: it fails)
+            text_step("Still done."),
+            // honesty retry 1 (cap = 1)
+            text_step("Fine."),
+        ]));
+        let mut h = spawn_with_speaker(
+            cfg,
+            verify_test_catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            speaker.clone(),
+        );
+        h.commands
+            .send(Command::Contract {
+                action: ka_protocol::ContractAction::Load {
+                    path: contract.display().to_string(),
+                },
+            })
+            .await
+            .unwrap();
+        // the Contract command emits its own Idle — consume it first
+        let load_evts = drain_to_idle(&mut h).await;
+        assert!(notes_of(&load_evts).iter().any(|n| n.contains("pytest -q")));
+        h.commands
+            .send(Command::Prompt {
+                text: "update status".into(),
+                schema: None,
+                images: Vec::new(),
+                allowed_tools: None,
+                model: None,
+                skills: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let evts = drain_to_idle(&mut h).await;
+        let notes = notes_of(&evts);
+        assert!(
+            notes.iter().any(|n| n.contains("`pytest -q` failed")),
+            "the contract verify override must run as the verify round: {notes:?}"
+        );
+        assert!(
+            speaker
+                .user_prompts()
+                .iter()
+                .any(|p| p.contains("Run `pytest -q` to verify your changes")),
+            "honesty hint must use the contract verify command: {:?}",
+            speaker.user_prompts()
+        );
+        let recs = custom_records(&work, ka_strand::VERIFY_RUN_NS);
+        assert!(
+            recs.iter().any(|r| r["command"] == "pytest -q"),
+            "expected an x.ka.verify_run record for the contract verify: {recs:?}"
         );
 
         drop(h);

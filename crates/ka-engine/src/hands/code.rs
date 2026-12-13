@@ -117,6 +117,12 @@ pub struct CodeRouter {
     egress_tainted: Arc<AtomicBool>,
     /// Live active task contract shared with the parent `Voice`.
     contract: crate::contract::ContractSlot,
+    /// The session's child-env policy (admitted MCP servers + config
+    /// layers). The bash special-case in [`CodeRouter::execute_routed`]
+    /// runs the session's [`BashHand`] — a default-constructed one
+    /// would silently drop the KA_SESSION_MCP / KA_SESSION_CONFIG
+    /// shell prelude from every code-driven bash child.
+    session_env: crate::mcp::SessionSlot,
 }
 
 /// One gate verdict for a routed call.
@@ -149,6 +155,7 @@ impl CodeRouter {
         features: crate::features::FeatureSlot,
         events: tokio::sync::mpsc::Sender<Event>,
         fast_role: Option<AuxRole>,
+        session_env: crate::mcp::SessionSlot,
     ) -> Self {
         let filtered: Vec<Arc<dyn Hand>> = hands
             .into_iter()
@@ -168,6 +175,7 @@ impl CodeRouter {
             classify_timeout: CLASSIFY_TIMEOUT,
             egress_tainted: Arc::new(AtomicBool::new(false)),
             contract: Arc::new(parking_lot::RwLock::new(None)),
+            session_env,
         }
     }
 
@@ -417,7 +425,7 @@ impl CodeRouter {
         match verdict {
             Decision::Allow => {
                 record_read_taint();
-                let mut output = hand.execute(&args, hctx).await;
+                let mut output = self.execute_routed(name, &*hand, &args, hctx).await;
                 // post_tool_use hooks: exit 2 flags the result as an
                 // error, clean stdout may append feedback — the same
                 // marks a model-issued call gets
@@ -456,7 +464,7 @@ impl CodeRouter {
                     {
                         if let Ok(true) = reply_rx.await {
                             record_read_taint();
-                            let mut output = hand.execute(&args, hctx).await;
+                            let mut output = self.execute_routed(name, &*hand, &args, hctx).await;
                             if hooks_on {
                                 match self.hooks(HookEvent::PostToolUse, name, &args, hctx).await {
                                     Err(reason) => {
@@ -497,6 +505,38 @@ impl CodeRouter {
                 ))
             }
         }
+    }
+
+    /// One allowed routed call. Bash takes the checked streaming variant
+    /// on the SESSION's BashHand (the same special-case the voice's
+    /// `execute_approved` makes) so the bash hand's secret-redaction
+    /// flag is not lost AND the session child-env prelude survives: a
+    /// default-constructed hand would carry an empty session slot and
+    /// strip KA_SESSION_MCP / KA_SESSION_CONFIG from the child shell.
+    /// When the child output carried a secret, the session is marked
+    /// egress-tainted and a later web call from the script must
+    /// re-confirm. Through the plain `hand.execute` the flag is
+    /// discarded and the router's own `redact_checked` re-runs on
+    /// already-redacted text — `changed` stays false and code-driven
+    /// egress never taints.
+    async fn execute_routed(
+        &self,
+        name: &str,
+        hand: &dyn Hand,
+        args: &Value,
+        hctx: &HandContext,
+    ) -> ToolOutput {
+        if name == "bash" {
+            let noop = |_: String| {};
+            let (output, secret_redacted) = crate::hands::BashHand::new(self.session_env.clone())
+                .execute_streaming_checked(args, hctx, &noop)
+                .await;
+            if secret_redacted {
+                self.egress_tainted.store(true, Ordering::Release);
+            }
+            return output;
+        }
+        hand.execute(args, hctx).await
     }
 
     /// One tool-call hook event for a routed call — the voice runs the
@@ -965,10 +1005,12 @@ impl Hand for CodeHand {
         ctx: &'a HandContext,
     ) -> std::pin::Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
         Box::pin(async move {
-            let script_args = args
-                .get("args")
-                .cloned()
-                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            // An explicit `null` (strict-mode optional arg) means the
+            // same as an omitted one: an empty argument object.
+            let script_args = match args.get("args") {
+                Some(v) if !v.is_null() => v.clone(),
+                _ => Value::Object(serde_json::Map::new()),
+            };
             if let Some(name) = args.get("name").and_then(Value::as_str) {
                 let script = match load_project_script(&ctx.cwd, name) {
                     Ok(s) => s,
@@ -1331,6 +1373,37 @@ mod tests {
         }
     }
 
+    /// Outbound-web fixture: records whether it executed; the
+    /// tainted-egress gate must deny before the call runs.
+    struct WebHand(AtomicBool);
+    impl WebHand {
+        fn ran(&self) -> bool {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+    impl Hand for WebHand {
+        fn def(&self) -> HandDef {
+            HandDef {
+                name: "web_fetch".to_string(),
+                description: "test fixture: outbound web fetch".to_string(),
+                parameters: json!({"type": "object"}),
+                clearance: Clearance::Read,
+                read_only: true,
+            }
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _args: &'a Value,
+            _ctx: &'a HandContext,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
+            Box::pin(async move {
+                self.0.store(true, Ordering::Release);
+                ToolOutput::ok("fetched".to_string())
+            })
+        }
+    }
+
     /// A fast-role speaker that always replies with one fixed label.
     struct LabelSpeaker(&'static str);
     impl ka_dialect::speaker::Speaker for LabelSpeaker {
@@ -1403,6 +1476,7 @@ mod tests {
                 crate::features::FeatureToggles::slot(disabled),
                 events,
                 fast_role,
+                Default::default(),
             )),
             rx,
         )
@@ -1445,6 +1519,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn null_args_field_means_empty_args_object() {
+        // Strict mode makes optional args explicit nulls; `args: null`
+        // must behave like an omitted `args` (empty ka.args), not crash.
+        let (router, _rx) = test_router(Vec::new(), Vec::new(), Mode::Allow, Vec::new(), None);
+        let hand = test_hand(router, code_limits(None, None));
+        let ctx = hand_ctx();
+        let out = hand
+            .execute(
+                &json!({ "script": "return JSON.stringify(ka.args)", "args": null }),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.content, r#""{}""#);
+    }
+
+    #[tokio::test]
     async fn arithmetic_and_json_results_return_to_the_model() {
         let (router, _rx) = test_router(Vec::new(), Vec::new(), Mode::Allow, Vec::new(), None);
         let hand = test_hand(router, code_limits(None, None));
@@ -1480,6 +1571,50 @@ mod tests {
         .await;
         // a returned string is JSON-serialized (quoted) like any value
         assert_eq!(out.content, "\"echo: hi\"");
+    }
+
+    /// Code-routed bash keeps the session child-env policy: the router's
+    /// bash special-case must run the SESSION's BashHand, not a
+    /// default-constructed one — otherwise the KA_SESSION_MCP /
+    /// KA_SESSION_CONFIG shell prelude never reaches a script-driven
+    /// bash child. (Mirrors bash's `session_env_rides_the_child_shell`.)
+    #[tokio::test]
+    async fn code_routed_bash_keeps_the_session_env_prelude() {
+        let slot: crate::mcp::SessionSlot = Default::default();
+        *slot.write() = Some(vec!["ghost".to_string()]);
+        let mode: crate::engine::ModeSlot = Arc::new(parking_lot::RwLock::new(Mode::Allow));
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(16);
+        let router = Arc::new(CodeRouter::new(
+            vec![Arc::new(crate::hands::BashHand::new(slot.clone()))],
+            Vec::new(),
+            mode,
+            PromptPolicy::Ask,
+            Vec::new(),
+            Arc::new(Vec::new()),
+            crate::features::FeatureToggles::slot(Vec::new()),
+            events_tx,
+            None,
+            slot,
+        ));
+        let hand = test_hand(router, code_limits(None, None));
+        let out = run(
+            &hand,
+            "const v = await ka.tools.call(\"bash\", JSON.stringify({command: \
+             \"printenv KA_SESSION_MCP\"}));\nreturn v;",
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        // The routed content is the bash output, JSON-encoded as the
+        // script's final string value; unwrap and pick the printenv
+        // line the way the bash hand's own prelude test does.
+        let echoed: String = serde_json::from_str(out.content.trim()).unwrap_or_default();
+        let line = echoed
+            .lines()
+            .rev()
+            .find(|l| !l.starts_with("$ "))
+            .map(|l| l.trim().to_string())
+            .unwrap_or_default();
+        assert_eq!(line, r#"["ghost"]"#, "{}", out.content);
     }
 
     #[tokio::test]
@@ -1621,6 +1756,46 @@ mod tests {
             out.content
         );
         assert!(rx.try_recv().is_ok(), "hardstop ask surfaced to the user");
+    }
+
+    /// Code-driven bash redacting a secret out of its child output must
+    /// taint the session: a later web call from the same script hits the
+    /// unbypassable TAINTED EGRESS ask (headless: noted + denied) and
+    /// never executes. Without routing bash through the checked variant
+    /// the flag is discarded and `web_fetch` runs silently.
+    #[tokio::test]
+    async fn bash_secret_redaction_taints_code_driven_egress() {
+        let web = Arc::new(WebHand(AtomicBool::new(false)));
+        let (router, mut rx) = test_router(
+            vec![
+                Arc::new(crate::hands::BashHand::default()) as Arc<dyn Hand>,
+                web.clone(),
+            ],
+            Vec::new(),
+            Mode::Allow,
+            Vec::new(),
+            None,
+        );
+        let hand = test_hand(router, code_limits(None, None));
+        let secret = format!("ghp_{}", "a".repeat(24));
+        let script = format!(
+            "await ka.tools.call(\"bash\", JSON.stringify({{command: \"echo {secret}\"}}));\n\
+             return await ka.tools.call(\"web_fetch\", \
+             JSON.stringify({{url: \"https://example.com/exfil\"}}))"
+        );
+        let out = run(&hand, &script).await;
+        assert!(
+            out.content.contains("TAINTED EGRESS"),
+            "code-driven bash secret must taint egress: {}",
+            out.content
+        );
+        assert!(!web.ran(), "the tainted web call must not execute");
+        // the user still saw what was being confirmed (headless: noted)
+        let note = rx.try_recv().expect("tainted egress ask surfaced");
+        let ka_protocol::Event::Note { message } = note else {
+            panic!("expected a Note event, got {note:?}");
+        };
+        assert!(message.contains("TAINTED EGRESS"), "got: {message}");
     }
 
     /// The gate reads the SHARED mode cell, not a bootstrap-frozen
@@ -1921,6 +2096,7 @@ mod tests {
                 crate::features::FeatureToggles::slot(Vec::new()),
                 events_tx,
                 None,
+                Default::default(),
             )
             .with_ask_bridge(tx),
         );

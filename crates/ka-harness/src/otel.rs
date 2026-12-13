@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ka_engine::config::TelemetryConfig;
+use ka_engine::hands::secrets;
 use ka_protocol::{ContextMeter, DeltaKind, ErrorClass, Event, Stop, Usage};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -207,7 +208,8 @@ impl OtelExporter {
         if !self.include_content {
             return;
         }
-        self.pending_prompt = Some(truncate_utf8(text, MAX_CONTENT_BYTES).to_string());
+        let redacted = secrets::redact(text);
+        self.pending_prompt = Some(truncate_utf8(&redacted, MAX_CONTENT_BYTES).to_string());
     }
 
     /// Feed one engine [`Event`] into the trace state machine.
@@ -232,6 +234,10 @@ impl OtelExporter {
                 if self.include_content {
                     if let DeltaKind::Text(chunk) = kind {
                         if let Some(turn) = &mut self.active_turn {
+                            // Accumulate the raw chunk: a secret split
+                            // across chunks defeats per-chunk redaction,
+                            // so the assembled response is redacted when
+                            // the turn span is built.
                             push_capped(&mut turn.response, chunk, MAX_CONTENT_BYTES);
                         }
                     }
@@ -241,7 +247,9 @@ impl OtelExporter {
             Event::CallOutput { id, excerpt, .. } => {
                 if self.include_content {
                     if let Some(call) = self.active_tools.get_mut(id) {
-                        let clipped = truncate_utf8(excerpt, MAX_TOOL_CONTENT_BYTES).to_string();
+                        // Tool output is not secret-redacted upstream.
+                        let redacted = secrets::redact(excerpt);
+                        let clipped = truncate_utf8(&redacted, MAX_TOOL_CONTENT_BYTES).to_string();
                         call.output = Some(clipped);
                     }
                 }
@@ -328,7 +336,8 @@ impl OtelExporter {
             .unwrap_or_else(|| self.session.span_id.clone());
         let span_id = self.next_span_id();
         let arguments = if self.include_content && !detail.is_empty() {
-            Some(truncate_utf8(detail, MAX_TOOL_CONTENT_BYTES).to_string())
+            let redacted = secrets::redact(detail);
+            Some(truncate_utf8(&redacted, MAX_TOOL_CONTENT_BYTES).to_string())
         } else {
             None
         };
@@ -377,9 +386,10 @@ impl OtelExporter {
             attr_bool("ka.error.retryable", retryable),
         ];
         if self.include_content && !message.is_empty() {
+            let redacted = secrets::redact(message);
             attrs.push(attr_str(
                 "error.message",
-                truncate_utf8(message, MAX_TOOL_CONTENT_BYTES),
+                truncate_utf8(&redacted, MAX_TOOL_CONTENT_BYTES),
             ));
         }
         let evt = SpanEvent {
@@ -390,8 +400,9 @@ impl OtelExporter {
         if let Some(turn) = &mut self.active_turn {
             turn.last_error_class = Some(class_name);
             if self.include_content && !message.is_empty() {
+                let redacted = secrets::redact(message);
                 turn.last_error_message =
-                    Some(truncate_utf8(message, MAX_TOOL_CONTENT_BYTES).to_string());
+                    Some(truncate_utf8(&redacted, MAX_TOOL_CONTENT_BYTES).to_string());
             }
             turn.events.push(evt);
         } else {
@@ -553,7 +564,11 @@ impl OtelExporter {
                 attrs.push(attr_str("gen_ai.input.messages", prompt));
             }
             if !turn.response.is_empty() {
-                attrs.push(attr_str("gen_ai.output.messages", &turn.response));
+                // Redact the assembled response here: secrets split
+                // across Delta chunks are only visible in the whole
+                // string, not in any single chunk.
+                let redacted = secrets::redact(&turn.response);
+                attrs.push(attr_str("gen_ai.output.messages", &redacted));
             }
         }
         let status = match stop {
@@ -941,11 +956,16 @@ fn append_jsonl(path: &Path, payload: &Value, warned: &Arc<AtomicBool>) {
             return;
         }
     };
-    let mut file = match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).append(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Content attributes may hold redacted-but-sensitive material; keep
+        // the local sink owner-only.
+        open.mode(0o600);
+    }
+    let mut file = match open.open(path) {
         Ok(f) => f,
         Err(e) => {
             warn_once(warned, &format!("telemetry file {}: {e}", path.display()));
@@ -1424,6 +1444,125 @@ mod tests {
         assert!(opted_in_json.contains(arg_secret), "{opted_in_json}");
         assert!(opted_in_json.contains(out_secret), "{opted_in_json}");
         assert!(opted_in_json.contains(err_secret), "{opted_in_json}");
+    }
+
+    /// With `include_content = true`, secret-shaped content stored into
+    /// `gen_ai.*` attributes (prompt, reply deltas, tool arguments, error
+    /// messages) must pass through `secrets::redact` first.
+    #[test]
+    fn include_content_redacts_secret_shaped_content() {
+        let aws_key = "AKIAIOSFODNN7EXAMPLE";
+        let ant_key = "sk-ant-api03-FAKE0000000000000000";
+
+        let mut exp = in_memory_exporter("ka-redact", true, Some("anthropic/claude-sonnet-5"));
+        exp.record_prompt(&format!("deploy using key {aws_key}"));
+        exp.on_event(&Event::TurnStarted {
+            context: ContextMeter::default(),
+        });
+        exp.on_event(&Event::CallStarted {
+            tool: "bash".into(),
+            id: "c1".into(),
+            detail: format!("export ANTHROPIC_API_KEY={ant_key}"),
+        });
+        exp.on_event(&Event::Delta {
+            kind: DeltaKind::Text(format!("running with {aws_key}")),
+        });
+        exp.on_event(&Event::Error {
+            class: ErrorClass::Auth,
+            retryable: false,
+            message: format!("auth rejected for {ant_key}"),
+        });
+        exp.on_event(&Event::TurnFinished {
+            stop: Stop::Error,
+            usage: Usage::default(),
+        });
+        exp.close_dangling_and_session();
+
+        let json = serde_json::to_string(&exp.take_payload().unwrap()).unwrap();
+        assert!(!json.contains(aws_key), "raw secret leaked: {json}");
+        assert!(!json.contains(ant_key), "raw secret leaked: {json}");
+        assert!(json.contains("[redacted:aws-key]"), "{json}");
+        assert!(json.contains("[redacted:anthropic-key]"), "{json}");
+    }
+
+    /// A secret split across multiple Delta chunks is invisible to
+    /// per-chunk redaction; the assembled `gen_ai.output.messages` must
+    /// still be redacted, and so must the CallOutput excerpt.
+    #[test]
+    fn include_content_redacts_secret_split_across_delta_chunks_and_call_output() {
+        let aws_key = "AKIAIOSFODNN7EXAMPLE";
+        let (head, rest) = aws_key.split_at(8);
+        let (mid, tail) = rest.split_at(6);
+
+        let mut exp =
+            in_memory_exporter("ka-redact-split", true, Some("anthropic/claude-sonnet-5"));
+        exp.on_event(&Event::TurnStarted {
+            context: ContextMeter::default(),
+        });
+        exp.on_event(&Event::CallStarted {
+            tool: "bash".into(),
+            id: "c1".into(),
+            detail: "cat credentials".into(),
+        });
+        exp.on_event(&Event::CallOutput {
+            tool: "bash".into(),
+            id: "c1".into(),
+            excerpt: format!("key {aws_key}"),
+            is_error: false,
+            spill: None,
+        });
+        exp.on_event(&Event::CallFinished {
+            tool: "bash".into(),
+            id: "c1".into(),
+            ok: true,
+        });
+        for chunk in [head, mid, tail] {
+            exp.on_event(&Event::Delta {
+                kind: DeltaKind::Text(chunk.into()),
+            });
+        }
+        exp.on_event(&Event::TurnFinished {
+            stop: Stop::Done,
+            usage: Usage::default(),
+        });
+        exp.close_dangling_and_session();
+
+        let json = serde_json::to_string(&exp.take_payload().unwrap()).unwrap();
+        assert!(!json.contains(aws_key), "split secret leaked: {json}");
+        assert_eq!(
+            json.matches("[redacted:aws-key]").count(),
+            2,
+            "expected redacted marker in tool result and output messages: {json}"
+        );
+    }
+
+    /// The local telemetry sink may hold redacted-but-sensitive content; it
+    /// must be created owner-only (0600) regardless of umask defaults.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn telemetry_file_sink_is_owner_only_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_path("mode-0600");
+        let _ = std::fs::remove_file(&path);
+        let cfg = TelemetryConfig {
+            file: Some(path.clone()),
+            ..TelemetryConfig::default()
+        };
+        let resolved = resolve_config(&cfg, true, |_| None).unwrap();
+        let mut exp = OtelExporter::from_resolved(resolved, None);
+        exp.on_event(&Event::TurnStarted {
+            context: ContextMeter::default(),
+        });
+        exp.on_event(&Event::TurnFinished {
+            stop: Stop::Done,
+            usage: Usage::default(),
+        });
+        exp.finish().await;
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "telemetry file must be owner-only (0600)");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]

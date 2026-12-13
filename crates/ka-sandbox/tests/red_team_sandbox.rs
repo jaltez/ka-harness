@@ -673,3 +673,52 @@ fn bwrap_argv_overlays_git_internals_read_only_after_workspace_bind() {
     let _ = std::fs::remove_dir_all(&base);
     let _ = std::fs::remove_dir_all(&no_git);
 }
+
+#[test]
+fn bwrap_argv_protects_a_missing_hooks_dir_by_creating_it() {
+    // F5: a `.git` WITHOUT hooks/ used to be skipped entirely (the
+    // exists() gate) — the child could `mkdir .git/hooks` inside the
+    // writable workspace and plant a malicious hook that later runs
+    // OUTSIDE the sandbox. The hooks dir is created at argv-build time
+    // so the ro-bind overlay can cover it.
+    let base = std::env::temp_dir().join(format!("ka-bwrap-hooks-missing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    if let Err(e) = std::fs::create_dir_all(base.join(".git")) {
+        panic!("create .git: {e}");
+    }
+    if let Err(e) = std::fs::write(base.join(".git/config"), "[core]\n") {
+        panic!("write .git/config: {e}");
+    }
+    let canon = std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
+    let cfg = SandboxConfig {
+        mode: Some("fs".into()),
+        ..Default::default()
+    };
+    let policy = match policy_from_config(&cfg, &base) {
+        Ok(p) => p,
+        Err(e) => panic!("policy_from_config: {e}"),
+    };
+    let argv = match bwrap_argv(&policy, "true", &base) {
+        Ok(a) => a,
+        Err(e) => panic!("bwrap_argv: {e}"),
+    };
+    assert!(
+        base.join(".git/hooks").is_dir(),
+        "missing hooks dir created before the overlay: {argv:?}"
+    );
+    let find_triple = |argv: &[String], flag: &str, path: &str| -> bool {
+        argv.windows(3)
+            .any(|w| w[0] == flag && w[1] == path && w[2] == path)
+    };
+    let hooks = canon.join(".git/hooks").to_string_lossy().into_owned();
+    let git_cfg = canon.join(".git/config").to_string_lossy().into_owned();
+    assert!(
+        find_triple(&argv, "--ro-bind", &hooks),
+        "created .git/hooks must be ro-bound: {argv:?}"
+    );
+    assert!(
+        find_triple(&argv, "--ro-bind", &git_cfg),
+        ".git/config must be ro-bound: {argv:?}"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

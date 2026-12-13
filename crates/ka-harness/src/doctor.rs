@@ -142,8 +142,9 @@ fn load_layers() -> Result<(Config, String, bool), String> {
         match std::fs::read_to_string(&path) {
             Ok(text) => match Config::parse_layer(&text, &name) {
                 Ok(layer) => {
-                    cfg.overlay(layer);
-                    detail.push_str(&format!("{name}:ok "));
+                    if !merge_layer(&mut cfg, layer, &name, &mut detail) {
+                        ok = false;
+                    }
                 }
                 Err(e) => {
                     ok = false;
@@ -155,6 +156,24 @@ fn load_layers() -> Result<(Config, String, bool), String> {
         }
     }
     Ok((cfg, detail.trim_end().to_string(), ok))
+}
+
+/// Merge one parsed layer into `cfg`, re-validating the merged config
+/// (cross-layer invariants such as the classifier threshold ordering
+/// only hold after the overlay). Appends the layer's status to
+/// `detail`; returns `false` when the merged config is invalid.
+fn merge_layer(cfg: &mut Config, layer: Config, name: &str, detail: &mut String) -> bool {
+    match cfg.overlay_checked(layer) {
+        Ok(()) => {
+            detail.push_str(&format!("{name}:ok "));
+            true
+        }
+        Err(e) => {
+            detail.push_str(&format!("{name}:ERROR "));
+            detail.push_str(&e.to_string());
+            false
+        }
+    }
 }
 
 fn dirs_next() -> Option<PathBuf> {
@@ -908,6 +927,30 @@ mod tests {
     use super::*;
     use ka_engine::config::{Hook, HookEvent, Rule, Verdict};
     use ka_engine::metrics::{MetricEntry, MetricKind, MetricOutcome, record_metric};
+
+    #[test]
+    fn inverted_cross_layer_threshold_fails_merge_layer() {
+        let mut cfg = Config::default();
+        let mut detail = String::new();
+        let user = Config::parse_layer(
+            "[classifier]\nsoft_deny_threshold = 0.70\nhard_deny_threshold = 0.85\n",
+            "user",
+        )
+        .unwrap();
+        assert!(merge_layer(&mut cfg, user, "user", &mut detail));
+
+        let overlay =
+            Config::parse_layer("[classifier]\nhard_deny_threshold = 0.60\n", "project").unwrap();
+        assert!(
+            !merge_layer(&mut cfg, overlay, "project", &mut detail),
+            "inverted merged thresholds must fail the doctor merge"
+        );
+        assert!(detail.contains("project:ERROR"), "detail was: {detail}");
+        assert!(
+            detail.contains("hard_deny_threshold"),
+            "error must name the inverted key: {detail}"
+        );
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 /// File name inside `<KA_DATA_DIR>` for the append-only hit-counter log.
 pub const METRICS_FILE: &str = "metrics.jsonl";
 
+/// Size cap for the metrics log: once `metrics.jsonl` reaches this many
+/// bytes it is rotated to `metrics.jsonl.1` (overwriting the previous
+/// generation) before the next append, so disk use stays bounded and the
+/// primary file always holds the newest data. Fixed — no config knob.
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
 /// Default lookback window in days for `ka doctor --decay`.
 pub const DEFAULT_LOOKBACK_DAYS: u64 = 30;
 
@@ -124,10 +130,16 @@ pub fn now_ms() -> u64 {
 
 /// Append one metric entry to `<data_dir>/metrics.jsonl`.
 ///
-/// Strictly local and best-effort: creates `data_dir` if needed, enforces
-/// owner-only (`0600`) permissions on Unix, and silently ignores any IO
-/// or serialization error so logging can never fail a turn.
+/// Strictly local and best-effort: creates `data_dir` if needed, rotates
+/// the log to `metrics.jsonl.1` once it exceeds [`MAX_LOG_BYTES`],
+/// enforces owner-only (`0600`) permissions on Unix, and silently ignores
+/// any IO or serialization error so logging can never fail a turn.
 pub fn record_metric(data_dir: &Path, entry: &MetricEntry) {
+    record_metric_capped(data_dir, entry, MAX_LOG_BYTES);
+}
+
+/// [`record_metric`] with an explicit size cap (deterministic rotation tests).
+fn record_metric_capped(data_dir: &Path, entry: &MetricEntry, cap: u64) {
     let Ok(mut line) = serde_json::to_string(entry) else {
         return;
     };
@@ -137,6 +149,18 @@ pub fn record_metric(data_dir: &Path, entry: &MetricEntry) {
         return;
     }
     let path = metrics_path(data_dir);
+    // Size-cap rotation BEFORE appending: demote the current log to
+    // `metrics.jsonl.1` (previous generation overwritten in place) so the
+    // newest entries stay in `metrics.jsonl` and the log never grows past
+    // roughly twice the cap. Best-effort like every IO path here — a
+    // failed rotation just keeps appending.
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() >= cap {
+            let rotated = data_dir.join(format!("{METRICS_FILE}.1"));
+            let _ = std::fs::remove_file(&rotated);
+            let _ = std::fs::rename(&path, &rotated);
+        }
+    }
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -351,6 +375,58 @@ mod tests {
         let wide = summarize_metrics_at(&dir, 60, now);
         assert_eq!(wide.total_entries, 3);
         assert_eq!(wide.rule_hits("bash:stale*"), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F27: appending past the fixed size cap must rotate the log to
+    /// `metrics.jsonl.1` (overwriting it) while keeping the newest data
+    /// in `metrics.jsonl` for `summarize_metrics_at`.
+    #[test]
+    fn append_past_cap_rotates_and_preserves_newest_entries() {
+        let dir = temp_dir("rotate");
+        let entry = |i: usize| {
+            MetricEntry::now(
+                MetricKind::Rule,
+                format!("bash:gen{i}"),
+                MetricOutcome::Allow,
+                "m",
+            )
+        };
+        for i in 0..5 {
+            record_metric_capped(&dir, &entry(i), 200);
+        }
+
+        let rotated_path = dir.join(format!("{METRICS_FILE}.1"));
+        let rotated = std::fs::read_to_string(&rotated_path).unwrap();
+        let current = std::fs::read_to_string(metrics_path(&dir)).unwrap();
+
+        assert!(
+            rotated.contains("bash:gen0"),
+            "oldest generation must be demoted to metrics.jsonl.1: {rotated}"
+        );
+        assert!(
+            !rotated.contains("bash:gen4"),
+            "newest entry must stay in metrics.jsonl: {rotated}"
+        );
+        assert!(
+            current.contains("bash:gen4"),
+            "newest entry must be preserved: {current}"
+        );
+        assert!(
+            !current.contains("bash:gen0"),
+            "rotated-off data must leave the primary log: {current}"
+        );
+
+        // summarize_metrics_at keeps working over the rotated layout
+        let summary = summarize_metrics_at(&dir, 30, now_ms());
+        assert!(summary.log_present);
+        assert_eq!(summary.rule_hits("bash:gen4"), 1);
+        assert_eq!(
+            summary.rule_hits("bash:gen0"),
+            0,
+            "demoted generation is outside the primary log"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

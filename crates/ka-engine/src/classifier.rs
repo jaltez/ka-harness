@@ -245,6 +245,10 @@ pub fn evaluate_response(
 /// Scores are clamped to `0.0..=1.0` and mapped through [`decide_from_score`].
 /// Malformed outputs, non-finite numbers, or missing scores return `Err` with
 /// a diagnostic message so callers fail closed to [`DecisionVerdict::SoftDeny`].
+///
+/// A reply that merely *echoes* a JSON object (prose quoting the requested
+/// shape) does not short-circuit the terse parser: the JSON path is taken
+/// only when it actually parses, otherwise `RISK:` lines still decide.
 pub fn parse_classification_response(
     raw: &str,
     soft_threshold: f64,
@@ -260,7 +264,21 @@ pub fn parse_classification_response(
 
     let cleaned = strip_code_fences(trimmed);
     if let Some(value) = extract_json_object(cleaned) {
-        return parse_json_object(&value, soft_threshold, hard_threshold);
+        match parse_json_object(&value, soft_threshold, hard_threshold) {
+            Ok(result) => return Ok(result),
+            Err(json_err) => {
+                // Prose may echo a JSON object (e.g. quoting the requested
+                // reply shape) while carrying a terse score line — fall
+                // through to the terse parser before failing closed, so a
+                // `RISK: 0.95` line is never silently downgraded.
+                if let Some(result) =
+                    parse_terse_risk_lines(cleaned, soft_threshold, hard_threshold)?
+                {
+                    return Ok(result);
+                }
+                return Err(json_err);
+            }
+        }
     }
 
     if let Some(result) = parse_terse_risk_lines(cleaned, soft_threshold, hard_threshold)? {
@@ -827,6 +845,29 @@ mod tests {
         let timed_out = evaluate_response(None, 0.45, 0.85);
         assert_eq!(timed_out.verdict, DecisionVerdict::SoftDeny);
         assert!(timed_out.reason.contains("timed out"));
+    }
+
+    #[test]
+    fn json_echo_prose_with_terse_score_is_never_downgraded() {
+        // Prose quoting a JSON object without a calibrated score must fall
+        // through to the terse parser: `RISK: 0.95` is a HardDeny, not the
+        // SoftDeny a JSON parse failure would produce.
+        let raw = "Evaluated {\"command\": \"rm -rf /\"}\nRISK: 0.95";
+        let result = parse_classification_response(raw, 0.45, 0.85).unwrap();
+        assert_eq!(result.verdict, DecisionVerdict::HardDeny);
+        assert!((result.risk_score - 0.95).abs() < 1e-9);
+
+        // A score-bearing JSON object still wins when it parses cleanly.
+        let clean = parse_classification_response(
+            "prefix prose {\"risk\": 0.10, \"label\": \"safe\"} trailing prose",
+            0.45,
+            0.85,
+        )
+        .unwrap();
+        assert_eq!(clean.verdict, DecisionVerdict::Allow);
+
+        // JSON without any score and without a terse line stays an Err.
+        assert!(parse_classification_response(r#"{"verdict": "allow"}"#, 0.45, 0.85).is_err());
     }
 
     #[test]

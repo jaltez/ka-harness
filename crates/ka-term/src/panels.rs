@@ -281,7 +281,8 @@ mod tests {
     fn cfg(toml_text: &str) -> ka_engine::Config {
         let mut base = ka_engine::Config::default();
         let layer = ka_engine::Config::parse_layer(toml_text, "test").expect("parses");
-        base.overlay(layer);
+        base.overlay_checked(layer)
+            .expect("test layer merges into a valid config");
         base
     }
 

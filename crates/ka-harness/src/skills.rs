@@ -10,6 +10,7 @@
 //! SHA-256 checksums and git commits in `skills.lock`.
 
 use std::collections::BTreeSet;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -660,57 +661,89 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
 // Lockfile pinning & integrity verification (`skills.lock`, `ka skill verify`)
 // ---------------------------------------------------------------------------
 
-/// Compute a deterministic SHA-256 digest of a directory tree: walks
-/// all regular files in sorted relative-path order (skipping `.git` and
-/// symlinks) and feeds `relative_path + NUL + byte_len + file_bytes`
-/// into SHA-256.
+/// Compute a deterministic SHA-256 digest of a directory tree: walks all
+/// regular files and symlinks in sorted relative-path order (skipping
+/// `.git`) and feeds `relative_path + NUL + byte_len + file_bytes` for
+/// files and `relative_path + NUL + "symlink" + NUL + link_target` for
+/// symlinks into SHA-256. Symlinks are pinned by their link target so an
+/// injected link changes the digest (fails verify as Modified).
 pub fn hash_dir_sha256(dir: &Path) -> Result<String, String> {
-    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut files: Vec<(String, HashEntry)> = Vec::new();
     collect_files_for_hash(dir, dir, &mut files)?;
     files.sort_by(|(a, _), (b, _)| a.cmp(b));
     let mut hasher = Sha256::new();
-    for (rel, full) in files {
-        let bytes = std::fs::read(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
+    for (rel, entry) in files {
         hasher.update(rel.as_bytes());
         hasher.update([0u8]);
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
+        match entry {
+            HashEntry::File(full) => {
+                let bytes =
+                    std::fs::read(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+            }
+            HashEntry::Symlink { target } => {
+                hasher.update(b"symlink");
+                hasher.update([0u8]);
+                hasher.update(target.as_bytes());
+            }
+        }
     }
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+/// One hashed entry inside a skill directory: a regular file, or a symlink
+/// pinned by its link target (never followed).
+enum HashEntry {
+    File(PathBuf),
+    Symlink { target: String },
 }
 
 fn collect_files_for_hash(
     base: &Path,
     cur: &Path,
-    out: &mut Vec<(String, PathBuf)>,
+    out: &mut Vec<(String, HashEntry)>,
 ) -> Result<(), String> {
     for entry in std::fs::read_dir(cur).map_err(|e| format!("read {}: {e}", cur.display()))? {
         let entry = entry.map_err(|e| format!("read {}: {e}", cur.display()))?;
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if ft.is_symlink() {
-            continue;
-        }
         if entry.file_name() == ".git" {
             continue;
         }
         let path = entry.path();
         if ft.is_dir() {
             collect_files_for_hash(base, &path, out)?;
+            continue;
+        }
+        let normalized = rel_path_normalized(base, &path)?;
+        if ft.is_symlink() {
+            let target = std::fs::read_link(&path)
+                .map_err(|e| format!("readlink {}: {e}", path.display()))?;
+            out.push((
+                normalized,
+                HashEntry::Symlink {
+                    target: target.to_string_lossy().into_owned(),
+                },
+            ));
         } else if ft.is_file() {
-            let rel = path
-                .strip_prefix(base)
-                .map_err(|e| format!("strip prefix {}: {e}", path.display()))?;
-            let normalized = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.push((normalized, path));
+            out.push((normalized, HashEntry::File(path)));
         }
     }
     Ok(())
+}
+
+/// Relative path from `base` with `/` separators (portable across platforms).
+fn rel_path_normalized(base: &Path, path: &Path) -> Result<String, String> {
+    let rel = path
+        .strip_prefix(base)
+        .map_err(|e| format!("strip prefix {}: {e}", path.display()))?;
+    Ok(rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/"))
 }
 
 /// Deterministic SHA-256 digest for either a skill directory or a
@@ -749,7 +782,33 @@ fn save_lockfile(path: &Path, lockfile: &Lockfile) -> Result<(), String> {
     }
     let text = toml::to_string_pretty(lockfile)
         .map_err(|e| format!("serialize {}: {e}", path.display()))?;
-    std::fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))
+    // Atomic write (temp + fsync + rename) so a crash mid-write never
+    // truncates the existing lockfile.
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| LOCKFILE_NAME.to_string());
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp_path)
+        .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+    let write_res = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write {}: {e}", tmp_path.display()));
+    }
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("rename {}: {e}", path.display())
+    })
 }
 
 fn upsert_lock_entry(root: &Path, entry: LockEntry) -> Result<(), String> {
@@ -2226,6 +2285,89 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// A symlink injected into a locked skill dir must change the digest and
+    /// fail `ka skill verify` as MODIFIED (previously it was skipped and
+    /// passed as OK).
+    #[cfg(unix)]
+    #[test]
+    fn symlink_injection_changes_digest_and_fails_verify() {
+        let root = temp_dir("symlink-root");
+        let src = temp_dir("symlink-src");
+        let skill = src.join("link-skill");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: link-skill\ndescription: Symlink guard\n---\nBody\n",
+        )
+        .unwrap();
+        let _ = install(&root, Kind::Skill, skill.to_str().unwrap(), false).unwrap();
+        let installed = root.join("skills/link-skill");
+        assert!(verify_roots(&[("user", &root)]).unwrap().all_ok());
+
+        let digest_before = hash_dir_sha256(&installed).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", installed.join("payload")).unwrap();
+        assert_ne!(
+            hash_dir_sha256(&installed).unwrap(),
+            digest_before,
+            "injected symlink must change the digest"
+        );
+
+        let report = verify_roots(&[("user", &root)]).unwrap();
+        assert!(!report.all_ok());
+        assert_eq!(report.modified, 1);
+        assert_eq!(report.entries[0].status, VerifyStatus::Modified);
+        assert_eq!(
+            verify_command(Some(&root), None, false).unwrap(),
+            ExitCode::FAILURE
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
+    /// `save_lockfile` writes through a temp file + fsync + rename: a failed
+    /// save never touches the existing lockfile and leaves no residue.
+    #[test]
+    fn save_lockfile_is_atomic_temp_fsync_rename() {
+        let root = temp_dir("lock-atomic");
+        let mut lock = Lockfile::default();
+        lock.entries.push(LockEntry {
+            kind: "skill".to_string(),
+            name: "atomic".to_string(),
+            source: "src".to_string(),
+            commit: None,
+            sha256: "abc".to_string(),
+            installed_at: "2026-12-13T00:00:00Z".to_string(),
+        });
+        let path = lockfile_path(&root);
+        save_lockfile(&path, &lock).unwrap();
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(load_lockfile(&path).unwrap(), lock);
+        // No temp residue after a successful save.
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+
+        // Pre-create a directory at the temp path: the save must fail instead
+        // of clobbering the target with a direct write.
+        let tmp_probe =
+            path.with_file_name(format!(".{}.tmp.{}", LOCKFILE_NAME, std::process::id()));
+        std::fs::create_dir_all(&tmp_probe).unwrap();
+        assert!(
+            save_lockfile(&path, &lock).is_err(),
+            "temp collision must fail the save"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            final_text,
+            "failed save must not touch the existing lockfile"
+        );
+        std::fs::remove_dir_all(&tmp_probe).unwrap();
+
+        // Once the collision is gone, saving succeeds again.
+        save_lockfile(&path, &lock).unwrap();
+        assert_eq!(load_lockfile(&path).unwrap(), lock);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
