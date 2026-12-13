@@ -279,6 +279,8 @@ pub struct HandContext {
     pub jobs: std::sync::Arc<jobs::JobTable>,
     /// Bash auto-background threshold in ms (0 = never background).
     pub bash_background_ms: u64,
+    /// Compact verbose output of passing bash commands via `output_filters.toml`.
+    pub bash_output_filter: bool,
     /// Read-hand image size cap in MB (0 = unlimited).
     pub max_image_mb: u32,
     /// Web fetches may target private hosts ([tools.web]).

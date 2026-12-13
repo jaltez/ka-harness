@@ -1391,6 +1391,7 @@ async fn background_delegate_registers_and_reports() {
                     )),
                     jobs: Arc::new(ka_engine::hands::jobs::JobTable::new()),
                     bash_background_ms: 0,
+                    bash_output_filter: true,
                     max_image_mb: 5,
                     web_allow_private: false,
                     sandbox: ka_sandbox::Policy::Off,
@@ -3346,4 +3347,45 @@ async fn ext09_style_identity_precedence() {
     );
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_file(&style_file);
+}
+
+// ------------------------------------------------------------ output_filter
+
+/// Shell output compaction contract: `[tools.bash] output_filter` defaults on,
+/// `bash` tool schema exposes the `raw` boolean escape hatch, and passing
+/// verbose command outputs compact deterministically while short outputs pass
+/// through verbatim.
+#[test]
+fn bash_output_filter_contract() {
+    use ka_engine::hands::Hand;
+
+    let def = ka_engine::hands::BashHand::default().def();
+    assert_eq!(
+        def.parameters["properties"]["raw"]["type"],
+        serde_json::json!("boolean"),
+        "bash schema must expose boolean `raw` escape hatch"
+    );
+
+    assert!(ka_engine::Config::default().effective_bash_output_filter());
+    let off =
+        ka_engine::Config::parse_layer("[tools.bash]\noutput_filter = false\n", "user").unwrap();
+    assert!(!off.effective_bash_output_filter());
+
+    let mut raw = String::from("running 120 tests\n");
+    for i in 0..120 {
+        raw.push_str(&format!("test suite::case_{i:03} ... ok\n"));
+    }
+    raw.push_str("test result: ok. 120 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n");
+
+    let comp = ka_engine::output_filter::compress("cargo test", &raw)
+        .expect("verbose passing cargo test should compact");
+    assert_eq!(comp.filter_name, "cargo_test");
+    assert!(comp.text.contains("test result: ok. 120 passed; 0 failed"));
+    assert!(comp.kept_bytes * 100 <= comp.raw_bytes * 40);
+
+    // Short output passes through untouched
+    assert!(
+        ka_engine::output_filter::compress("cargo test", "test a ... ok\ntest result: ok.\n")
+            .is_none()
+    );
 }

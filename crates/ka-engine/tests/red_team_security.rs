@@ -47,6 +47,7 @@ fn test_hand_ctx(cwd: PathBuf) -> HandContext {
         )),
         jobs: Arc::new(ka_engine::hands::jobs::JobTable::new()),
         bash_background_ms: 0,
+        bash_output_filter: true,
         max_image_mb: 5,
         web_allow_private: false,
         sandbox: ka_sandbox::Policy::Off,

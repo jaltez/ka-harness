@@ -634,6 +634,11 @@ pub struct BashTools {
     /// pointing at the `jobs` tool. None = the default (30000); 0 = never
     /// background.
     pub background_after_ms: Option<u64>,
+    /// Compact verbose output of passing bash commands using embedded
+    /// `output_filters.toml` profiles (None = true). Full redacted raw
+    /// output is parked in `spill://` whenever filtered; pass `raw = true`
+    /// on an individual `bash` tool call to bypass on demand.
+    pub output_filter: Option<bool>,
 }
 
 /// Default image size cap for the read hand (5 MB).
@@ -1606,6 +1611,9 @@ impl Config {
         if other.tools.bash.background_after_ms.is_some() {
             self.tools.bash.background_after_ms = other.tools.bash.background_after_ms;
         }
+        if other.tools.bash.output_filter.is_some() {
+            self.tools.bash.output_filter = other.tools.bash.output_filter;
+        }
         if other.tools.read.max_image_mb.is_some() {
             self.tools.read.max_image_mb = other.tools.read.max_image_mb;
         }
@@ -1859,6 +1867,13 @@ impl Config {
             .bash
             .background_after_ms
             .unwrap_or(DEFAULT_BACKGROUND_AFTER_MS)
+    }
+
+    /// Whether verbose output of passing bash commands is compacted via
+    /// embedded `output_filters.toml` profiles (`[tools.bash] output_filter`;
+    /// default true).
+    pub fn effective_bash_output_filter(&self) -> bool {
+        self.tools.bash.output_filter.unwrap_or(true)
     }
 
     /// The resolved code-mode limits ([code]): config values or the
@@ -3115,7 +3130,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.overlay(
             Config::parse_layer(
-                "project_doc_fallback_filenames = [\"CONTEXT.md\"]\n\n[guards]\nspend_usd = 2.5\ncontext_pct = 80\n\n[[search]]\nprovider = \"tavily\"\napi_key_env = \"TAVILY_KEY\"\n\n[tools.read]\nline_hashes = false\n\n[tools.web]\nallow_private_hosts = true\n\n[tools.mcp]\ndiscovery = \"lazy\"\n\n[context]\ncache_firewall = false\n\n[code]\ninteractive_asks = true\n\n[routing]\nexplore_effort = \"low\"\nedit_effort = \"medium\"\ndebug_effort = \"high\"\n\n[routing.escalate]\nto = \"openai/gpt-5.1@high\"\non = [\"doom_loop\", \"verify_fail_streak:2\"]\nreturn_on = \"verify_pass\"\nmax_escalations = 2\n\n[tui]\nheader_glyph = \"*\"\nbell = false\nnotify = \"notify-send ka done\"\nherdr = true\n\n[verify]\ntest = \"cargo test\"\n\n[[verify.lints]]\npattern = \"*.rs\"\ncommand = \"rustfmt --check {file}\"\n\n[features]\ndisable = [\"agents\", \"mcp:github\"]\nallow = [\"read\", \"grep\"]\n\n[prompt]\nidentity_file = \"/tmp/IDENTITY.md\"\nidentity_inline = \"You are Ka, personal agent.\"\n\n[lsp]\nwrite_through = true\n\n[debug]\nenable = true\n\n[debug.adapters]\ncodelldb = \"/opt/codelldb/adapter\"\n\n[history]\npersistence = \"none\"\nmax_bytes = 65536\n\n[[model_pins]]\npath = \"projects/ka/*\"\nmodel = \"openai/gpt-5.1@high\"\n",
+                "project_doc_fallback_filenames = [\"CONTEXT.md\"]\n\n[guards]\nspend_usd = 2.5\ncontext_pct = 80\n\n[[search]]\nprovider = \"tavily\"\napi_key_env = \"TAVILY_KEY\"\n\n[tools.bash]\noutput_filter = false\n\n[tools.read]\nline_hashes = false\n\n[tools.web]\nallow_private_hosts = true\n\n[tools.mcp]\ndiscovery = \"lazy\"\n\n[context]\ncache_firewall = false\n\n[code]\ninteractive_asks = true\n\n[routing]\nexplore_effort = \"low\"\nedit_effort = \"medium\"\ndebug_effort = \"high\"\n\n[routing.escalate]\nto = \"openai/gpt-5.1@high\"\non = [\"doom_loop\", \"verify_fail_streak:2\"]\nreturn_on = \"verify_pass\"\nmax_escalations = 2\n\n[tui]\nheader_glyph = \"*\"\nbell = false\nnotify = \"notify-send ka done\"\nherdr = true\n\n[verify]\ntest = \"cargo test\"\n\n[[verify.lints]]\npattern = \"*.rs\"\ncommand = \"rustfmt --check {file}\"\n\n[features]\ndisable = [\"agents\", \"mcp:github\"]\nallow = [\"read\", \"grep\"]\n\n[prompt]\nidentity_file = \"/tmp/IDENTITY.md\"\nidentity_inline = \"You are Ka, personal agent.\"\n\n[lsp]\nwrite_through = true\n\n[debug]\nenable = true\n\n[debug.adapters]\ncodelldb = \"/opt/codelldb/adapter\"\n\n[history]\npersistence = \"none\"\nmax_bytes = 65536\n\n[[model_pins]]\npath = \"projects/ka/*\"\nmodel = \"openai/gpt-5.1@high\"\n",
                 "project",
             )
                 .unwrap(),
@@ -3182,6 +3197,10 @@ mod tests {
             cfg.effective_history_persistence(),
             HistoryPersistence::None,
             "[history] persistence survives the overlay"
+        );
+        assert!(
+            !cfg.effective_bash_output_filter(),
+            "[tools.bash] output_filter survives the overlay"
         );
         assert!(
             !cfg.effective_read_line_hashes(),
@@ -3275,6 +3294,32 @@ mod tests {
     fn schema_contains_background_after_ms() {
         let schema = Config::schema_json().unwrap();
         assert!(schema.contains("background_after_ms"), "got: {schema}");
+        assert!(schema.contains("output_filter"), "got: {schema}");
+    }
+
+    #[test]
+    fn bash_output_filter_defaults_overlays_posture_and_rejects_unknown() {
+        // default true in both standard and minimal postures
+        assert!(Config::default().effective_bash_output_filter());
+        let min = Config::parse_layer("posture = \"minimal\"\n", "user").unwrap();
+        assert!(min.effective_bash_output_filter());
+
+        // explicit override survives overlay; unset upper keeps lower
+        let mut base =
+            Config::parse_layer("[tools.bash]\noutput_filter = false\n", "base").unwrap();
+        assert!(!base.effective_bash_output_filter());
+        base.overlay(
+            Config::parse_layer("[tools.bash]\nbackground_after_ms = 500\n", "over").unwrap(),
+        );
+        assert!(!base.effective_bash_output_filter());
+        base.overlay(Config::parse_layer("[tools.bash]\noutput_filter = true\n", "top").unwrap());
+        assert!(base.effective_bash_output_filter());
+
+        // strict TOML rejects typos under [tools.bash]
+        let err = Config::parse_layer("[tools.bash]\noutput_filters = true\n", "user")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("output_filters"), "got: {err}");
     }
 
     #[test]

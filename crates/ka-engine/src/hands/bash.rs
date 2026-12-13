@@ -54,9 +54,10 @@ impl Hand for BashHand {
     fn def(&self) -> HandDef {
         HandDef {
             name: "bash".to_string(),
-            description: "Run a shell command and return combined output. Output is capped \
-                (tail kept, full output parked in a spill file). timeout_ms default 120000, \
-                max 3600000."
+            description: "Run a shell command and return combined output. Verbose output from \
+                passing commands may be compacted with full raw output parked in a spill file \
+                (pass raw=true to bypass). Output is capped (tail kept, full output parked in \
+                a spill file). timeout_ms default 120000, max 3600000."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -64,7 +65,8 @@ impl Hand for BashHand {
                     "command": { "type": "string", "description": "Shell command line" },
                     "description": { "type": "string", "description": "Short plain-language summary of what the command does (optional)" },
                     "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds" },
-                    "cwd": { "type": "string", "description": "Working directory (default: session cwd)" }
+                    "cwd": { "type": "string", "description": "Working directory (default: session cwd)" },
+                    "raw": { "type": "boolean", "description": "Bypass output compaction and return raw output (optional, default false)" }
                 },
                 "required": ["command"]
             }),
@@ -119,6 +121,7 @@ impl BashHand {
                 .and_then(Value::as_str)
                 .map(|p| super::read::resolve(ctx, p))
                 .unwrap_or_else(|| ctx.cwd.clone());
+            let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
 
             // Detached-capable spawn: output goes straight into a spill
             // file, the exit code lands in `<spill>.done`, and the child
@@ -256,6 +259,31 @@ impl BashHand {
                         .ok()
                         .and_then(|t| t.trim().parse::<i32>().ok());
                     let is_error = code.map(|c| c != 0).unwrap_or(true);
+                    if code == Some(0) && ctx.bash_output_filter && !raw {
+                        if let Some(comp) = crate::output_filter::compress(command, &text) {
+                            let pointer = park_redacted(ctx, &text);
+                            let mut rendered = comp.render(pointer.as_deref());
+                            if rendered.len() > TAIL_CAP + HEAD_CAP {
+                                let head: String = rendered.chars().take(HEAD_CAP).collect();
+                                let tail: String = rendered
+                                    .chars()
+                                    .rev()
+                                    .take(TAIL_CAP)
+                                    .collect::<Vec<_>>()
+                                    .into_iter()
+                                    .rev()
+                                    .collect();
+                                let elided = rendered.len().saturating_sub(HEAD_CAP + TAIL_CAP);
+                                rendered = format!("{head}\n[…{elided} bytes elided…]\n{tail}");
+                            }
+                            return ToolOutput {
+                                content: format!("$ {command}\n{rendered}"),
+                                is_error: false,
+                                spill: pointer,
+                                images: Vec::new(),
+                            };
+                        }
+                    }
                     let digest = if is_error {
                         crate::failure_digest::extract(command, &text).unwrap_or_default()
                     } else {
@@ -430,6 +458,15 @@ fn restrict_spill_perms(path: &std::path::Path) {
     let _ = path;
 }
 
+/// Park redacted raw output in `ctx.spill` and restrict permissions to 0600.
+fn park_redacted(ctx: &HandContext, redacted: &str) -> Option<String> {
+    let pointer = ctx.spill.park(redacted).ok();
+    if let Some(id) = pointer.as_deref().and_then(|p| p.strip_prefix("spill://")) {
+        restrict_spill_perms(&super::spills_root().join(id));
+    }
+    pointer
+}
+
 fn cap_output(ctx: &HandContext, raw: &str) -> Capped {
     let redacted = super::secrets::redact(raw);
     let line_capped: Vec<String> = redacted
@@ -460,10 +497,7 @@ fn cap_output(ctx: &HandContext, raw: &str) -> Capped {
         .into_iter()
         .rev()
         .collect();
-    let pointer = ctx.spill.park(&redacted).ok();
-    if let Some(id) = pointer.as_deref().and_then(|p| p.strip_prefix("spill://")) {
-        restrict_spill_perms(&super::spills_root().join(id));
-    }
+    let pointer = park_redacted(ctx, &redacted);
     Capped {
         text: format!(
             "{head}\n[…{} bytes elided…]\n{tail}",
@@ -546,6 +580,7 @@ mod tests {
             )),
             jobs: Arc::new(JobTable::new()),
             bash_background_ms: 0,
+            bash_output_filter: true,
             max_image_mb: 5,
             web_allow_private: false,
             sandbox: ka_sandbox::Policy::Off,
@@ -977,6 +1012,153 @@ mod tests {
             ctx.jobs.snapshot().is_empty(),
             "threshold 0 disables backgrounding"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn write_exec_script(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn passing_verbose_output_compacts_parks_spill_and_respects_raw_escape() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("ka-bash-ofilt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("cargo");
+        write_exec_script(
+            &script,
+            "#!/bin/sh\n\
+             echo 'running 120 tests'\n\
+             i=0\n\
+             while [ $i -lt 120 ]; do\n\
+               echo \"test suite::case_$i ... ok\"\n\
+               i=$((i + 1))\n\
+             done\n\
+             echo 'test result: ok. 120 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'\n",
+        );
+
+        let mut ctx = ctx_for(&dir);
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        ctx.shell_env
+            .set
+            .insert("PATH".into(), format!("{}:{base_path}", bin.display()));
+
+        // Default: compacts passing output and parks full raw output in spill://
+        let out = BashHand::default()
+            .execute(&json!({"command": "cargo test"}), &ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content
+                .contains("<output-filter profile=\"cargo_test\""),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains("test result: ok. 120 passed; 0 failed"),
+            "{}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("test suite::case_50 ... ok"),
+            "filtered output should drop passing rows: {}",
+            out.content
+        );
+        let ptr = out.spill.as_deref().expect("raw output must be parked");
+        assert!(
+            out.content.contains(&format!("raw=\"{ptr}\"")),
+            "header must reference spill pointer: {}",
+            out.content
+        );
+        let spill_id = ptr.strip_prefix("spill://").unwrap();
+        let spill_file = crate::hands::spills_root().join(spill_id);
+        let raw_on_disk = std::fs::read_to_string(&spill_file).unwrap();
+        assert!(
+            raw_on_disk.contains("test suite::case_50 ... ok"),
+            "spill file must contain full raw output"
+        );
+        let mode = std::fs::metadata(&spill_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "spill file must be owner-only (0600)");
+        let _ = std::fs::remove_file(&spill_file);
+
+        // Escape hatch: raw = true bypasses output filter completely
+        let raw_out = BashHand::default()
+            .execute(&json!({"command": "cargo test", "raw": true}), &ctx)
+            .await;
+        assert!(!raw_out.is_error, "{}", raw_out.content);
+        assert!(
+            !raw_out.content.contains("<output-filter"),
+            "raw=true must bypass compaction: {}",
+            raw_out.content
+        );
+        assert!(
+            raw_out.content.contains("test suite::case_50 ... ok"),
+            "raw=true must return full output"
+        );
+
+        // Config toggle: bash_output_filter = false disables compaction
+        ctx.bash_output_filter = false;
+        let off_out = BashHand::default()
+            .execute(&json!({"command": "cargo test"}), &ctx)
+            .await;
+        assert!(!off_out.is_error, "{}", off_out.content);
+        assert!(!off_out.content.contains("<output-filter"));
+        assert!(off_out.content.contains("test suite::case_50 ... ok"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failing_verbose_command_keeps_failure_digest_untouched() {
+        let dir = std::env::temp_dir().join(format!("ka-bash-ofilt-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("cargo");
+        write_exec_script(
+            &script,
+            "#!/bin/sh\n\
+             i=0\n\
+             while [ $i -lt 50 ]; do\n\
+               echo \"   Compiling dep-$i v0.1.0\"\n\
+               i=$((i + 1))\n\
+             done\n\
+             echo \"thread 'demo::boom' panicked at crates/ka-engine/src/demo.rs:9:5:\"\n\
+             echo 'test demo::boom ... FAILED'\n\
+             echo 'test result: FAILED. 0 passed; 1 failed'\n\
+             exit 101\n",
+        );
+
+        let mut ctx = ctx_for(&dir);
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        ctx.shell_env
+            .set
+            .insert("PATH".into(), format!("{}:{base_path}", bin.display()));
+
+        let out = BashHand::default()
+            .execute(&json!({"command": "cargo test"}), &ctx)
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(
+            !out.content.contains("<output-filter"),
+            "failing commands must never use output_filter: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("<failure-digest profile=\"cargo\">"),
+            "failing commands must preserve failure_digest: {}",
+            out.content
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

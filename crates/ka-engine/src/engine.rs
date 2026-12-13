@@ -1063,6 +1063,7 @@ async fn run(
         config.mcp.clone()
     });
     voice.set_bash_background_ms(config.effective_bash_background_after_ms());
+    voice.set_bash_output_filter(config.effective_bash_output_filter());
     voice.set_fallbacks(config.fallback.models.clone());
     // [virtual_models] EXT-11: per-turn routers (round-robin cursor on
     // the voice, failover through the turn fallback chain)

@@ -1,0 +1,322 @@
+# Embedded deterministic shell output compaction profiles for passing bash
+# commands (data over code, parallel to `failure_digests.toml`).
+#
+# Each profile matches when a normalized passing bash command starts with one
+# of `command_prefixes`, collapses repetitive noise lines (`drop_prefixes` /
+# `drop_contains`) while preserving high-signal lines (`keep_prefixes` /
+# `keep_contains`, which always beat drop rules), optionally deduplicates
+# consecutive identical lines, and caps output at `max_lines` (head + tail).
+# Short outputs (< `min_lines`) and outputs with < 25% byte reduction pass
+# through verbatim.
+
+[[filters]]
+name = "cargo_test"
+command_prefixes = ["cargo test", "cargo nextest"]
+min_lines = 25
+keep_prefixes = [
+    "running ",
+    "test result:",
+    "Finished ",
+    "Running ",
+    "Doc-tests ",
+    "warning:",
+    "warning[",
+    "error:",
+    "error[",
+    "--> ",
+    "failures:",
+    "Summary [",
+]
+keep_contains = ["FAILED", "panicked at", "FAIL [", " ... ignored"]
+drop_prefixes = [
+    "Compiling ",
+    "Checking ",
+    "Downloading ",
+    "Downloaded ",
+    "Fresh ",
+    "Locking ",
+    "Updating ",
+    "Fetching ",
+    "PASS [",
+]
+drop_contains = [" ... ok"]
+dedup_consecutive = true
+max_lines = 60
+
+[[filters]]
+name = "cargo_build"
+command_prefixes = [
+    "cargo build",
+    "cargo check",
+    "cargo clippy",
+    "cargo doc",
+    "cargo bench",
+    "cargo install",
+]
+min_lines = 25
+keep_prefixes = [
+    "warning:",
+    "warning[",
+    "error:",
+    "error[",
+    "--> ",
+    "Finished ",
+    "Generated ",
+    "Installing ",
+    "Installed ",
+]
+keep_contains = ["warning emitted", "warnings emitted", "generated "]
+drop_prefixes = [
+    "Compiling ",
+    "Checking ",
+    "Downloading ",
+    "Downloaded ",
+    "Fresh ",
+    "Locking ",
+    "Updating ",
+    "Fetching ",
+    "Documenting ",
+    "Scraping ",
+    "Blocking waiting for file lock",
+]
+drop_contains = []
+dedup_consecutive = true
+max_lines = 60
+
+[[filters]]
+name = "git_status"
+command_prefixes = ["git status"]
+min_lines = 25
+keep_prefixes = [
+    "On branch",
+    "HEAD detached",
+    "Your branch",
+    "Changes to be committed:",
+    "Changes not staged",
+    "Untracked files:",
+    "Unmerged paths:",
+    "modified:",
+    "new file:",
+    "deleted:",
+    "renamed:",
+    "both modified:",
+    "M ",
+    "A ",
+    "D ",
+    "R ",
+    "?? ",
+]
+keep_contains = [
+    "nothing to commit",
+    "working tree clean",
+    "interactive rebase",
+    "You have unmerged paths",
+]
+drop_prefixes = ["(use \"git "]
+drop_contains = []
+dedup_consecutive = true
+max_lines = 40
+
+[[filters]]
+name = "git_log"
+command_prefixes = ["git log", "git reflog", "git shortlog"]
+min_lines = 25
+keep_prefixes = ["commit "]
+keep_contains = []
+drop_prefixes = [
+    "Signed-off-by:",
+    "Co-authored-by:",
+    "Change-Id:",
+    "Reviewed-by:",
+]
+drop_contains = []
+dedup_consecutive = true
+max_lines = 35
+
+[[filters]]
+name = "git_diff_stat"
+command_prefixes = [
+    "git diff --stat",
+    "git diff --numstat",
+    "git diff --dirstat",
+    "git show --stat",
+]
+min_lines = 25
+keep_prefixes = ["commit ", "Author:", "Date:"]
+keep_contains = [
+    "files changed",
+    "file changed",
+    "insertions(+)",
+    "deletions(-)",
+]
+drop_prefixes = []
+drop_contains = []
+dedup_consecutive = true
+max_lines = 35
+
+[[filters]]
+name = "npm_yarn_pnpm"
+command_prefixes = [
+    "npm test",
+    "npm run",
+    "npm install",
+    "npm ci",
+    "npm audit",
+    "yarn test",
+    "yarn build",
+    "yarn install",
+    "pnpm test",
+    "pnpm build",
+    "pnpm run",
+    "pnpm install",
+    "npx vitest",
+    "npx jest",
+    "vitest",
+    "jest",
+    "bun test",
+]
+min_lines = 25
+keep_prefixes = [
+    "Test Suites:",
+    "Tests:",
+    "Test Files",
+    "Snapshots:",
+    "Time:",
+    "Duration",
+    "FAIL ",
+    "ERR!",
+    "error",
+    "warning",
+    "npm warn",
+    "WARN",
+    "added ",
+    "removed ",
+    "up to date",
+    "Done in ",
+    "Compiled ",
+    "built in ",
+    "✓ built in",
+]
+keep_contains = [
+    "error TS",
+    "ERR!",
+    "FAIL ",
+    "vulnerabilities",
+    "built in ",
+    "Test Suites:",
+    "Tests:",
+]
+drop_prefixes = [
+    "✓ ",
+    "√ ",
+    "npm notice",
+    "npm http ",
+    "Resolving packages",
+    "Fetching packages",
+    "Linking dependencies",
+    "Progress:",
+    "Packages:",
+]
+drop_contains = []
+dedup_consecutive = true
+max_lines = 50
+
+[[filters]]
+name = "pytest"
+command_prefixes = [
+    "pytest",
+    "python -m pytest",
+    "python3 -m pytest",
+    "uv run pytest",
+    "poetry run pytest",
+]
+min_lines = 25
+keep_prefixes = [
+    "===",
+    "collected ",
+    "FAILED ",
+    "ERROR ",
+    "SKIPPED ",
+    "XFAIL ",
+    "warnings summary",
+    "WARNING",
+    "TOTAL ",
+]
+keep_contains = [
+    " passed in ",
+    " failed",
+    " error",
+    " warning",
+    "FAILED",
+    "ERROR",
+]
+drop_prefixes = ["PASSED "]
+drop_contains = [" PASSED"]
+dedup_consecutive = true
+max_lines = 50
+
+[[filters]]
+name = "go_test"
+command_prefixes = ["go test"]
+min_lines = 25
+keep_prefixes = [
+    "ok  ",
+    "ok\t",
+    "FAIL",
+    "--- FAIL:",
+    "--- SKIP:",
+    "PASS",
+    "coverage:",
+    "warning:",
+]
+keep_contains = ["FAIL", "panic:", "coverage:"]
+drop_prefixes = [
+    "=== RUN",
+    "=== PAUSE",
+    "=== CONT",
+    "--- PASS:",
+    "?   ",
+    "?\t",
+    "go: downloading ",
+]
+drop_contains = []
+dedup_consecutive = true
+max_lines = 50
+
+[[filters]]
+name = "docker_ps"
+command_prefixes = [
+    "docker ps",
+    "docker compose ps",
+    "docker images",
+    "podman ps",
+]
+min_lines = 25
+keep_prefixes = ["CONTAINER ID", "NAME", "REPOSITORY"]
+keep_contains = ["Exited (", "Unhealthy", "Restarting", "Dead"]
+drop_prefixes = []
+drop_contains = []
+dedup_consecutive = true
+max_lines = 35
+
+[[filters]]
+name = "ls_long"
+command_prefixes = [
+    "ls -l",
+    "ls -la",
+    "ls -al",
+    "ls -lh",
+    "ls -lah",
+    "ls -alh",
+    "ls -lt",
+    "ls -ltr",
+    "ls -lart",
+    "ls -lA",
+]
+min_lines = 25
+keep_prefixes = ["total "]
+keep_contains = []
+drop_prefixes = []
+drop_contains = []
+dedup_consecutive = true
+max_lines = 35

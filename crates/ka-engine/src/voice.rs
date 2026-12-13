@@ -569,6 +569,7 @@ impl Voice {
                 )),
                 jobs,
                 bash_background_ms: 0,
+                bash_output_filter: true,
                 max_image_mb: 5,
                 web_allow_private: false,
                 sandbox: ka_sandbox::Policy::Off,
@@ -883,6 +884,7 @@ impl Voice {
             )),
             jobs: tables.jobs.clone(),
             bash_background_ms: 0,
+            bash_output_filter: true,
             max_image_mb: 5,
             web_allow_private: false,
             sandbox: ka_sandbox::Policy::Off,
@@ -2053,6 +2055,12 @@ impl Voice {
     /// 0 = never background).
     pub fn set_bash_background_ms(&mut self, ms: u64) {
         self.hand_ctx.bash_background_ms = ms;
+    }
+
+    /// Enable or disable bash output compaction for passing commands
+    /// (`[tools.bash] output_filter`; engine bootstrap).
+    pub fn set_bash_output_filter(&mut self, enabled: bool) {
+        self.hand_ctx.bash_output_filter = enabled;
     }
 
     /// Share the auto-backgrounded-jobs table (the engine kills the
@@ -11308,6 +11316,7 @@ mod tests {
             )),
             jobs: std::sync::Arc::new(crate::hands::jobs::JobTable::new()),
             bash_background_ms: 0,
+            bash_output_filter: true,
             max_image_mb: 5,
             web_allow_private: false,
             sandbox: ka_sandbox::Policy::Off,
