@@ -2417,6 +2417,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn seatbelt_profile_denies_git_internals_when_protected() {
         let policy = Policy::Fs {
@@ -2454,6 +2455,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn seatbelt_profile_denies_cwd_git_internals_under_ancestor_allow() {
         // allow_write = <base> with the repo checkout at <base>/repo: the
@@ -2557,6 +2559,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn firejail_argv_orders_git_internals_marks_after_whitelist() {
         // the Firejail backend's own argv shape: the read-only marks ride
@@ -2622,7 +2625,7 @@ mod tests {
         let exotic = base.join("wéird\"cwd");
         std::fs::create_dir_all(&exotic).unwrap();
         let policy = Policy::Fs {
-            allow_write: vec![base],
+            allow_write: vec![base.clone()],
             allow_net: false,
             pass_env: Vec::new(),
             net: NetDomains::default(),
