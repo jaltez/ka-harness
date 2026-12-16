@@ -11,7 +11,12 @@
 //!   client secret is stored for public clients);
 //! - a random per-flow `state` is matched against the callback;
 //! - `bearer_token_env` disables the whole flow — a user-provided
-//!   token always wins, and nothing interactive happens.
+//!   token always wins, and nothing interactive happens;
+//! - every request ka makes for a server — discovery, registration,
+//!   token, refresh — is DNS-pinned and SSRF-scoped: a loopback
+//!   endpoint is honored only for a loopback-configured server and
+//!   never on a ka control port, so a remote server's metadata can
+//!   never pull the client into the machine.
 //!
 //! No new dependencies: SHA-256 and base64url are implemented here
 //! (and pinned by known-answer tests), randomness comes from
@@ -343,52 +348,102 @@ fn is_loopback(parsed: &reqwest::Url) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Whether a CONFIGURED MCP server `base` URL is loopback: the one
+/// source of the loopback allowance. A loopback-configured server (a
+/// local dev server) may advertise loopback OAuth endpoints; a remote
+/// server's metadata never pulls the client to a loopback endpoint.
+pub(crate) fn base_allows_loopback(base: &str) -> bool {
+    reqwest::Url::parse(base).is_ok_and(|parsed| is_loopback(&parsed))
+}
+
 /// Enforce `https://` for remote OAuth URLs (allowing `http://` only
-/// for loopback dev/test servers) and block SSRF/private targets.
-async fn validate_oauth_url(url: &str, label: &str) -> Result<reqwest::Url, String> {
+/// for loopback dev/test servers) and block SSRF/private targets. A
+/// loopback URL passes only under `allow_loopback` — the configured
+/// server's own base is loopback ([`base_allows_loopback`]) — and
+/// never on a registered ka control port; every other URL must be
+/// public, syntactically and after DNS resolution, control ports
+/// included, whatever the allowance (only loopback is a local dev
+/// server; a private network address is not).
+async fn validate_oauth_url(
+    url: &str,
+    label: &str,
+    allow_loopback: bool,
+) -> Result<reqwest::Url, String> {
     let parsed =
         reqwest::Url::parse(url).map_err(|e| format!("{label}: invalid URL {url}: {e}"))?;
     if parsed.scheme() != "http" && parsed.scheme() != "https" {
         return Err(format!("{label}: OAuth URL must be http(s): {url}"));
     }
-    // a user-configured loopback server is trusted (plain or TLS);
-    // the SSRF guard applies to everything else, including every
-    // server-supplied endpoint
-    if is_loopback(&parsed) {
-        return Ok(parsed);
-    }
-    if parsed.scheme() != "https" {
-        return Err(format!(
-            "{label}: remote OAuth URL must use https:// (got {url})"
-        ));
-    }
-    crate::hands::web::check_url_not_private(url)
-        .await
-        .map_err(|e| format!("{label}: {e}"))?;
+    let check = if is_loopback(&parsed) {
+        if !allow_loopback {
+            return Err(format!("{label}: refusing private/loopback target {url}"));
+        }
+        crate::hands::web::check_url_allowed(url, true).await
+    } else {
+        if parsed.scheme() != "https" {
+            return Err(format!(
+                "{label}: remote OAuth URL must use https:// (got {url})"
+            ));
+        }
+        crate::hands::web::check_url_not_private(url).await
+    };
+    check.map_err(|e| format!("{label}: {e}"))?;
     Ok(parsed)
 }
 
-/// Build an HTTP client with redirects disabled (OAuth endpoints must
-/// never silently follow redirects to private or attacker-controlled hosts).
-fn oauth_http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| format!("oauth http client: {e}"))
+/// Validate every endpoint a server advertises (and the issuer
+/// pairing) under the allowance its configured `base` earned.
+async fn validate_metadata(
+    meta: &AuthServerMetadata,
+    base_parsed: &reqwest::Url,
+    allow_loopback: bool,
+) -> Result<(), String> {
+    // RFC 8414 §3.3: issuer origin must match the discovery origin.
+    let issuer_parsed = reqwest::Url::parse(&meta.issuer)
+        .map_err(|e| format!("oauth discovery: invalid issuer URL {}: {e}", meta.issuer))?;
+    if issuer_parsed.origin() != base_parsed.origin() {
+        return Err(format!(
+            "oauth discovery: issuer origin mismatch (expected {}, got {})",
+            base_parsed.origin().ascii_serialization(),
+            issuer_parsed.origin().ascii_serialization()
+        ));
+    }
+    validate_oauth_url(
+        &meta.authorization_endpoint,
+        "oauth authorization_endpoint",
+        allow_loopback,
+    )
+    .await?;
+    validate_oauth_url(&meta.token_endpoint, "oauth token_endpoint", allow_loopback).await?;
+    if let Some(reg) = &meta.registration_endpoint {
+        validate_oauth_url(reg, "oauth registration_endpoint", allow_loopback).await?;
+    }
+    Ok(())
 }
+
+/// One OAuth request's budget (discovery, registration, token).
+const OAUTH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 // ---------------------------------------------------------- flow steps
 
-/// Discover authorization-server metadata for the resource at `base`:
-/// `{origin}/.well-known/oauth-authorization-server` first, the
-/// RFC 8414 path-aware form (`{origin}/.well-known/oauth-authorization-server/{path}`) second.
+/// Discover authorization-server metadata for the resource at `base`
+/// ([`discover`]). `client` is unused: every request builds its own
+/// pinned client.
 pub async fn discover_metadata(
     _client: &reqwest::Client,
     base: &str,
 ) -> Result<AuthServerMetadata, String> {
-    let base_parsed = validate_oauth_url(base, "oauth discovery").await?;
-    let http = oauth_http_client()?;
+    discover(base).await
+}
+
+/// `{origin}/.well-known/oauth-authorization-server` first, the
+/// RFC 8414 path-aware form (`{origin}/.well-known/oauth-authorization-server/{path}`)
+/// second. The request is DNS-pinned; every advertised endpoint is
+/// validated with the loopback allowance the configured `base` alone
+/// decides ([`base_allows_loopback`]).
+async fn discover(base: &str) -> Result<AuthServerMetadata, String> {
+    let allow_loopback = base_allows_loopback(base);
+    let base_parsed = validate_oauth_url(base, "oauth discovery", allow_loopback).await?;
     let (origin, path) = split_origin_path(base);
     let mut candidates = vec![format!("{origin}/.well-known/oauth-authorization-server")];
     if !path.is_empty() {
@@ -398,12 +453,16 @@ pub async fn discover_metadata(
     }
     let mut last = String::new();
     for url in candidates {
-        let resp = http
-            .get(&url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .map_err(|e| format!("oauth discovery: {e}"))?;
+        let resp = crate::hands::web::GuardedRequest::new(
+            reqwest::Method::GET,
+            url.as_str(),
+            allow_loopback,
+            OAUTH_TIMEOUT,
+        )
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("oauth discovery: {e}"))?;
         if !resp.status().is_success() {
             last = format!("oauth discovery: status {} from {url}", resp.status());
             continue;
@@ -414,21 +473,7 @@ pub async fn discover_metadata(
             .map_err(|e| format!("oauth discovery: {e}"))?;
         let meta: AuthServerMetadata = serde_json::from_str(&body)
             .map_err(|e| format!("oauth discovery: malformed metadata from {url}: {e}"))?;
-        // RFC 8414 §3.3: issuer origin must match the discovery origin.
-        let issuer_parsed = reqwest::Url::parse(&meta.issuer)
-            .map_err(|e| format!("oauth discovery: invalid issuer URL {}: {e}", meta.issuer))?;
-        if issuer_parsed.origin() != base_parsed.origin() {
-            return Err(format!(
-                "oauth discovery: issuer origin mismatch (expected {}, got {})",
-                base_parsed.origin().ascii_serialization(),
-                issuer_parsed.origin().ascii_serialization()
-            ));
-        }
-        validate_oauth_url(&meta.authorization_endpoint, "oauth authorization_endpoint").await?;
-        validate_oauth_url(&meta.token_endpoint, "oauth token_endpoint").await?;
-        if let Some(reg) = &meta.registration_endpoint {
-            validate_oauth_url(reg, "oauth registration_endpoint").await?;
-        }
+        validate_metadata(&meta, &base_parsed, allow_loopback).await?;
         return Ok(meta);
     }
     Err(last)
@@ -450,15 +495,15 @@ fn split_origin_path(url: &str) -> (String, String) {
 }
 
 /// RFC 7591 dynamic client registration: a public client (no secret)
-/// that authorizes via code + PKCE and refreshes.
+/// that authorizes via code + PKCE and refreshes. The POST is
+/// DNS-pinned and never follows a redirect.
 async fn register_client(
-    _client: &reqwest::Client,
     registration_endpoint: &str,
+    allow_loopback: bool,
     redirect_uri: &str,
     scopes: &[String],
 ) -> Result<String, String> {
-    validate_oauth_url(registration_endpoint, "oauth registration").await?;
-    let http = oauth_http_client()?;
+    validate_oauth_url(registration_endpoint, "oauth registration", allow_loopback).await?;
     let mut body = json!({
         "client_name": "ka",
         "redirect_uris": [redirect_uri],
@@ -469,6 +514,10 @@ async fn register_client(
     if !scopes.is_empty() {
         body["scope"] = json!(scopes.join(" "));
     }
+    let (http, _) =
+        crate::hands::web::pinned_client(registration_endpoint, allow_loopback, OAUTH_TIMEOUT)
+            .await
+            .map_err(|e| format!("oauth registration: {e}"))?;
     let resp = http
         .post(registration_endpoint)
         .header("Accept", "application/json")
@@ -619,14 +668,17 @@ fn parse_callback(target: &str) -> Result<(String, String), String> {
     }
 }
 
-/// Token-endpoint POST shared by the code exchange and refresh grants.
+/// Token-endpoint POST shared by the code exchange and refresh grants:
+/// DNS-pinned, never following a redirect.
 async fn token_request(
-    _client: &reqwest::Client,
     token_endpoint: &str,
+    allow_loopback: bool,
     form: &[(&str, &str)],
 ) -> Result<TokenSet, String> {
-    validate_oauth_url(token_endpoint, "oauth token").await?;
-    let http = oauth_http_client()?;
+    validate_oauth_url(token_endpoint, "oauth token", allow_loopback).await?;
+    let (http, _) = crate::hands::web::pinned_client(token_endpoint, allow_loopback, OAUTH_TIMEOUT)
+        .await
+        .map_err(|e| format!("oauth token: {e}"))?;
     let form_pairs: Vec<(String, String)> = form
         .iter()
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
@@ -649,17 +701,19 @@ async fn token_request(
 }
 
 /// Exchange the authorization code for tokens (PKCE verifier bound).
+/// `allow_loopback` is the configured server's loopback allowance
+/// ([`base_allows_loopback`]).
 pub async fn exchange_code(
-    client: &reqwest::Client,
     token_endpoint: &str,
+    allow_loopback: bool,
     client_id: &str,
     code: &str,
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<TokenSet, String> {
     token_request(
-        client,
         token_endpoint,
+        allow_loopback,
         &[
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -671,10 +725,11 @@ pub async fn exchange_code(
     .await
 }
 
-/// Refresh grant: rotate to a fresh token set.
+/// Refresh grant: rotate to a fresh token set. `allow_loopback` is the
+/// configured server's loopback allowance ([`base_allows_loopback`]).
 pub async fn refresh_tokens(
-    client: &reqwest::Client,
     token_endpoint: &str,
+    allow_loopback: bool,
     client_id: &str,
     refresh_token: &str,
     scopes: &[String],
@@ -689,7 +744,7 @@ pub async fn refresh_tokens(
         scope_joined = scopes.join(" ");
         form.push(("scope", scope_joined.as_str()));
     }
-    token_request(client, token_endpoint, &form).await
+    token_request(token_endpoint, allow_loopback, &form).await
 }
 
 /// The full interactive authorization: discover → register (or CIMD)
@@ -699,7 +754,6 @@ pub async fn refresh_tokens(
 /// Without [`FlowHooks::interactive`] the flow fails up front with the
 /// `ka mcp login` instruction — never a silent browser-less hang.
 pub async fn authorize(
-    client: &reqwest::Client,
     server_name: &str,
     resource_base: &str,
     scopes: &[String],
@@ -713,7 +767,8 @@ pub async fn authorize(
              to skip OAuth"
         ));
     }
-    let metadata = discover_metadata(client, resource_base).await?;
+    let allow_loopback = base_allows_loopback(resource_base);
+    let metadata = discover(resource_base).await?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("oauth callback bind: {e}"))?;
@@ -733,7 +788,7 @@ pub async fn authorize(
                      oauth_client_id"
                 )
             })?;
-            register_client(client, reg, &redirect_uri, scopes).await?
+            register_client(reg, allow_loopback, &redirect_uri, scopes).await?
         }
     };
 
@@ -818,8 +873,8 @@ pub async fn authorize(
     })??;
 
     let tokens = exchange_code(
-        client,
         &metadata.token_endpoint,
+        allow_loopback,
         &client_id,
         &code,
         &redirect_uri,
@@ -864,11 +919,18 @@ fn read_helper_pipe<R: std::io::Read + Send + 'static>(
 /// stdout into headers. Blocking — callers wrap in spawn_blocking.
 /// Enforces a 15s timeout and 64 KiB streaming pipe cap; stdout past
 /// [`HEADERS_HELPER_CAP`] is an error (never truncated).
+///
+/// The helper is third-party code: it runs on the core environment
+/// only ([`crate::mcp::core_child_env`]) — API keys, tokens and
+/// `KA_*` session vars in ka's own environment are deliberately not
+/// inherited (a helper that needs one names it in its command).
 pub fn run_headers_helper(command: &str) -> Result<Vec<(String, String)>, String> {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(command)
+        .env_clear()
+        .envs(crate::mcp::core_child_env([]))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -938,7 +1000,6 @@ pub fn run_headers_helper(command: &str) -> Result<Vec<(String, String)>, String
 /// tokens and the authorization-server metadata (the transport keeps
 /// the token endpoint for its 401 refreshes).
 pub async fn ensure_tokens(
-    client: &reqwest::Client,
     cfg: &crate::mcp::McpServerConfig,
     hooks: &FlowHooks,
 ) -> Result<(TokenSet, AuthServerMetadata), String> {
@@ -947,7 +1008,8 @@ pub async fn ensure_tokens(
         .as_deref()
         .ok_or_else(|| "oauth applies to url servers only".to_string())?;
     let key = server_key(cfg);
-    let metadata = discover_metadata(client, url).await?;
+    let metadata = discover(url).await?;
+    let allow_loopback = base_allows_loopback(url);
     if let Some(mut tokens) = load_tokens(&key) {
         if tokens.client_id.is_none() {
             tokens.client_id = cfg.oauth_client_id.clone();
@@ -962,8 +1024,8 @@ pub async fn ensure_tokens(
             // one refresh attempt; a rejected grant (revoked/expired
             // refresh token) falls through to a fresh authorization
             if let Ok(mut fresh) = refresh_tokens(
-                client,
                 &metadata.token_endpoint,
+                allow_loopback,
                 &client_id,
                 &refresh,
                 &cfg.oauth_scopes,
@@ -984,7 +1046,6 @@ pub async fn ensure_tokens(
         cfg.oauth_scopes.clone()
     };
     let (mut tokens, client_id) = authorize(
-        client,
         &cfg.name,
         url,
         &scopes,
@@ -1231,6 +1292,225 @@ mod tests {
         // non-JSON output is an inline error too
         let err = run_headers_helper("echo not-json").unwrap_err();
         assert!(err.contains("not a JSON object"), "{err}");
+    }
+
+    /// The helper sees the core vars — `PATH`, `HOME` — and nothing
+    /// else of ka's environment: a credential-style var the parent
+    /// carries (`ANTHROPIC_API_KEY`, `CARGO_*`, `KA_*`) never reaches
+    /// the helper. No env mutation: the parent's own variable names
+    /// are the oracle.
+    #[test]
+    fn headers_helper_runs_on_the_core_environment_only() {
+        /// `sh -c` exports its own bookkeeping to the commands it runs.
+        const SHELL_OWNED: [&str; 4] = ["PWD", "SHLVL", "_", "OLDPWD"];
+        let hs = run_headers_helper(
+            "printf '{\"names\": \"%s\"}' \"$(env | cut -d= -f1 | sort | tr '\\n' ' ')\"",
+        )
+        .unwrap();
+        let names = hs
+            .iter()
+            .find(|(k, _)| k == "names")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let parent = std::env::vars_os()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        fn is_core(name: &str) -> bool {
+            crate::config::CORE_ENV_VARS.contains(&name)
+        }
+        for name in &names {
+            assert!(
+                is_core(name) || SHELL_OWNED.contains(name),
+                "the helper saw {name:?}: {names:?}"
+            );
+        }
+        // the core vars the parent carries do reach the helper …
+        for core in ["PATH", "HOME"] {
+            if parent.iter().any(|p| p == core) {
+                assert!(
+                    names.contains(&core),
+                    "{core} must reach the helper: {names:?}"
+                );
+            }
+        }
+        // … and nothing else the parent carries does
+        let leaked: Vec<String> = parent
+            .iter()
+            .filter(|p| !(is_core(p) || SHELL_OWNED.contains(&p.as_str())))
+            .filter(|p| names.contains(&p.as_str()))
+            .cloned()
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "parent vars leaked to the helper: {leaked:?}"
+        );
+        // the map the command is built from is exactly the core set
+        let env = crate::mcp::core_child_env([]);
+        assert!(
+            env.keys()
+                .all(|k| crate::config::CORE_ENV_VARS.contains(&k.as_str()))
+        );
+        assert_eq!(env.contains_key("PATH"), parent.iter().any(|p| p == "PATH"));
+    }
+
+    // -------------------------------------------------- SSRF scoping
+
+    /// A ka control port registered for this test binary: below the
+    /// ephemeral range, so no `127.0.0.1:0` fixture ever lands on it.
+    const TEST_CONTROL_PORT: u16 = 28_711;
+
+    /// Serve a metadata document for the listener's own origin whose
+    /// endpoints are `endpoints` (absolute URLs): discovery runs for
+    /// real and its validation answers, with no flow behind it.
+    async fn serve_metadata(endpoints: Value) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let body = json!({
+                    "issuer": format!("http://{addr}"),
+                    "authorization_endpoint": endpoints["authorization_endpoint"],
+                    "token_endpoint": endpoints["token_endpoint"],
+                    "registration_endpoint": endpoints["registration_endpoint"],
+                })
+                .to_string();
+                tokio::spawn(async move {
+                    // read the request head; strays are answered 404
+                    let mut text = String::new();
+                    let mut buf = [0u8; 4096];
+                    while !text.contains("\r\n\r\n") && text.len() < 64 * 1024 {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => text.push_str(&String::from_utf8_lossy(&buf[..n])),
+                        }
+                    }
+                    let resp = if text.starts_with("GET /.well-known/oauth-authorization-server") {
+                        http_response("200 OK", "application/json", "", &body)
+                    } else {
+                        STRAY_RESPONSE.to_vec()
+                    };
+                    let _ = sock.write_all(&resp).await;
+                });
+            }
+        });
+        addr
+    }
+
+    fn remote_base_parsed() -> reqwest::Url {
+        reqwest::Url::parse("https://mcp.example/mcp").unwrap()
+    }
+
+    /// The loopback allowance follows the CONFIGURED base alone: a
+    /// remote server advertising loopback endpoints — token,
+    /// authorization or registration — is refused for each of them,
+    /// while a loopback-configured server admits loopback endpoints
+    /// (local dev) over plain http.
+    #[tokio::test]
+    async fn remote_base_never_admits_loopback_endpoints() {
+        assert!(!base_allows_loopback("https://mcp.example/mcp"));
+        assert!(!base_allows_loopback("https://localhost.example/mcp"));
+        assert!(base_allows_loopback("http://127.0.0.1:9/mcp"));
+        assert!(base_allows_loopback("http://localhost:9/mcp"));
+        assert!(base_allows_loopback("http://[::1]:9/mcp"));
+
+        let loopback = json!({
+            "issuer": "http://127.0.0.1:9",
+            "authorization_endpoint": "http://127.0.0.1:9/authorize",
+            "token_endpoint": "http://localhost:9/token",
+            "registration_endpoint": "http://[::1]:9/register",
+        });
+        // a remote base: every loopback endpoint is refused by name.
+        // The remote endpoints are public literals — validated without
+        // a DNS answer — so the loopback one is the only refusal.
+        let remote = json!({
+            "issuer": "https://mcp.example",
+            "authorization_endpoint": "https://93.184.216.34/authorize",
+            "token_endpoint": "https://93.184.216.34/token",
+        });
+        for field in [
+            "authorization_endpoint",
+            "token_endpoint",
+            "registration_endpoint",
+        ] {
+            let mut doc = remote.clone();
+            doc[field] = loopback[field].clone();
+            let meta: AuthServerMetadata = serde_json::from_value(doc).unwrap();
+            let err = validate_metadata(&meta, &remote_base_parsed(), false)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains(&format!("oauth {field}: refusing private/loopback target")),
+                "{field}: {err}"
+            );
+        }
+        // a loopback base admits the same metadata (local dev, plain http)
+        let meta: AuthServerMetadata = serde_json::from_value(loopback).unwrap();
+        let loopback_base = reqwest::Url::parse("http://127.0.0.1:9/mcp").unwrap();
+        validate_metadata(&meta, &loopback_base, true)
+            .await
+            .unwrap();
+        // the remote base itself may not be loopback
+        let err = validate_oauth_url("http://127.0.0.1:9/mcp", "oauth discovery", false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("oauth discovery: refusing private/loopback target"),
+            "{err}"
+        );
+        // … and a non-loopback private endpoint stays refused even for
+        // a loopback base (only loopback is a local dev server): plain
+        // http by the scheme rule, TLS by the SSRF rule
+        let err = validate_oauth_url("http://10.0.0.5/token", "oauth token_endpoint", true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("must use https://"), "{err}");
+        let err = validate_oauth_url("https://10.0.0.5/token", "oauth token_endpoint", true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("refusing private/loopback target"), "{err}");
+    }
+
+    /// A loopback endpoint on a registered ka control port is refused
+    /// even for a loopback-configured server — the error names the
+    /// port — at the validator and through a real discovery alike.
+    #[tokio::test]
+    async fn loopback_endpoint_on_a_control_port_is_refused() {
+        ka_sandbox::register_control_port(TEST_CONTROL_PORT);
+        let url = format!("http://127.0.0.1:{TEST_CONTROL_PORT}/token");
+        let err = validate_oauth_url(&url, "oauth token_endpoint", true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("control port") && err.contains(&TEST_CONTROL_PORT.to_string()),
+            "{err}"
+        );
+
+        let addr = serve_metadata(json!({
+            "authorization_endpoint": format!("http://127.0.0.1:{TEST_CONTROL_PORT}/authorize"),
+            "token_endpoint": url,
+        }))
+        .await;
+        let err = discover_metadata(&reqwest::Client::new(), &format!("http://{addr}/mcp"))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("control port") && err.contains(&TEST_CONTROL_PORT.to_string()),
+            "{err}"
+        );
+        // the discovery origin itself on a control port: refused up front
+        let err = discover_metadata(
+            &reqwest::Client::new(),
+            &format!("http://127.0.0.1:{TEST_CONTROL_PORT}/mcp"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains(&TEST_CONTROL_PORT.to_string()), "{err}");
     }
 
     // ------------------------------------------------- fixture flow

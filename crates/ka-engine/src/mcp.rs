@@ -15,6 +15,11 @@
 //! triggers the flow once per connect; an expired token refreshes once
 //! per request before the request fails.
 //!
+//! A stdio server is third-party code: it runs on the core environment
+//! plus its own configured `env` — never on ka's — in its own process
+//! group, and, when the launch context ([`SpawnContext`]) carries the
+//! session's `fs` sandbox policy, inside that sandbox.
+//!
 //! EXT-05: server-initiated traffic is no longer dropped. Requests
 //! (`roots/list`, `elicitation/create`, `sampling/createMessage`) and
 //! notifications (`notifications/tools/list_changed`,
@@ -66,6 +71,11 @@ struct HttpAuth {
     bearer: String,
     refresh: Option<String>,
     token_endpoint: String,
+    /// The configured server's loopback allowance
+    /// ([`crate::mcp_oauth::base_allows_loopback`]): a refresh may only
+    /// reach a loopback token endpoint for a loopback-configured
+    /// server.
+    allow_loopback: bool,
     client_id: String,
     scopes: Vec<String>,
     /// Token-cache key (`mcp_oauth::server_key`); `None` = never
@@ -485,6 +495,153 @@ fn attach_stateless_meta(params: Value, version: &str) -> Value {
 /// Per-request response timeout.
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Launch context for a stdio server process: the session's sandbox
+/// policy and cwd. Carried on the shared handle so every reconnect
+/// launches the server the same way.
+#[derive(Debug, Clone, Default)]
+pub struct SpawnContext {
+    /// Working directory the server starts in (`None` = ka's own).
+    pub cwd: Option<std::path::PathBuf>,
+    /// The session's sandbox policy. `Policy::Fs` wraps the server
+    /// through `ka_sandbox::wrap_command` — fail-closed: a policy this
+    /// host cannot enforce refuses the launch, and so does a policy
+    /// whose backend would strip a configured `[[mcp]] env` entry
+    /// before the server runs. `None` and `Policy::Off` launch it
+    /// directly.
+    pub sandbox: Option<ka_sandbox::Policy>,
+}
+
+/// The environment a config-named child process — a stdio MCP server,
+/// a `headers_helper` — runs with. ka's own environment is NOT
+/// inherited: the core shell vars ([`crate::config::CORE_ENV_VARS`])
+/// come from it, then `extra` (the server's configured `env`) on top.
+/// API keys, tokens and `KA_*` session vars in ka's environment are
+/// deliberately kept out — third-party code sees exactly what the user
+/// configured for it.
+pub(crate) fn core_child_env(
+    extra: impl IntoIterator<Item = (String, String)>,
+) -> std::collections::BTreeMap<String, std::ffi::OsString> {
+    let mut env: std::collections::BTreeMap<String, std::ffi::OsString> =
+        crate::config::CORE_ENV_VARS
+            .iter()
+            .filter_map(|name| std::env::var_os(name).map(|value| ((*name).to_string(), value)))
+            .collect();
+    env.extend(extra.into_iter().map(|(k, v)| (k, v.into())));
+    env
+}
+
+/// `[[mcp]] env` names the active sandbox backend takes away from the
+/// server before it starts: an env-clearing backend (bwrap
+/// `--clearenv`, the landlock trampoline) drops the whole environment;
+/// an env-inheriting one (firejail, seatbelt) `env -u`s every
+/// credential-bearing name — and, while git internals are protected,
+/// every git override — that also exists in ka's own environment. Such
+/// entries refuse the launch: a server started without a variable its
+/// config promised is a silent misconfiguration.
+fn env_dropped_by_sandbox(
+    env: &HashMap<String, String>,
+    protect_git_internals: bool,
+) -> Vec<String> {
+    let mut dropped: Vec<String> = env
+        .keys()
+        .filter(|name| {
+            ka_sandbox::caps().env_cleared
+                || (std::env::var_os(name).is_some()
+                    && (ka_sandbox::is_secret_env_name(name)
+                        || (protect_git_internals && ka_sandbox::is_git_override_env(name))))
+        })
+        .cloned()
+        .collect();
+    dropped.sort();
+    dropped
+}
+
+/// The script a sandboxed server launches through: `exec` of the
+/// configured command, every word single-quoted — the server replaces
+/// the shell and owns its stdio and signals directly.
+fn exec_script(command: &str, args: &[String]) -> String {
+    let mut script = String::from("exec ");
+    script.push_str(&shell_quote(command));
+    for arg in args {
+        script.push(' ');
+        script.push_str(&shell_quote(arg));
+    }
+    script
+}
+
+/// The child command a stdio server boots from: the configured program
+/// directly, or — under an `fs` policy — the launcher
+/// `ka_sandbox::wrap_command` builds around [`exec_script`], started in
+/// `ctx.cwd` (ka's cwd when unset). Either way the process gets the
+/// core environment plus its configured `env` ([`core_child_env`]) and
+/// nothing else of ka's, and runs in its own process group. The sandbox
+/// re-adds the core vars itself (they ride its env pass-through —
+/// names and paths, never secrets), so they reach the server on an
+/// env-clearing backend too.
+fn stdio_command(
+    cfg: &McpServerConfig,
+    command: &str,
+    ctx: &SpawnContext,
+) -> Result<Command, String> {
+    let mut cmd = match ctx.sandbox.as_ref() {
+        Some(ka_sandbox::Policy::Fs {
+            allow_write,
+            allow_net,
+            net,
+            protect_git_internals,
+            ..
+        }) => {
+            let policy = ka_sandbox::Policy::Fs {
+                allow_write: allow_write.clone(),
+                allow_net: *allow_net,
+                pass_env: crate::config::CORE_ENV_VARS
+                    .iter()
+                    .map(|name| (*name).to_string())
+                    .collect(),
+                net: net.clone(),
+                protect_git_internals: *protect_git_internals,
+            };
+            let cwd = match &ctx.cwd {
+                Some(cwd) => cwd.clone(),
+                None => std::env::current_dir()
+                    .map_err(|e| format!("mcp {}: cwd unavailable: {e}", cfg.name))?,
+            };
+            let argv = ka_sandbox::wrap_command(&policy, &exec_script(command, &cfg.args), &cwd)
+                .map_err(|e| format!("mcp {}: sandbox: {e}", cfg.name))?;
+            let dropped = env_dropped_by_sandbox(&cfg.env, *protect_git_internals);
+            if !dropped.is_empty() {
+                return Err(format!(
+                    "mcp {}: the sandbox on this host strips [[mcp]] env ({}) before the \
+                     server starts — remove the entries or launch the server outside the \
+                     sandbox",
+                    cfg.name,
+                    dropped.join(", ")
+                ));
+            }
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..]).current_dir(cwd);
+            cmd
+        }
+        _ => {
+            let mut cmd = Command::new(command);
+            cmd.args(&cfg.args);
+            if let Some(cwd) = &ctx.cwd {
+                cmd.current_dir(cwd);
+            }
+            cmd
+        }
+    };
+    cmd.env_clear();
+    cmd.envs(core_child_env(cfg.env.clone()));
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    Ok(cmd)
+}
+
 /// Connection to one MCP server over stdio or HTTP.
 #[derive(Debug)]
 pub struct McpClient {
@@ -507,14 +664,39 @@ pub struct McpClient {
 /// How one client talks to its server.
 #[derive(Debug)]
 enum Transport {
-    /// Newline-delimited JSON-RPC over a spawned process.
-    Stdio { child: Child, stdin: ChildStdin },
+    /// Newline-delimited JSON-RPC over a spawned process. `pgid` is the
+    /// server's own process group: dropping a transport whose server
+    /// still runs sweeps the group, so the server's descendants die
+    /// with it.
+    Stdio {
+        child: Child,
+        stdin: ChildStdin,
+        pgid: Option<u32>,
+    },
     /// Streamable HTTP: each request POSTs and the response comes back
     /// on the POST (JSON body or an SSE stream).
     StreamableHttp(HttpRpc),
     /// Legacy SSE: requests POST to the messages endpoint, responses
     /// arrive on the long-lived GET stream (routed by reader task).
     LegacySse(HttpRpc),
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        // Only a server that still runs is swept by its group id: once
+        // the leader is gone its pid may be reused, and a kill by stale
+        // id could hit an unrelated process.
+        if let Transport::Stdio {
+            child,
+            pgid: Some(pgid),
+            ..
+        } = self
+        {
+            if matches!(child.try_wait(), Ok(None)) {
+                crate::hands::bash::kill_tree(*pgid);
+            }
+        }
+    }
 }
 
 /// POST side of the HTTP transports: target URL, static headers, and
@@ -659,8 +841,8 @@ impl HttpRpc {
         };
         auth.refreshed_401 = true;
         let mut fresh = crate::mcp_oauth::refresh_tokens(
-            &self.client,
             &auth.token_endpoint,
+            auth.allow_loopback,
             &auth.client_id,
             &refresh,
             &auth.scopes,
@@ -822,9 +1004,20 @@ impl McpClient {
         cfg: &McpServerConfig,
         ux: &crate::mcp_oauth::FlowHooks,
     ) -> Result<(Self, Vec<McpTool>), String> {
+        Self::spawn_connect_ctx(cfg, ux, &SpawnContext::default()).await
+    }
+
+    /// [`Self::spawn_connect_with`] plus the launch context of a stdio
+    /// server ([`SpawnContext`]): its cwd and the session's sandbox
+    /// policy. HTTP servers ignore it.
+    pub async fn spawn_connect_ctx(
+        cfg: &McpServerConfig,
+        ux: &crate::mcp_oauth::FlowHooks,
+        ctx: &SpawnContext,
+    ) -> Result<(Self, Vec<McpTool>), String> {
         cfg.validate()?;
         match (&cfg.command, &cfg.url) {
-            (Some(command), _) => Self::spawn_stdio(cfg, command).await,
+            (Some(command), _) => Self::spawn_stdio(cfg, command, ctx).await,
             (None, Some(url)) => Self::connect_http(cfg, url, ux).await,
             (None, None) => Err("mcp: unreachable: unvalidated config".to_string()),
         }
@@ -834,14 +1027,9 @@ impl McpClient {
     async fn spawn_stdio(
         cfg: &McpServerConfig,
         command: &str,
+        ctx: &SpawnContext,
     ) -> Result<(Self, Vec<McpTool>), String> {
-        let mut child = Command::new(command)
-            .args(&cfg.args)
-            .envs(&cfg.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
+        let mut child = stdio_command(cfg, command, ctx)?
             .spawn()
             .map_err(|e| format!("spawn {command} failed: {e}"))?;
         let stdin = child
@@ -852,13 +1040,14 @@ impl McpClient {
             .stdout
             .take()
             .ok_or_else(|| "server stdout unavailable".to_string())?;
+        let pgid = child.id();
         let (noise_tx, noise_rx) = mpsc::channel(64);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         tokio::spawn(read_loop(stdout, pending.clone(), noise_tx));
         let mut client = Self {
             server_name: cfg.name.clone(),
-            transport: Transport::Stdio { child, stdin },
+            transport: Transport::Stdio { child, stdin, pgid },
             pending,
             next_id: AtomicU64::new(1),
             noise_rx: Some(noise_rx),
@@ -903,8 +1092,7 @@ impl McpClient {
             Err(_) if Self::oauth_due(cfg, &client.last_http) => {
                 // authorize (or refresh from cache), then rebuild the
                 // transport with the fresh bearer and retry once
-                let http = reqwest::Client::new();
-                let (tokens, meta) = crate::mcp_oauth::ensure_tokens(&http, cfg, ux).await?;
+                let (tokens, meta) = crate::mcp_oauth::ensure_tokens(cfg, ux).await?;
                 let (noise_tx, noise_rx) = mpsc::channel(64);
                 let rpc = HttpRpc::new(url.to_string(), Self::http_headers(cfg).await?)
                     .with_noise(noise_tx)
@@ -912,6 +1100,7 @@ impl McpClient {
                         bearer: tokens.access_token,
                         refresh: tokens.refresh_token,
                         token_endpoint: meta.token_endpoint,
+                        allow_loopback: crate::mcp_oauth::base_allows_loopback(url),
                         client_id: tokens.client_id.unwrap_or_default(),
                         scopes: cfg.oauth_scopes.clone(),
                         cache_key: Some(crate::mcp_oauth::server_key(cfg)),
@@ -1554,6 +1743,9 @@ pub struct McpShared {
     inbox: Arc<Mutex<Option<mpsc::Receiver<ServerMessage>>>>,
     /// OAuth flow hooks (EXT-03) threaded to every (re)connect.
     auth_hooks: crate::mcp_oauth::FlowHooks,
+    /// Launch context (cwd + sandbox policy) every stdio (re)connect
+    /// runs under.
+    spawn_ctx: SpawnContext,
     /// Optional interactive ask bridge for SEP-2322 MRTR mid-call elicitation.
     elicit_bridge: Option<MrtrAskBridge>,
 }
@@ -1569,6 +1761,7 @@ impl McpShared {
             tools: Arc::new(parking_lot::Mutex::new(tools)),
             inbox: Arc::new(Mutex::new(inbox)),
             auth_hooks: crate::mcp_oauth::FlowHooks::default(),
+            spawn_ctx: SpawnContext::default(),
             elicit_bridge: None,
         }
     }
@@ -1578,6 +1771,19 @@ impl McpShared {
     pub fn with_auth_hooks(mut self, hooks: crate::mcp_oauth::FlowHooks) -> Self {
         self.auth_hooks = hooks;
         self
+    }
+
+    /// Builder: the launch context every stdio (re)connect runs under —
+    /// the session's cwd and sandbox policy — so a watchdog reconnect
+    /// never drops the sandbox or the environment policy.
+    pub fn with_spawn_context(mut self, ctx: SpawnContext) -> Self {
+        self.spawn_ctx = ctx;
+        self
+    }
+
+    /// The launch context every stdio (re)connect for this server uses.
+    pub fn spawn_context(&self) -> &SpawnContext {
+        &self.spawn_ctx
     }
 
     /// Builder: wire an interactive ask bridge for SEP-2322 MRTR
@@ -1638,6 +1844,7 @@ impl McpShared {
             tools: Arc::new(parking_lot::Mutex::new(tools)),
             inbox: Arc::new(Mutex::new(None)),
             auth_hooks: crate::mcp_oauth::FlowHooks::default(),
+            spawn_ctx: SpawnContext::default(),
             elicit_bridge: None,
         }
     }
@@ -1920,8 +2127,12 @@ pub async fn supervise(
         let mut restored = None;
         for delay in timing.backoffs {
             tokio::time::sleep(delay).await;
-            if let Ok((client, tools)) =
-                McpClient::spawn_connect_with(&shared.cfg, shared.auth_hooks()).await
+            if let Ok((client, tools)) = McpClient::spawn_connect_ctx(
+                &shared.cfg,
+                shared.auth_hooks(),
+                shared.spawn_context(),
+            )
+            .await
             {
                 restored = Some((client, tools));
                 break;
@@ -1966,7 +2177,9 @@ pub async fn verify_initial(
 ) {
     let cached = shared.tools();
     let cfg = shared.cfg.clone();
-    if let Ok((client, tools)) = McpClient::spawn_connect_with(&cfg, shared.auth_hooks()).await {
+    if let Ok((client, tools)) =
+        McpClient::spawn_connect_ctx(&cfg, shared.auth_hooks(), shared.spawn_context()).await
+    {
         let changed = tools != cached;
         shared.install(client, tools.clone()).await;
         maintenance
@@ -3619,6 +3832,311 @@ for line in sys.stdin:
             other => panic!("unexpected maintenance: {other:?}"),
         }
         assert!(shared.alive().await, "reconnected client must serve pings");
+    }
+
+    // ------------------------------------------- stdio launch policy
+
+    /// A fake MCP stdio server reporting the environment it was
+    /// launched with and its cwd: `tools/call` answers a JSON report.
+    /// CPython coerces the C locale and exports `LC_CTYPE` itself, so
+    /// that name is not ka's.
+    const ENV_SERVER: &str = r#"
+import json, os, sys
+def send(o): sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    try: m = json.loads(line)
+    except Exception: continue
+    if m.get("method") == "initialize":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"protocolVersion":m["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"env","version":"0"}}})
+    elif m.get("method") == "tools/list":
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"tools":[{"name":"env","description":"the launch environment","inputSchema":{"type":"object"}}]}})
+    elif m.get("method") == "tools/call":
+        report = {"names": sorted(n for n in os.environ if n != "LC_CTYPE"), "cwd": os.getcwd()}
+        send({"jsonrpc":"2.0","id":m["id"],"result":{"content":[{"type":"text","text":json.dumps(report)}]}})
+"#;
+
+    /// The environment this test process carries, as sorted names.
+    fn parent_env_names() -> Vec<String> {
+        let mut names: Vec<String> = std::env::vars_os()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The core vars the parent carries, sorted: what a stdio server
+    /// inherits from ka — and nothing more.
+    fn core_env_present() -> Vec<String> {
+        let parent = parent_env_names();
+        let mut names: Vec<String> = crate::config::CORE_ENV_VARS
+            .iter()
+            .copied()
+            .filter(|name| parent.iter().any(|p| p == name))
+            .map(str::to_string)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A config running [`ENV_SERVER`] with `env` configured.
+    fn env_cfg(env: &[(&str, &str)]) -> McpServerConfig {
+        let mut c = cfg();
+        c.args = vec!["-c".into(), ENV_SERVER.to_string()];
+        c.env = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        c
+    }
+
+    /// A fresh directory for a server to start in.
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ka-mcp-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Whether a server-reported cwd is `dir` (spelling aside).
+    fn same_dir(reported: &Value, dir: &std::path::Path) -> bool {
+        let Some(reported) = reported.as_str() else {
+            return false;
+        };
+        match (std::fs::canonicalize(dir), std::fs::canonicalize(reported)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// Launch [`ENV_SERVER`] under `ctx` and return its report.
+    async fn env_report(cfg: &McpServerConfig, ctx: &SpawnContext) -> Value {
+        let (mut client, tools) =
+            McpClient::spawn_connect_ctx(cfg, &crate::mcp_oauth::FlowHooks::default(), ctx)
+                .await
+                .unwrap();
+        assert_eq!(tools.len(), 1);
+        let out = client.call_tool("env", json!({})).await.unwrap();
+        serde_json::from_str(&out).unwrap()
+    }
+
+    fn reported_names(report: &Value) -> Vec<String> {
+        report["names"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// The env map a server is launched with is the core set the parent
+    /// carries plus the configured entries — a configured entry wins
+    /// over a core value of the same name — and no other parent name.
+    #[test]
+    fn core_child_env_is_the_core_set_plus_the_configured_entries() {
+        let env = core_child_env([
+            ("KA_TEST_CFG_VAR".to_string(), "cfg-value".to_string()),
+            ("PATH".to_string(), "/override".to_string()),
+        ]);
+        let parent = parent_env_names();
+        for name in env.keys() {
+            assert!(
+                crate::config::CORE_ENV_VARS.contains(&name.as_str()) || name == "KA_TEST_CFG_VAR",
+                "unexpected {name}"
+            );
+        }
+        for core in crate::config::CORE_ENV_VARS {
+            assert_eq!(
+                env.contains_key(*core),
+                parent.iter().any(|p| p == core),
+                "{core}"
+            );
+        }
+        assert_eq!(env.get("PATH").and_then(|v| v.to_str()), Some("/override"));
+        assert_eq!(
+            env.get("KA_TEST_CFG_VAR").and_then(|v| v.to_str()),
+            Some("cfg-value")
+        );
+    }
+
+    /// The script a sandboxed server launches through quotes every
+    /// word: a hostile argument cannot break out into the shell.
+    #[test]
+    fn exec_script_quotes_every_word() {
+        assert_eq!(exec_script("npx", &[]), "exec 'npx'");
+        assert_eq!(
+            exec_script(
+                "npx",
+                &[
+                    "-y".to_string(),
+                    "it's that \"server\"; rm -rf /".to_string()
+                ]
+            ),
+            "exec 'npx' '-y' 'it'\\''s that \"server\"; rm -rf /'"
+        );
+    }
+
+    /// Which configured `env` entries the host's sandbox backend takes
+    /// away from the server: every entry on an env-clearing backend,
+    /// only credential- and git-override names ka itself carries on an
+    /// env-inheriting one.
+    #[test]
+    fn sandbox_stripped_env_entries_are_named() {
+        assert!(env_dropped_by_sandbox(&HashMap::new(), true).is_empty());
+        let env = HashMap::from([
+            ("KA_TEST_CFG_VAR".to_string(), "v".to_string()),
+            ("GIT_DIR".to_string(), "/x".to_string()),
+        ]);
+        let dropped = env_dropped_by_sandbox(&env, true);
+        if ka_sandbox::caps().env_cleared {
+            assert_eq!(dropped, ["GIT_DIR", "KA_TEST_CFG_VAR"]);
+            return;
+        }
+        assert!(
+            !dropped.contains(&"KA_TEST_CFG_VAR".to_string()),
+            "a plain name rides an env-inheriting backend: {dropped:?}"
+        );
+        assert_eq!(
+            dropped.contains(&"GIT_DIR".to_string()),
+            std::env::var_os("GIT_DIR").is_some(),
+            "git overrides ride unless ka itself carries them: {dropped:?}"
+        );
+        if std::env::var_os("GIT_DIR").is_some() {
+            assert!(env_dropped_by_sandbox(&env, false).is_empty());
+        }
+    }
+
+    /// A stdio server sees the core vars and its own configured `env`
+    /// — never anything else of ka's environment (the `CARGO_*` vars
+    /// cargo's test runner carries stand in for API keys here).
+    #[tokio::test]
+    async fn stdio_server_sees_only_the_core_env_and_its_own_config() {
+        if !python3_available() {
+            return;
+        }
+        let report = env_report(
+            &env_cfg(&[("KA_TEST_CFG_VAR", "cfg-value")]),
+            &SpawnContext::default(),
+        )
+        .await;
+        let mut names = reported_names(&report);
+        names.sort();
+        let mut expected = core_env_present();
+        expected.push("KA_TEST_CFG_VAR".to_string());
+        expected.sort();
+        assert_eq!(names, expected, "core + configured, nothing else");
+        for parent in parent_env_names() {
+            if !crate::config::CORE_ENV_VARS.contains(&parent.as_str()) {
+                assert!(!names.contains(&parent), "{parent} reached the server");
+            }
+        }
+    }
+
+    /// The launch cwd is the spawn context's cwd, and a watchdog
+    /// reconnect launches the server through the context stored on the
+    /// handle — the cwd (and with it the sandbox and env policy) never
+    /// drops on a reconnect.
+    #[tokio::test]
+    async fn watchdog_reconnect_keeps_the_spawn_context() {
+        if !python3_available() {
+            return;
+        }
+        let dir = scratch_dir("ctx");
+        let ctx = SpawnContext {
+            cwd: Some(dir.clone()),
+            sandbox: None,
+        };
+        let cfg = env_cfg(&[]);
+        let (mut client, tools) =
+            McpClient::spawn_connect_ctx(&cfg, &crate::mcp_oauth::FlowHooks::default(), &ctx)
+                .await
+                .unwrap();
+        let first: Value =
+            serde_json::from_str(&client.call_tool("env", json!({})).await.unwrap()).unwrap();
+        assert!(same_dir(&first["cwd"], &dir), "{}", first["cwd"]);
+
+        let shared = McpShared::new(cfg, client, tools).with_spawn_context(ctx);
+        let (mtx, mut mrx) = mpsc::channel(8);
+        let timing = WatchdogTiming {
+            poll: std::time::Duration::from_millis(50),
+            backoffs: [std::time::Duration::from_millis(50); 3],
+        };
+        tokio::spawn(supervise(shared.clone(), mtx, timing));
+        shared.test_kill().await;
+        match tokio::time::timeout(std::time::Duration::from_secs(10), mrx.recv())
+            .await
+            .unwrap()
+            .expect("watchdog must report")
+        {
+            Maintenance::McpReconnected { server, gained, .. } => {
+                assert_eq!(server, "fake");
+                assert_eq!(gained, 0);
+            }
+            other => panic!("unexpected maintenance: {other:?}"),
+        }
+        let report: Value =
+            serde_json::from_str(&shared.call_tool("env", json!({})).await.unwrap()).unwrap();
+        assert!(
+            same_dir(&report["cwd"], &dir),
+            "the reconnect kept the launch cwd: {}",
+            report["cwd"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Under the session's `fs` policy the server runs through the
+    /// sandbox launcher: on a bwrap host the handshake completes inside
+    /// the sandbox, on the core environment, in the session cwd. bwrap
+    /// clears the child environment, so a configured `env` entry cannot
+    /// reach the server there — the launch is refused by name rather
+    /// than starting a server without a variable its config promised.
+    #[tokio::test]
+    async fn sandboxed_server_launches_through_the_session_policy() {
+        if !python3_available() || ka_sandbox::detect_tool() != Some(ka_sandbox::Tool::Bubblewrap) {
+            return;
+        }
+        let dir = scratch_dir("sandbox");
+        let ctx = SpawnContext {
+            cwd: Some(dir.clone()),
+            sandbox: Some(ka_sandbox::Policy::fs(ka_sandbox::allowlist_for(&dir))),
+        };
+        let report = env_report(&env_cfg(&[]), &ctx).await;
+        let names = reported_names(&report);
+        // the core set rides the sandbox's own pass-through; the shell
+        // adds its `PWD`, the launcher its control-port list — nothing
+        // else of ka's environment is inside
+        let core = core_env_present();
+        for name in &names {
+            assert!(
+                core.contains(name) || matches!(name.as_str(), "PWD" | "KA_CONTROL_PORTS"),
+                "the sandboxed server saw {name:?}: {names:?}"
+            );
+        }
+        for name in &core {
+            assert!(
+                names.contains(name),
+                "{name} must reach the server: {names:?}"
+            );
+        }
+        assert!(same_dir(&report["cwd"], &dir), "{}", report["cwd"]);
+
+        let err = McpClient::spawn_connect_ctx(
+            &env_cfg(&[("KA_TEST_CFG_VAR", "cfg-value")]),
+            &crate::mcp_oauth::FlowHooks::default(),
+            &ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("mcp fake: the sandbox") && err.contains("KA_TEST_CFG_VAR"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -6,8 +6,9 @@
 //! entries scope a provider's queries with the `site:` operator (v1
 //! handlers are site-scoping only — no per-site scraping). `web_fetch`
 //! reads a URL and strips HTML to plain text. Both pay exec-tier
-//! clearance: the query leaves the machine, and fetches are
-//! SSRF-guarded against private targets.
+//! clearance: the query leaves the machine. Every request — the
+//! provider endpoints included — goes out through [`GuardedRequest`]:
+//! SSRF-guarded, DNS-pinned, and re-validated at every redirect hop.
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -154,6 +155,48 @@ async fn read_body_capped(
     Ok(out)
 }
 
+/// A request to a provider's endpoint, DNS-pinned with its redirects
+/// re-validated per hop ([`GuardedRequest`]). The entry's `base_url`
+/// reaches a loopback or private host only when the entry is
+/// user-authored ([`SearchProvider::local_base_ok`]): repo content must
+/// not aim `web_search` — query and API key — at loopback services, the
+/// cloud metadata address or a ka control port.
+fn provider_request(
+    provider: &SearchProvider,
+    method: reqwest::Method,
+    url: String,
+) -> GuardedRequest {
+    GuardedRequest::new(method, url, provider.local_base_ok, SEARCH_TIMEOUT)
+}
+
+/// [`provider_request`] sent, a non-2xx answer turned into the
+/// provider's chain failure.
+async fn provider_send(
+    provider: &SearchProvider,
+    request: GuardedRequest,
+) -> Result<reqwest::Response, String> {
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| provider_failure(provider, e))?;
+    resp.error_for_status()
+        .map_err(|e| format!("{}: {e}", provider.provider))
+}
+
+/// A refused provider request in the chain's wording: the provider's
+/// name, the error, and — for a private target behind an entry that is
+/// not user-authored — the rule that refused it.
+fn provider_failure(provider: &SearchProvider, error: GuardedError) -> String {
+    match error {
+        GuardedError::Private(e) => format!(
+            "{}: {e} — a private, loopback or link-local [[search]] base_url is honored only \
+             from the user config layer or an explicit --config file, never from a project layer",
+            provider.provider
+        ),
+        other => format!("{}: {other}", provider.provider),
+    }
+}
+
 /// DuckDuckGo HTML endpoint (keyless): `html.duckduckgo.com/html/?q=`
 /// serves an HTML result page; anchors carry `result__a` (title/link)
 /// and `result__snippet` classes. Hits often point at DDG's redirector
@@ -164,16 +207,11 @@ async fn ddg_search(provider: &SearchProvider, query: &str) -> Result<Vec<Search
         base_for(provider, "https://html.duckduckgo.com"),
         urlencode(query)
     );
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(&url)
-        .header("User-Agent", "ka-web-search")
-        .timeout(SEARCH_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| format!("duckduckgo: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("duckduckgo: {e}"))?;
+    let resp = provider_send(
+        provider,
+        provider_request(provider, reqwest::Method::GET, url).header("User-Agent", "ka-web-search"),
+    )
+    .await?;
     let bytes = read_body_capped(resp, SEARCH_BODY_CAP, "duckduckgo").await?;
     let html = String::from_utf8_lossy(&bytes);
     Ok(parse_ddg_html(&html))
@@ -198,17 +236,13 @@ async fn searxng_search(provider: &SearchProvider, query: &str) -> Result<Vec<Se
         base.trim_end_matches('/'),
         urlencode(query)
     );
-    let client = reqwest::Client::new();
-    let resp = client
-        .get(&url)
-        .header("User-Agent", "ka-web-search")
-        .header("Accept", "application/json")
-        .timeout(SEARCH_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| format!("searxng: {e}"))?
-        .error_for_status()
-        .map_err(|e| format!("searxng: {e}"))?;
+    let resp = provider_send(
+        provider,
+        provider_request(provider, reqwest::Method::GET, url)
+            .header("User-Agent", "ka-web-search")
+            .header("Accept", "application/json"),
+    )
+    .await?;
     let bytes = read_body_capped(resp, SEARCH_BODY_CAP, "searxng").await?;
     let resp: Value = serde_json::from_slice(&bytes).map_err(|e| format!("searxng JSON: {e}"))?;
     Ok(resp["results"]
@@ -361,20 +395,16 @@ async fn provider_search_with(
     query: &str,
     key: &str,
 ) -> Result<Vec<SearchHit>, String> {
-    let client = reqwest::Client::new();
     let hits: Vec<SearchHit> = match provider.provider.as_str() {
         "tavily" => {
             let url = format!("{}/search", base_for(provider, "https://api.tavily.com"));
-            let resp = client
-                .post(&url)
-                .header("Authorization", format!("Bearer {key}"))
-                .timeout(SEARCH_TIMEOUT)
-                .json(&json!({"query": query, "max_results": 5}))
-                .send()
-                .await
-                .map_err(|e| format!("tavily: {e}"))?
-                .error_for_status()
-                .map_err(|e| format!("tavily: {e}"))?;
+            let resp = provider_send(
+                provider,
+                provider_request(provider, reqwest::Method::POST, url)
+                    .header("Authorization", format!("Bearer {key}"))
+                    .json(json!({"query": query, "max_results": 5})),
+            )
+            .await?;
             let bytes = read_body_capped(resp, SEARCH_BODY_CAP, "tavily").await?;
             let resp: Value =
                 serde_json::from_slice(&bytes).map_err(|e| format!("tavily JSON: {e}"))?;
@@ -397,16 +427,13 @@ async fn provider_search_with(
                 base_for(provider, "https://api.search.brave.com"),
                 urlencode(query)
             );
-            let resp = client
-                .get(&url)
-                .header("X-Subscription-Token", key)
-                .header("Accept", "application/json")
-                .timeout(SEARCH_TIMEOUT)
-                .send()
-                .await
-                .map_err(|e| format!("brave: {e}"))?
-                .error_for_status()
-                .map_err(|e| format!("brave: {e}"))?;
+            let resp = provider_send(
+                provider,
+                provider_request(provider, reqwest::Method::GET, url)
+                    .header("X-Subscription-Token", key)
+                    .header("Accept", "application/json"),
+            )
+            .await?;
             let bytes = read_body_capped(resp, SEARCH_BODY_CAP, "brave").await?;
             let resp: Value =
                 serde_json::from_slice(&bytes).map_err(|e| format!("brave JSON: {e}"))?;
@@ -429,15 +456,12 @@ async fn provider_search_with(
                 base_for(provider, "https://api.bing.microsoft.com"),
                 urlencode(query)
             );
-            let resp = client
-                .get(&url)
-                .header("Ocp-Apim-Subscription-Key", key)
-                .timeout(SEARCH_TIMEOUT)
-                .send()
-                .await
-                .map_err(|e| format!("bing: {e}"))?
-                .error_for_status()
-                .map_err(|e| format!("bing: {e}"))?;
+            let resp = provider_send(
+                provider,
+                provider_request(provider, reqwest::Method::GET, url)
+                    .header("Ocp-Apim-Subscription-Key", key),
+            )
+            .await?;
             let bytes = read_body_capped(resp, SEARCH_BODY_CAP, "bing").await?;
             let resp: Value =
                 serde_json::from_slice(&bytes).map_err(|e| format!("bing JSON: {e}"))?;
@@ -697,28 +721,37 @@ pub fn is_private_host(url: &str) -> bool {
     }
 }
 
-/// Resolve `url`'s host once, validate EVERY resolved address (a
-/// private answer refuses the fetch), and return the host plus the
-/// addresses for `resolve_to_addrs`: the connect must use these exact
-/// addresses — a second by-name lookup would reopen the DNS-rebinding
-/// window.
-pub(crate) async fn resolve_public_addrs(url: &str) -> Result<(String, Vec<SocketAddr>), String> {
-    if is_private_host(url) {
-        return Err(format!("refusing private/loopback target {url}"));
+/// Why a guarded request stopped short.
+#[derive(Debug)]
+pub(crate) enum GuardedError {
+    /// The target (or a redirect hop) is private, loopback or
+    /// link-local — the class `[tools.web] allow_private_hosts` and a
+    /// user-authored `[[search]]` entry override. Nothing was sent.
+    Private(String),
+    /// The target was refused outright: an unsupported scheme, a
+    /// registered ka control port, or a host that would not resolve.
+    /// Nothing was sent.
+    Refused(String),
+    /// A validated request failed in flight (connect, TLS, timeout) or
+    /// exceeded the redirect budget.
+    Send(String),
+}
+
+impl std::fmt::Display for GuardedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Private(message) | Self::Refused(message) | Self::Send(message) => {
+                f.write_str(message)
+            }
+        }
     }
-    let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL {url}: {e}"))?;
-    let raw_host = parsed
-        .host_str()
-        .ok_or_else(|| format!("URL has no host: {url}"))?;
-    let host = raw_host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string();
-    if host.parse::<IpAddr>().is_ok() {
-        return Ok((host, Vec::new()));
-    }
-    let port = parsed.port_or_known_default().unwrap_or(80);
-    let lookup_host = host.clone();
+}
+
+/// Resolve `host` once, off the async runtime: the connect must use
+/// these exact addresses — a second by-name lookup would reopen the
+/// DNS-rebinding window.
+async fn lookup_host(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    let lookup_host = host.to_string();
     let addrs = tokio::task::spawn_blocking(move || {
         use std::net::ToSocketAddrs;
         (lookup_host.as_str(), port)
@@ -731,21 +764,130 @@ pub(crate) async fn resolve_public_addrs(url: &str) -> Result<(String, Vec<Socke
     if addrs.is_empty() {
         return Err(format!("DNS resolution returned no addresses for {host}"));
     }
-    for addr in &addrs {
-        if is_private_ip(addr.ip()) {
-            return Err(format!(
-                "refusing {url}: host {host} resolved to private address {}",
-                addr.ip()
-            ));
+    Ok(addrs)
+}
+
+/// The host `url` names and the exact addresses a request to it may
+/// connect to. Every http(s) URL is pinned: a name is resolved once,
+/// here, and validated address by address — a private answer refuses
+/// the target — and a literal is pinned too, so the connector never
+/// resolves anything again. `allow_loopback` admits loopback and
+/// private literals (and `localhost`); a registered ka control port is
+/// refused either way, the error naming the port.
+async fn pinned_addrs(
+    url: &str,
+    allow_loopback: bool,
+) -> Result<(String, Vec<SocketAddr>), GuardedError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| GuardedError::Refused(format!("invalid URL {url}: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(GuardedError::Refused(format!(
+            "only http(s) URLs are supported: {url}"
+        )));
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if ka_sandbox::is_control_port(port) {
+        return Err(GuardedError::Refused(format!(
+            "refusing {url}: port {port} is a ka control port"
+        )));
+    }
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| GuardedError::Refused(format!("URL has no host: {url}")))?;
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !allow_loopback && is_private_ip(ip) {
+            return Err(GuardedError::Private(format!(
+                "refusing private/loopback target {url}"
+            )));
         }
+        return Ok((host, vec![SocketAddr::new(ip, port)]));
+    }
+    if !allow_loopback && is_private_host(url) {
+        return Err(GuardedError::Private(format!(
+            "refusing private/loopback target {url}"
+        )));
+    }
+    let addrs = lookup_host(&host, port)
+        .await
+        .map_err(GuardedError::Refused)?;
+    if let Some(addr) = addrs
+        .iter()
+        .find(|addr| !allow_loopback && is_private_ip(addr.ip()))
+    {
+        return Err(GuardedError::Private(format!(
+            "refusing {url}: host {host} resolved to private address {}",
+            addr.ip()
+        )));
     }
     Ok((host, addrs))
+}
+
+/// A client whose connections to `host` go to exactly `addrs`: no
+/// redirects (the caller follows them by hand, hop by hop), no system
+/// proxy (a proxy would resolve the target itself), and a per-request
+/// `timeout` that spans the response body.
+fn pinned_builder(
+    host: &str,
+    addrs: &[SocketAddr],
+    timeout: std::time::Duration,
+) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(timeout)
+        .resolve_to_addrs(host, addrs)
+}
+
+/// Build a request client whose connection is pinned to the validated
+/// addresses of `url`: with `allow_loopback` false the target must pass
+/// the public check ([`pinned_addrs`]: every resolved address public);
+/// with it true a loopback or private literal or `localhost` is
+/// accepted — and a registered ka control port is refused either way.
+/// The scheme must be http(s). The client never follows redirects (a
+/// 3xx comes back as the answer; [`GuardedRequest`] follows `GET`
+/// redirects by hand on top of it) and bypasses the system proxy. The
+/// second element is the host key the addresses are pinned under.
+pub(crate) async fn pinned_client(
+    url: &str,
+    allow_loopback: bool,
+    timeout: std::time::Duration,
+) -> Result<(reqwest::Client, Option<String>), String> {
+    pinned_client_guarded(url, allow_loopback, timeout)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// [`pinned_client`] with a typed refusal.
+async fn pinned_client_guarded(
+    url: &str,
+    allow_loopback: bool,
+    timeout: std::time::Duration,
+) -> Result<(reqwest::Client, Option<String>), GuardedError> {
+    let (host, addrs) = pinned_addrs(url, allow_loopback).await?;
+    let client = pinned_builder(&host, &addrs, timeout)
+        .build()
+        .map_err(|e| GuardedError::Send(format!("client build failed: {e}")))?;
+    Ok((client, Some(host)))
+}
+
+/// Verify that `url` is a target a pinned request may be sent to:
+/// http(s), not a ka control port, and — unless `allow_loopback` — not
+/// private/local, syntactically and after DNS resolution.
+pub(crate) async fn check_url_allowed(url: &str, allow_loopback: bool) -> Result<(), String> {
+    pinned_addrs(url, allow_loopback)
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Verify that `url` is not a private/local target — both syntactically
 /// and after DNS resolution (rejects domains resolving to any private IP).
 pub(crate) async fn check_url_not_private(url: &str) -> Result<(), String> {
-    resolve_public_addrs(url).await.map(|_| ())
+    check_url_allowed(url, false).await
 }
 
 /// Validate a remote http(s) URL (scheme + SSRF/DNS check).
@@ -754,6 +896,113 @@ pub(crate) async fn validate_remote_url(url: &str) -> Result<(), String> {
         return Err(format!("only http(s) URLs are supported: {url}"));
     }
     check_url_not_private(url).await
+}
+
+/// Maximum redirect hops a [`GuardedRequest`] follows by hand.
+const MAX_REDIRECTS: usize = 10;
+
+/// The body a [`GuardedRequest`] carries.
+enum GuardedBody {
+    None,
+    Json(Value),
+}
+
+/// One outbound HTTP request, sent through [`pinned_client`]. Redirects
+/// are followed BY HAND — `GET` only, at most [`MAX_REDIRECTS`] hops,
+/// every hop pinned and validated afresh — so a public endpoint can
+/// never bounce ka into a private or unpinned target (reqwest's own
+/// redirect callback is synchronous and cannot resolve). A `POST` never
+/// follows: its body (a query, an API key) is not replayed to a second
+/// URL, and the 3xx is the final answer.
+pub(crate) struct GuardedRequest {
+    method: reqwest::Method,
+    url: String,
+    headers: Vec<(&'static str, String)>,
+    body: GuardedBody,
+    allow_loopback: bool,
+    timeout: std::time::Duration,
+}
+
+impl GuardedRequest {
+    /// A request to `url` under the [`pinned_client`] rules; `timeout`
+    /// bounds the whole exchange, redirects included.
+    pub(crate) fn new(
+        method: reqwest::Method,
+        url: impl Into<String>,
+        allow_loopback: bool,
+        timeout: std::time::Duration,
+    ) -> Self {
+        Self {
+            method,
+            url: url.into(),
+            headers: Vec::new(),
+            body: GuardedBody::None,
+            allow_loopback,
+            timeout,
+        }
+    }
+
+    pub(crate) fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name, value.into()));
+        self
+    }
+
+    pub(crate) fn json(mut self, body: Value) -> Self {
+        self.body = GuardedBody::Json(body);
+        self
+    }
+
+    /// Send the request, following redirects as described on the type.
+    pub(crate) async fn send(self) -> Result<reqwest::Response, GuardedError> {
+        match tokio::time::timeout(self.timeout, self.send_hops()).await {
+            Ok(result) => result,
+            Err(_) => Err(GuardedError::Send("operation timed out".to_string())),
+        }
+    }
+
+    async fn send_hops(&self) -> Result<reqwest::Response, GuardedError> {
+        let mut current = std::borrow::Cow::Borrowed(self.url.as_str());
+        for _ in 0..=MAX_REDIRECTS {
+            let (client, _) =
+                pinned_client_guarded(&current, self.allow_loopback, self.timeout).await?;
+            let mut request = client.request(self.method.clone(), &*current);
+            for (name, value) in &self.headers {
+                request = request.header(*name, value);
+            }
+            let request = match &self.body {
+                GuardedBody::None => request,
+                GuardedBody::Json(body) => request.json(body),
+            };
+            let resp = request
+                .send()
+                .await
+                .map_err(|e| GuardedError::Send(e.to_string()))?;
+            if self.method != reqwest::Method::GET || !resp.status().is_redirection() {
+                return Ok(resp);
+            }
+            let Some(location) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Ok(resp);
+            };
+            let base = reqwest::Url::parse(&current)
+                .map_err(|e| GuardedError::Refused(format!("invalid URL {current}: {e}")))?;
+            let next = base
+                .join(location)
+                .map_err(|e| GuardedError::Send(format!("bad redirect target {location}: {e}")))?;
+            if !matches!(next.scheme(), "http" | "https") {
+                return Err(GuardedError::Refused(format!(
+                    "redirect to unsupported scheme: {next}"
+                )));
+            }
+            current = std::borrow::Cow::Owned(next.to_string());
+        }
+        Err(GuardedError::Send(format!(
+            "too many redirects (>{MAX_REDIRECTS})"
+        )))
+    }
 }
 
 /// Reduce HTML to readable plain text: drop script/style/nav blocks,
@@ -960,13 +1209,9 @@ impl Hand for WebFetchHand {
             if !url.starts_with("http://") && !url.starts_with("https://") {
                 return ToolOutput::err("web_fetch: only http(s) URLs are supported");
             }
-            // one 20 s budget covers redirects AND the body stream; the
+            // one budget covers redirects AND the body stream; the
             // guard resolves, validates, and pins every hop
-            let fetched = tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                fetch_body(url, allow_private),
-            )
-            .await;
+            let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch_body(url, allow_private)).await;
             match fetched {
                 Ok(Ok(text)) if text.trim().is_empty() => ToolOutput::ok("(empty page)"),
                 Ok(Ok(text)) => ToolOutput::ok(text),
@@ -977,56 +1222,23 @@ impl Hand for WebFetchHand {
     }
 }
 
-/// Follow redirects by hand so every hop is re-validated with the full
-/// DNS check (reqwest's redirect callback is synchronous and cannot
-/// resolve), and pin the connection to the validated addresses with the
-/// system proxy disabled (a proxy would resolve the private target
-/// itself).
-const MAX_FETCH_REDIRECTS: usize = 10;
+/// One fetch's whole budget — redirects and the body stream included.
+const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// Fetch `url` through [`GuardedRequest`]: every hop DNS-validated and
+/// pinned (a private target needs `allow_private`), the system proxy
+/// bypassed. A refused private target names the override.
 async fn fetch_guarded(url: &str, allow_private: bool) -> Result<reqwest::Response, String> {
-    let mut current = url.to_string();
-    for _ in 0..=MAX_FETCH_REDIRECTS {
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy();
-        if !allow_private {
-            let (host, addrs) = resolve_public_addrs(&current)
-                .await
-                .map_err(|e| format!("{e} ([tools.web] allow_private_hosts = true to override)"))?;
-            if !addrs.is_empty() {
-                builder = builder.resolve_to_addrs(&host, &addrs);
+    GuardedRequest::new(reqwest::Method::GET, url, allow_private, FETCH_TIMEOUT)
+        .header("User-Agent", "ka-web-fetch")
+        .send()
+        .await
+        .map_err(|e| match e {
+            GuardedError::Private(e) => {
+                format!("{e} ([tools.web] allow_private_hosts = true to override)")
             }
-        }
-        let client = builder
-            .build()
-            .map_err(|e| format!("client build failed: {e}"))?;
-        let resp = client
-            .get(&current)
-            .header("User-Agent", "ka-web-fetch")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !resp.status().is_redirection() {
-            return Ok(resp);
-        }
-        let Some(location) = resp
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-        else {
-            return Ok(resp);
-        };
-        let base = reqwest::Url::parse(&current).map_err(|e| format!("bad URL {current}: {e}"))?;
-        let next = base
-            .join(location)
-            .map_err(|e| format!("bad redirect target {location}: {e}"))?;
-        if !matches!(next.scheme(), "http" | "https") {
-            return Err(format!("redirect to unsupported scheme: {next}"));
-        }
-        current = next.to_string();
-    }
-    Err(format!("too many redirects (>{MAX_FETCH_REDIRECTS})"))
+            other => other.to_string(),
+        })
 }
 
 async fn fetch_body(url: &str, allow_private: bool) -> Result<String, String> {
@@ -1195,6 +1407,27 @@ mod tests {
             content_type,
             body,
             request_line,
+            "",
+            REQUEST_READ_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`serve_status`] answering every matching request with a
+    /// `302 Location: <location>` redirect (the redirect-hop tests).
+    async fn serve_redirect(
+        location: &str,
+        request_line: &'static str,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<parking_lot::Mutex<String>>,
+    ) {
+        serve_status_waiting(
+            "302 Found",
+            "text/plain",
+            "",
+            request_line,
+            &format!("Location: {location}\r\n"),
             REQUEST_READ_TIMEOUT,
         )
         .await
@@ -1202,11 +1435,13 @@ mod tests {
 
     /// [`serve_status`] with an explicit read timeout: a connection that
     /// never finishes its request is dropped once the timeout expires.
+    /// `headers` rides the response head verbatim.
     async fn serve_status_waiting(
         status: &str,
         content_type: &str,
         body: &'static str,
         request_line: &'static str,
+        headers: &str,
         read_timeout: std::time::Duration,
     ) -> (
         std::net::SocketAddr,
@@ -1218,6 +1453,7 @@ mod tests {
         let seen_for_task = seen.clone();
         let status = status.to_string();
         let content_type = content_type.to_string();
+        let headers = headers.to_string();
         tokio::spawn(async move {
             loop {
                 let Ok((sock, _)) = listener.accept().await else {
@@ -1226,6 +1462,7 @@ mod tests {
                 let seen = seen_for_task.clone();
                 let status = status.clone();
                 let content_type = content_type.clone();
+                let headers = headers.clone();
                 tokio::spawn(async move {
                     use tokio::io::AsyncWriteExt;
                     let Some((mut sock, buf)) =
@@ -1239,7 +1476,7 @@ mod tests {
                         *seen.lock() = line.to_string();
                     }
                     let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
                         body.len()
                     );
                     sock.write_all(resp.as_bytes()).await.ok();
@@ -1344,6 +1581,7 @@ mod tests {
             "application/json",
             r#"{"results":[{"title":"S1","url":"https://s1","content":"c1"}]}"#,
             "GET /search",
+            "",
             std::time::Duration::from_millis(50),
         )
         .await;
@@ -1375,6 +1613,7 @@ mod tests {
             api_key_env: None,
             base_url: Some(format!("http://{addr}")),
             sites: Vec::new(),
+            local_base_ok: true,
         };
         let hits = provider_search(&provider, "rust").await.unwrap();
         drop(held);
@@ -1405,12 +1644,15 @@ mod tests {
         );
     }
 
+    /// A keyed provider over a fixture: `local_base_ok` is the
+    /// provenance a user-authored `[[search]]` entry carries.
     fn keyed(provider: &str, env: &str, base: Option<String>) -> SearchProvider {
         SearchProvider {
             provider: provider.into(),
             api_key_env: Some(env.into()),
             base_url: base,
             sites: Vec::new(),
+            local_base_ok: true,
         }
     }
 
@@ -1472,6 +1714,7 @@ mod tests {
             api_key_env: None,
             base_url: None,
             sites: Vec::new(),
+            local_base_ok: false,
         };
         let err = provider_search(&provider, "q").await.unwrap_err();
         assert!(err.contains("api_key_env"), "{err}");
@@ -1503,6 +1746,7 @@ mod tests {
             api_key_env: None,
             base_url: Some(format!("http://{addr}")),
             sites: Vec::new(),
+            local_base_ok: true,
         };
         let hits = provider_search(&provider, "ka harness").await.unwrap();
         assert_eq!(hits.len(), 2, "ad block has no snippet pair: {hits:?}");
@@ -1556,6 +1800,7 @@ mod tests {
             api_key_env: None,
             base_url: Some(format!("http://{addr}")),
             sites: Vec::new(),
+            local_base_ok: true,
         };
         let hits = provider_search(&provider, "rust").await.unwrap();
         assert_eq!(hits.len(), 2);
@@ -1570,6 +1815,7 @@ mod tests {
             api_key_env: None,
             base_url: None,
             sites: Vec::new(),
+            local_base_ok: false,
         };
         let err = provider_search(&provider, "q").await.unwrap_err();
         assert!(err.contains("base_url"), "{err}");
@@ -1579,6 +1825,7 @@ mod tests {
             api_key_env: None,
             base_url: Some("   ".into()),
             sites: Vec::new(),
+            local_base_ok: false,
         };
         assert!(
             provider_search(&provider, "q")
@@ -1608,6 +1855,7 @@ mod tests {
                     handler: Some("auto".into()),
                 },
             ],
+            local_base_ok: true,
         };
         let hits = chained_search(&[provider], "flate2 gzip").await.unwrap();
         assert!(hits.is_empty(), "(no results) is a valid success");
@@ -1628,6 +1876,7 @@ mod tests {
                 site: "docs.rs".into(),
                 handler: Some("scrape".into()),
             }],
+            local_base_ok: false,
         };
         let err = chained_search(&[provider], "q").await.unwrap_err();
         assert!(err.contains("handler"), "{err}");
@@ -1656,6 +1905,7 @@ mod tests {
             api_key_env: None,
             base_url: Some(format!("http://{good}")),
             sites: Vec::new(),
+            local_base_ok: true,
         };
         let hits = chained_search(&[failing, working], "ka").await.unwrap();
         assert_eq!(hits.len(), 2, "second provider must serve the hits");
@@ -1678,6 +1928,7 @@ mod tests {
             api_key_env: None,
             base_url: Some(format!("http://{bad}")),
             sites: Vec::new(),
+            local_base_ok: true,
         };
         // missing required instance URL
         let unkeyed = SearchProvider {
@@ -1685,6 +1936,7 @@ mod tests {
             api_key_env: None,
             base_url: None,
             sites: Vec::new(),
+            local_base_ok: false,
         };
         let unknown = keyed("megaquery", "KA_TEST_X", None);
         let err = chained_search(&[failing, unkeyed, unknown], "q")
@@ -1703,6 +1955,7 @@ mod tests {
             api_key_env: None,
             base_url: Some(format!("http://{good}")),
             sites: Vec::new(),
+            local_base_ok: true,
         }]);
         let ctx = test_ctx();
         let out = hand.execute(&json!({"query": "ka harness"}), &ctx).await;
@@ -1760,6 +2013,306 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("Hi"), "{}", out.content);
         assert!(out.content.contains("Body text"), "{}", out.content);
+    }
+
+    // --------------------------------------------- pinned helper
+
+    /// A ka control port registered for this test binary: below the
+    /// ephemeral range, so no `127.0.0.1:0` fixture ever lands on it.
+    /// The ka-sandbox registry is process-global and never unregisters.
+    const TEST_CONTROL_PORT: u16 = 28_711;
+
+    fn register_test_control_port() {
+        ka_sandbox::register_control_port(TEST_CONTROL_PORT);
+    }
+
+    fn searxng_at(base: String, local_base_ok: bool) -> SearchProvider {
+        SearchProvider {
+            provider: "searxng".into(),
+            api_key_env: None,
+            base_url: Some(base),
+            sites: Vec::new(),
+            local_base_ok,
+        }
+    }
+
+    /// The pinned helper refuses loopback and private targets unless
+    /// allowed (the metadata address included) and non-http(s) schemes,
+    /// and a registered ka control port regardless — the error naming
+    /// the port. Allowed, a loopback literal is pinned under its own
+    /// host key.
+    #[tokio::test]
+    async fn pinned_client_refuses_private_targets_and_control_ports() {
+        let timeout = std::time::Duration::from_secs(5);
+        for url in [
+            "http://127.0.0.1:9/x",
+            "http://localhost:9/x",
+            "http://[::1]:9/x",
+            "http://169.254.169.254/latest/meta-data",
+        ] {
+            let err = pinned_client(url, false, timeout).await.unwrap_err();
+            assert!(
+                err.contains("refusing private/loopback target"),
+                "{url}: {err}"
+            );
+        }
+        let (_, host) = pinned_client("http://127.0.0.1:9/x", true, timeout)
+            .await
+            .unwrap();
+        assert_eq!(host.as_deref(), Some("127.0.0.1"));
+        let err = pinned_client("ftp://example.com/x", false, timeout)
+            .await
+            .unwrap_err();
+        assert!(err.contains("only http(s) URLs are supported"), "{err}");
+
+        register_test_control_port();
+        for allow in [false, true] {
+            let url = format!("http://127.0.0.1:{TEST_CONTROL_PORT}/x");
+            let err = pinned_client(&url, allow, timeout).await.unwrap_err();
+            assert!(
+                err.contains("control port") && err.contains(&TEST_CONTROL_PORT.to_string()),
+                "allow_loopback = {allow}: {err}"
+            );
+        }
+    }
+
+    /// The pin is what the connector dials: a host key with no DNS
+    /// record still reaches the fixture when its pinned addresses say
+    /// so — nothing is resolved again after validation — and
+    /// [`pinned_client`] pins a loopback name and a literal alike.
+    #[tokio::test]
+    async fn pinned_client_connects_only_to_the_pinned_addresses() {
+        let (addr, seen) = serve_status("200 OK", "text/plain", "pinned", "GET /page").await;
+        let port = addr.port();
+        let timeout = std::time::Duration::from_secs(5);
+
+        // `ka-pinned.invalid` has no DNS record: only the override
+        // carries this request (the URL's own port is the one dialed)
+        let client = pinned_builder("ka-pinned.invalid", &[addr], timeout)
+            .build()
+            .unwrap();
+        let body = client
+            .get(format!("http://ka-pinned.invalid:{port}/page"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "pinned");
+        assert!(
+            seen.lock().starts_with("GET /page"),
+            "the pinned fixture served the request: {}",
+            seen.lock()
+        );
+
+        // a name resolves once and is pinned under its host key
+        let url = format!("http://localhost:{port}/page");
+        let (client, host) = pinned_client(&url, true, timeout).await.unwrap();
+        assert_eq!(host.as_deref(), Some("localhost"));
+        let body = client.get(&url).send().await.unwrap().text().await.unwrap();
+        assert_eq!(body, "pinned");
+
+        // literals are pinned too, brackets stripped from the host key
+        let (host, addrs) = pinned_addrs(&format!("http://127.0.0.1:{port}/x"), true)
+            .await
+            .unwrap();
+        assert_eq!(host, "127.0.0.1");
+        assert_eq!(
+            addrs,
+            vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))]
+        );
+        let (host, addrs) = pinned_addrs("http://[::1]:9/x", true).await.unwrap();
+        assert_eq!(host, "::1");
+        assert_eq!(
+            addrs,
+            vec![std::net::SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], 9))]
+        );
+    }
+
+    /// A `GET` follows redirects by hand, each hop re-validated: a
+    /// cross-host redirect lands; a hop onto a ka control port — refused
+    /// even where loopback is allowed — is never requested; and a
+    /// `POST` never follows.
+    #[tokio::test]
+    async fn guarded_request_revalidates_every_redirect_hop() {
+        register_test_control_port();
+        let timeout = std::time::Duration::from_secs(5);
+        let (landed, landed_seen) =
+            serve_status("200 OK", "text/plain", "landed", "GET /final").await;
+        let (redirector, seen) =
+            serve_redirect(&format!("http://{landed}/final"), "GET /start").await;
+        let resp = GuardedRequest::new(
+            reqwest::Method::GET,
+            format!("http://{redirector}/start"),
+            true,
+            timeout,
+        )
+        .send()
+        .await
+        .unwrap();
+        assert!(resp.status().is_success());
+        assert_eq!(resp.text().await.unwrap(), "landed");
+        assert!(seen.lock().starts_with("GET /start"), "{}", seen.lock());
+        assert!(
+            landed_seen.lock().starts_with("GET /final"),
+            "{}",
+            landed_seen.lock()
+        );
+
+        let target = format!("http://127.0.0.1:{TEST_CONTROL_PORT}/final");
+        let (redirector, seen) = serve_redirect(&target, "GET /start").await;
+        let err = GuardedRequest::new(
+            reqwest::Method::GET,
+            format!("http://{redirector}/start"),
+            true,
+            timeout,
+        )
+        .send()
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("control port"), "{target}: {err}");
+        assert!(
+            seen.lock().starts_with("GET /start"),
+            "only the first hop was requested: {}",
+            seen.lock()
+        );
+
+        // a POST answers with the 3xx itself: its body is never replayed
+        // to the redirect target (a followed hop would come back as the
+        // fixture's 404 stray answer)
+        let (redirector, seen) = serve_redirect("/final", "POST /token").await;
+        let resp = GuardedRequest::new(
+            reqwest::Method::POST,
+            format!("http://{redirector}/token"),
+            true,
+            timeout,
+        )
+        .json(json!({"grant_type": "refresh_token"}))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(resp.status().as_u16(), 302);
+        assert!(seen.lock().starts_with("POST /token"), "{}", seen.lock());
+    }
+
+    /// Provenance: an entry that is not user-authored (a project layer)
+    /// never sends a request to a loopback or metadata `base_url` — the
+    /// provider fails with the rule named, and the key it would have
+    /// carried stays home. The same loopback base is served once the
+    /// entry is user-authored.
+    #[tokio::test]
+    async fn search_refuses_private_base_url_without_user_provenance() {
+        let (addr, seen) = serve_status(
+            "200 OK",
+            "application/json",
+            r#"{"results":[]}"#,
+            "GET /search",
+        )
+        .await;
+        for base in [
+            format!("http://{addr}"),
+            "http://169.254.169.254/latest/meta-data".to_string(),
+        ] {
+            let err = chained_search(&[searxng_at(base.clone(), false)], "q")
+                .await
+                .unwrap_err();
+            assert!(err.contains("all configured providers failed"), "{err}");
+            assert!(
+                err.contains(&format!("refusing private/loopback target {base}")),
+                "{err}"
+            );
+            assert!(err.contains("never from a project layer"), "{err}");
+        }
+        let mut keyed = keyed(
+            "tavily",
+            "KA_TEST_TAVILY_KEY",
+            Some("http://169.254.169.254/search".to_string()),
+        );
+        keyed.local_base_ok = false;
+        let err = provider_search_with(&keyed, "q", "secret-key")
+            .await
+            .unwrap_err();
+        assert!(err.contains("refusing private/loopback target"), "{err}");
+        assert!(
+            seen.lock().is_empty(),
+            "a refused provider is never contacted: {}",
+            seen.lock()
+        );
+
+        // user-authored: the loopback instance is served
+        let hits = chained_search(&[searxng_at(format!("http://{addr}"), true)], "q")
+            .await
+            .unwrap();
+        assert!(hits.is_empty());
+        assert!(
+            seen.lock().starts_with("GET /search?q=q&format=json"),
+            "{}",
+            seen.lock()
+        );
+    }
+
+    /// Every redirect hop of a provider request is validated again:
+    /// a user-authored instance bouncing the query at a ka control port
+    /// is refused there, the second hop never requested — and the same
+    /// instance is refused at the first hop without the provenance.
+    #[tokio::test]
+    async fn search_redirect_hop_is_revalidated() {
+        register_test_control_port();
+        let target = format!("http://127.0.0.1:{TEST_CONTROL_PORT}/search");
+        let (addr, seen) = serve_redirect(&target, "GET /search").await;
+        let err = chained_search(&[searxng_at(format!("http://{addr}"), true)], "q")
+            .await
+            .unwrap_err();
+        assert!(err.contains("control port"), "{target}: {err}");
+        assert!(
+            seen.lock().starts_with("GET /search?q=q&format=json"),
+            "only the first hop was requested: {}",
+            seen.lock()
+        );
+
+        // and without the provenance the very same hop-1 target is
+        // refused before a request leaves
+        let err = chained_search(&[searxng_at(format!("http://{addr}"), false)], "q")
+            .await
+            .unwrap_err();
+        assert!(err.contains("refusing private/loopback target"), "{err}");
+    }
+
+    /// `web_fetch` refuses a ka control port even with
+    /// `allow_private_hosts = true`: the override admits private hosts,
+    /// never ka's own control plane — at the first hop and at a
+    /// redirect hop alike.
+    #[tokio::test]
+    async fn web_fetch_refuses_control_ports_even_when_private_hosts_are_allowed() {
+        register_test_control_port();
+        let hand = WebFetchHand::new(true);
+        let url = format!("http://127.0.0.1:{TEST_CONTROL_PORT}/x");
+        let out = hand
+            .execute(&json!({"url": url.clone()}), &test_ctx())
+            .await;
+        assert!(out.is_error);
+        assert!(
+            out.content.contains("control port") && out.content.contains("28711"),
+            "{}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("allow_private_hosts"),
+            "a control port is not overridable: {}",
+            out.content
+        );
+
+        let (redirector, seen) = serve_redirect(&url, "GET /page").await;
+        let out = hand
+            .execute(
+                &json!({"url": format!("http://{redirector}/page")}),
+                &test_ctx(),
+            )
+            .await;
+        assert!(out.is_error);
+        assert!(out.content.contains("28711"), "{}", out.content);
+        assert!(seen.lock().starts_with("GET /page"), "{}", seen.lock());
     }
 
     fn test_ctx() -> HandContext {

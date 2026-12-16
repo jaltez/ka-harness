@@ -783,7 +783,7 @@ impl Update {
 /// error) falls through to the next). Layered arrays keep the more
 /// specific layer's entries first, so a project `[[search]]` is tried
 /// before the user's.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct SearchProvider {
     /// `tavily` | `brave` | `bing` (keyed) | `duckduckgo` | `searxng`
@@ -793,11 +793,33 @@ pub struct SearchProvider {
     /// ignored by the keyless duckduckgo/searxng backends.
     pub api_key_env: Option<String>,
     /// API base override (fixture tests, proxies). REQUIRED for
-    /// `searxng`: the instance URL to query.
+    /// `searxng`: the instance URL to query. A private or loopback
+    /// target is honored only when `local_base_ok` is set.
     pub base_url: Option<String>,
     /// Optional `[[search.sites]]` entries: each appends `site:<site>`
     /// to this provider's queries.
     pub sites: Vec<SearchSite>,
+    /// Whether `base_url` may point at a private or loopback host (a
+    /// local SearXNG instance, a fixture). Provenance, never
+    /// configuration: only [`Config::parse_user_layer`] sets it — TOML
+    /// cannot (the key is unknown there) — so a project layer, i.e.
+    /// repo content, never aims `web_search` at loopback or link-local
+    /// addresses. Not serialized, and not part of equality.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub local_base_ok: bool,
+}
+
+impl PartialEq for SearchProvider {
+    /// Equality over the configured fields only: the same entry is the
+    /// same entry whichever layer each copy came from, so layer merges
+    /// and tests comparing configs never see the provenance flag.
+    fn eq(&self, other: &Self) -> bool {
+        self.provider == other.provider
+            && self.api_key_env == other.api_key_env
+            && self.base_url == other.base_url
+            && self.sites == other.sites
+    }
 }
 
 /// One `[[search.sites]]` entry. v1 handlers are site-scoping only —
@@ -1693,6 +1715,19 @@ impl Config {
             origin: origin.to_string(),
             message,
         })?;
+        Ok(layer)
+    }
+
+    /// [`Self::parse_layer`] for a layer the user authored by hand —
+    /// the user config layer, a profile, an explicit `--config` file:
+    /// its `[[search]]` entries may point `base_url` at a private or
+    /// loopback host ([`SearchProvider::local_base_ok`]). A project
+    /// layer is repo content and goes through [`Self::parse_layer`].
+    pub fn parse_user_layer(text: &str, origin: &str) -> Result<Self, ConfigError> {
+        let mut layer = Self::parse_layer(text, origin)?;
+        for provider in &mut layer.search {
+            provider.local_base_ok = true;
+        }
         Ok(layer)
     }
 
@@ -3525,6 +3560,57 @@ mod tests {
             err.contains("unknown field") || err.contains("kay"),
             "{err}"
         );
+    }
+
+    /// A private `[[search]] base_url` is a user-authored setting: the
+    /// provenance flag is set by `parse_user_layer` alone — a project
+    /// layer keeps it off, TOML cannot set it, it never serializes, and
+    /// it does not take part in equality (layer merges, config
+    /// comparisons).
+    #[test]
+    fn search_base_url_provenance_rides_only_user_authored_layers() {
+        const LAYER: &str =
+            "[[search]]\nprovider = \"searxng\"\nbase_url = \"http://127.0.0.1:8888\"\n";
+        let user = Config::parse_user_layer(LAYER, "user").unwrap();
+        assert!(user.search[0].local_base_ok, "user layer: loopback allowed");
+        let project = Config::parse_layer(LAYER, "project").unwrap();
+        assert!(!project.search[0].local_base_ok, "project layer: refused");
+
+        // the flag is not a config key: strict TOML rejects it
+        let err = Config::parse_layer(
+            "[[search]]\nprovider = \"searxng\"\nbase_url = \"http://127.0.0.1:8888\"\nlocal_base_ok = true\n",
+            "user",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unknown field") || err.contains("local_base_ok"),
+            "{err}"
+        );
+
+        // never serialized: a layer written back out carries no trace
+        let text = toml::to_string_pretty(&user).unwrap();
+        assert!(!text.contains("local_base_ok"), "{text}");
+        let back = Config::parse_layer(&text, "user").unwrap();
+        assert!(!back.search[0].local_base_ok, "a round trip drops the flag");
+        assert_eq!(back, user, "equality ignores the flag");
+        assert_eq!(back.search[0], project.search[0]);
+
+        // an overlay keeps each entry's provenance — the project layer
+        // on top sorts first, the user's loopback entry stays allowed
+        let mut merged = user;
+        merged
+            .overlay_checked(
+                Config::parse_layer(
+                    "[[search]]\nprovider = \"searxng\"\nbase_url = \"http://10.0.0.5:8888\"\n",
+                    "project",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(merged.search.len(), 2);
+        assert!(!merged.search[0].local_base_ok, "{:?}", merged.search);
+        assert!(merged.search[1].local_base_ok, "{:?}", merged.search);
     }
 
     #[test]
