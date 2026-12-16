@@ -320,6 +320,7 @@ fn spawn_speaked(
             false,
             team_speakers,
             None,
+            None,
         )
         .await
         {
@@ -351,6 +352,8 @@ pub(crate) fn spawn_leaf(
         std::sync::Arc<dyn ka_dialect::speaker::Speaker>,
     )>,
     session_env: crate::mcp::SessionSlot,
+    // members share the parent's egress taint
+    egress_taint: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> (EngineHandle, tokio::task::JoinHandle<()>) {
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     let (evt_tx, evt_rx) = mpsc::channel(256);
@@ -365,6 +368,7 @@ pub(crate) fn spawn_leaf(
             true,
             None,
             Some(session_env),
+            egress_taint,
         )
         .await
         {
@@ -818,6 +822,10 @@ struct EngineState {
     /// Record ids of persisted history messages, aligned with
     /// voice.history[..record_ids.len()] (mod digest truncation).
     record_ids: Vec<ka_protocol::RecordId>,
+    /// Whether the strand already carries this session's `x.ka.taint`
+    /// record (recomputed at attach, so a rewind before the marker
+    /// lets the next tainted read record it again).
+    taint_persisted: bool,
     /// Checkpoints taken this session: (commit id, timestamp). One
     /// shared log — the `Command::Checkpoint` arm and the `checkpoint`
     /// hand both append to it, so every taker is restorable via
@@ -1013,6 +1021,7 @@ impl From<Config> for EngineState {
             queue: VecDeque::new(),
             steers: Vec::new(),
             record_ids: Vec::new(),
+            taint_persisted: false,
             checkpoints: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             guards: crate::voice::GuardRuntime::new(c.guards.spend_usd, c.guards.context_pct),
             roles: EngineRoles::default(),
@@ -1146,7 +1155,9 @@ async fn run(
     leaf: bool,
     team_speakers: Option<crate::hands::teams::MemberSpeakers>,
     // team members inherit the parent session's MCP child-env policy
+    // and egress taint
     session_env: Option<crate::mcp::SessionSlot>,
+    egress_taint: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), DynError> {
     let cwd = config
         .cwd
@@ -1284,6 +1295,9 @@ async fn run(
     // EngineState: provider + key gating happens once, at bootstrap
     let gen_image_cfg = config.effective_generate_image(&cwd);
     let mut voice = Voice::new_with_session_env(catalog, cwd.clone(), mode, max_steps, session_env);
+    if let Some(slot) = egress_taint {
+        voice.share_egress_taint(slot);
+    }
     match speaker {
         Some(SpeakerOverride::One(wire, s)) => {
             voice = voice.with_speaker(wire, s);
@@ -1496,6 +1510,7 @@ async fn run(
         shell_env: Some(delegate_shell_env),
         features: Some(voice.feature_slot()),
         hooks: crate::child_policy::ChildPolicy::tool_hooks(&hooks),
+        egress_tainted: Some(voice.egress_tainted_slot()),
     };
     let agent_tasks = crate::hands::tasks::AgentTaskTable::new();
     let (maintenance_tx, maintenance_rx) = mpsc::channel(16);
@@ -1617,6 +1632,8 @@ async fn run(
                 team_speakers,
             )
         };
+        // members inherit the parent's egress taint
+        table.with_egress_taint(ctx.voice.egress_tainted_slot());
         ctx.voice.push_hand(std::sync::Arc::new(
             crate::hands::teams::TeamsHand::new(table.clone())
                 .with_session_env(ctx.voice.session_env_slot()),
@@ -1756,6 +1773,7 @@ async fn run(
         }
         router = router.with_egress_tainted(ctx.voice.egress_tainted_slot());
         router = router.with_contract(ctx.voice.contract_slot());
+        router = router.with_mcp_catalog(ctx.voice.tables().mcp_catalog.clone());
         if code_cfg.interactive_asks == Some(true) {
             router = router.with_ask_bridge(ctx.voice.code_ask_sender());
         }
@@ -4900,6 +4918,16 @@ async fn attach_strand(
     let (history, ids, digest) = history_from_records(strand.records(), vision);
     voice.load_history(history, digest);
     state.record_ids = ids;
+    // egress taint rides the strand (`x.ka.taint`): a resumed or rewound
+    // session that had read sensitive material stays tainted — load_history
+    // cleared the live flag, the marker re-arms it
+    state.taint_persisted = strand
+        .records()
+        .iter()
+        .any(|r| matches!(r, ka_strand::Record::Custom { ns, .. } if ns == ka_strand::TAINT_NS));
+    if state.taint_persisted {
+        voice.restore_egress_taint();
+    }
     // a fresh strand (no prior user turns) may earn an auto-title after
     // its first completed turn; resumed strands never re-title
     state.needs_title = !strand.records().iter().any(|r| {
@@ -7618,10 +7646,21 @@ fn persist_delta(
             std::iter::once(record.clone()).chain(companion)
         })
         .collect::<Vec<ka_strand::Record>>();
+    // the first persist after the session turns tainted pins the marker
+    // onto the strand, ahead of everything recorded from here on
+    let taint_record = (voice.is_egress_tainted() && !state.taint_persisted).then(|| {
+        state.taint_persisted = true;
+        ka_strand::Record::Custom {
+            id: ka_strand::new_record_id(),
+            ns: ka_strand::TAINT_NS.to_string(),
+            data: serde_json::json!({ "tainted": true }),
+        }
+    });
     let records: Vec<ka_strand::Record> = first
         .into_iter()
         .chain(edit_records)
         .chain(repair_records)
+        .chain(taint_record)
         .chain(digest.iter().map(|(record, _)| record.clone()))
         .chain(with_reasoning)
         .collect();

@@ -123,6 +123,9 @@ pub struct CodeRouter {
     /// would silently drop the KA_SESSION_MCP / KA_SESSION_CONFIG
     /// shell prelude from every code-driven bash child.
     session_env: crate::mcp::SessionSlot,
+    /// The session's connected MCP servers: their tools are outbound
+    /// surfaces for the taint escalation.
+    mcp_catalog: std::sync::Arc<parking_lot::RwLock<Vec<crate::mcp::McpShared>>>,
 }
 
 /// One gate verdict for a routed call.
@@ -176,7 +179,18 @@ impl CodeRouter {
             egress_tainted: Arc::new(AtomicBool::new(false)),
             contract: Arc::new(parking_lot::RwLock::new(None)),
             session_env,
+            mcp_catalog: Arc::new(parking_lot::RwLock::new(Vec::new())),
         }
+    }
+
+    /// Share the parent voice's connected MCP servers, so a script's
+    /// MCP calls escalate under egress taint like direct ones.
+    pub(crate) fn with_mcp_catalog(
+        mut self,
+        catalog: std::sync::Arc<parking_lot::RwLock<Vec<crate::mcp::McpShared>>>,
+    ) -> Self {
+        self.mcp_catalog = catalog;
+        self
     }
 
     /// Override the per-call timeout for `ka.models.classify` (wired from
@@ -412,6 +426,16 @@ impl CodeRouter {
                         break;
                     }
                 }
+            } else if clearance == Clearance::Exec && name == "bash" {
+                let command = crate::voice::command_of(&ka_dialect::speaker::ToolCall {
+                    id: String::new(),
+                    tool: name.to_string(),
+                    arguments: args.clone(),
+                });
+                let analysis = super::bashp::analyze(&command);
+                if crate::voice::protected_bash_read(&hctx.cwd, &analysis).is_some() {
+                    self.egress_tainted.store(true, Ordering::Release);
+                }
             }
         };
         let finish_output = |mut output: ToolOutput| -> ToolOutput {
@@ -561,9 +585,9 @@ impl CodeRouter {
     }
 
     /// The scoped clearance gate, mirroring the voice's `gate()`:
-    /// protected paths (hardstop class) first, then `[[rules]]`
-    /// first-match-wins, the persistent allowlist, and the
-    /// per-clearance mode logic with hardstop analysis for exec.
+    /// hardstops first, then tainted egress, protected paths, `[[rules]]`
+    /// first-match-wins, the persistent allowlist, and the per-clearance
+    /// mode logic.
     fn gate(&self, hand: &dyn Hand, name: &str, args: &Value, hctx: &HandContext) -> Decision {
         let call = ka_dialect::speaker::ToolCall {
             id: "code-script".to_string(),
@@ -572,14 +596,31 @@ impl CodeRouter {
         };
         let primary = call.primary_arg();
         let clearance = hand.clearance_for(args);
+        let exec = (clearance == Clearance::Exec).then(|| {
+            let command = crate::voice::command_of(&call);
+            let analysis = super::bashp::analyze(&command);
+            (command, analysis)
+        });
+        // Hardstops come first, above `[[rules]]`, the allowlist and
+        // every mode — a script can never route around one.
+        if let Some((command, analysis)) = &exec {
+            if let Some(stop) = super::bashp::hardstop(command, analysis) {
+                return self.ask_unbypassable(format!(
+                    "HARDSTOP — {}: `{command}`. Proceed anyway?",
+                    stop.reason
+                ));
+            }
+        }
         // Taint-aware egress escalation: once sensitive/secret material
-        // has been read in this session, outbound web calls must always
-        // ask before allow-rules or Mode::Allow.
-        if self.egress_tainted.load(Ordering::Acquire) && crate::voice::is_outbound_web_tool(name) {
-            let target = crate::voice::outbound_web_target(&call);
+        // has been read in this session, every call that can carry it
+        // off the machine must ask before allow-rules or Mode::Allow.
+        if self.egress_tainted.load(Ordering::Acquire)
+            && self.escalates_when_tainted(name, exec.as_ref())
+        {
+            let target = crate::voice::outbound_target(&call);
             return self.ask_unbypassable(format!(
                 "TAINTED EGRESS — session read sensitive/secret material; \
-                 allow outbound web request to {target}?"
+                 allow {target}?"
             ));
         }
         // protected paths outrank every posture below, including
@@ -595,12 +636,25 @@ impl CodeRouter {
             }
         }
         // Sensitive read paths (`/proc/self/environ`, private keys,
-        // credential stores) cannot be bypassed by QuickJS scripts either.
+        // credential stores) cannot be bypassed by QuickJS scripts
+        // either — through a read hand or a read-only bash command.
         if clearance == Clearance::Read {
             for target in crate::voice::read_target_args(name, args) {
                 if let Some(reason) = super::protected::read_reason(&hctx.cwd, &target) {
                     return self.ask_unbypassable(format!(
                         "PROTECTED READ — {reason}: `{target}`. Proceed anyway?"
+                    ));
+                }
+            }
+        }
+        if let Some((command, analysis)) = exec.as_ref() {
+            if name == "bash" {
+                if let Some((target, reason)) =
+                    crate::voice::protected_bash_read(&hctx.cwd, analysis)
+                {
+                    return self.ask_unbypassable(format!(
+                        "PROTECTED READ — {reason}: `{target}` (read by `{command}`). \
+                         Proceed anyway?"
                     ));
                 }
             }
@@ -678,7 +732,11 @@ impl CodeRouter {
                 Verdict::Deny => Decision::Deny(format!("rule for {name}")),
             };
         }
-        if self.allowed_tools.iter().any(|t| t == name) {
+        if crate::voice::allow_entries_cover(
+            &self.allowed_tools,
+            name,
+            exec.as_ref().map(|(_, analysis)| analysis),
+        ) {
             return Decision::Allow;
         }
         match clearance {
@@ -709,35 +767,40 @@ impl CodeRouter {
                     }
                 }
             },
-            Clearance::Exec => {
-                let command = args
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let analysis = super::bashp::analyze(command);
-                if let Some(stop) = super::bashp::hardstop(command, &analysis) {
-                    // hardstops keep asking in every posture — and a
-                    // script can never answer one
-                    return self.ask_unbypassable(format!(
-                        "HARDSTOP — {}: `{command}`. Proceed anyway?",
-                        stop.reason
-                    ));
-                }
-                if name == "bash" && super::bashp::all_readonly(&analysis) {
-                    return Decision::Allow;
-                }
-                match *self.mode.read() {
-                    Mode::Allow => Decision::Allow,
-                    Mode::Readonly => self.ask(
-                        format!("plan mode: run `{command}`? (build with /build)"),
-                        false,
-                    ),
-                    Mode::AcceptEdits | Mode::Ask | Mode::DontAsk => {
-                        self.ask(format!("run `{command}`?"), true)
+            Clearance::Exec => match exec.as_ref() {
+                Some((command, analysis)) => {
+                    if name == "bash" && super::bashp::all_readonly(analysis) {
+                        return Decision::Allow;
+                    }
+                    match *self.mode.read() {
+                        Mode::Allow => Decision::Allow,
+                        Mode::Readonly => self.ask(
+                            format!("plan mode: run `{command}`? (build with /build)"),
+                            false,
+                        ),
+                        Mode::AcceptEdits | Mode::Ask | Mode::DontAsk => {
+                            self.ask(format!("run `{command}`?"), true)
+                        }
                     }
                 }
-            }
+                // unreachable: `exec` is `Some` whenever clearance is Exec
+                None => Decision::Deny("exec clearance without a command".to_string()),
+            },
         }
+    }
+
+    /// [`crate::voice::is_outbound_tool`] plus the session's MCP tools
+    /// and every non-read-only bash command.
+    fn escalates_when_tainted(
+        &self,
+        name: &str,
+        exec: Option<&(String, super::bashp::Analysis)>,
+    ) -> bool {
+        crate::voice::is_outbound_tool(name)
+            || crate::voice::is_mcp_tool(&self.mcp_catalog.read(), name)
+            || exec.is_some_and(|(_, analysis)| {
+                name == "bash" && !super::bashp::all_readonly(analysis)
+            })
     }
 
     /// The ask-class verdict with the session posture applied: a deny

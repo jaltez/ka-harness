@@ -141,7 +141,7 @@ fn valid_model_selector(raw: &str) -> bool {
 fn option_kind(label: &str) -> &'static str {
     let lower = label.trim().to_ascii_lowercase();
     let says = |words: &[&str]| words.iter().any(|w| lower.contains(w));
-    if says(&["always", "for session"]) {
+    if says(&["always", "for session", "session"]) {
         "allow_always"
     } else if says(&[
         "deny", "reject", "stop", "cancel", "abort", "block", "never",
@@ -1604,7 +1604,10 @@ mod tests {
             .iter()
             .map(|o| o["kind"].as_str().unwrap())
             .collect();
-        assert_eq!(kinds, ["allow_once", "allow_always", "reject_once"]);
+        assert_eq!(
+            kinds,
+            ["allow_once", "allow_always", "allow_always", "reject_once"]
+        );
         json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"selected","optionId":"0"}}})
     }
 

@@ -864,7 +864,8 @@ async fn ask_mode_write_asks_and_deny_blocks() {
                 serde_json::json!({"path": "guarded.txt", "content": "x"}),
             )]),
         );
-    let events = run_turn(&mut voice, "make a file", Some(2)).await;
+    // deny = the last option of the allow / always / session / deny ask
+    let events = run_turn(&mut voice, "make a file", Some(3)).await;
     let asks = asks_of(&events);
     assert_eq!(asks.len(), 1, "ask-mode write must ask once: {events:?}");
     assert!(asks[0].text.contains("modify files"), "{}", asks[0].text);
@@ -2698,7 +2699,7 @@ async fn ext01_permission_hooks_bracket_ask_and_deny() {
             expires_after_model: None,
         },
     ]);
-    let events = run_turn(&mut voice, "write it", Some(2)).await;
+    let events = run_turn(&mut voice, "write it", Some(3)).await;
     assert!(
         asks_of(&events).iter().any(|q| q.text.contains("write")),
         "the ask still poses (advisory hook): {events:?}"

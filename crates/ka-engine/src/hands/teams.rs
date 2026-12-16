@@ -177,6 +177,9 @@ struct TeamInner {
     events: mpsc::Sender<ka_protocol::Event>,
     stem: String,
     speakers: Option<MemberSpeakers>,
+    /// The parent's egress taint, shared with every member once the
+    /// engine hands it over ([`TeamTable::with_egress_taint`]).
+    egress_taint: parking_lot::RwLock<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 /// The parent-owned team table: spawn, drive, read, dismiss. Cloned
@@ -189,6 +192,13 @@ pub struct TeamTable {
 }
 
 impl TeamTable {
+    /// Share the parent session's egress taint: a member spawned
+    /// afterwards inherits it, and anything a member reads that is
+    /// sensitive taints the parent.
+    pub fn with_egress_taint(&self, slot: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        *self.inner.egress_taint.write() = Some(slot);
+    }
+
     /// New table for one parent session. `strand` is the parent's own
     /// strand (the member-name stem's source); `member_template` is the
     /// parent config captured before the engine consumed it.
@@ -214,6 +224,7 @@ impl TeamTable {
                 events,
                 stem: parent_stem(strand),
                 speakers,
+                egress_taint: parking_lot::RwLock::new(None),
             }),
         }
     }
@@ -279,6 +290,7 @@ impl TeamTable {
             self.inner.catalog.clone(),
             speaker,
             session_env.clone(),
+            self.inner.egress_taint.read().clone(),
         );
         // order matters: the strand name lands first (the member is
         // idle during bootstrap), the opening prompt second. Both

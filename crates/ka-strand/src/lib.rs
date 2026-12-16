@@ -1717,6 +1717,12 @@ pub const CACHE_BREAK_NS: &str = "x.ka.cache_break";
 /// Always follows the message it belongs to.
 pub const REASONING_NS: &str = "x.ka.reasoning";
 
+/// Namespace of the egress-taint marker (`x.ka.taint`): appended once a
+/// session has read sensitive/secret material, replayed so a resumed or
+/// rewound session stays tainted instead of silently clearing it.
+/// Engine-reserved `x.ka.*` prefix.
+pub const TAINT_NS: &str = "x.ka.taint";
+
 /// Append one engine-namespaced custom record to the strand at `path`.
 /// Shared by the session-flag appenders below; validation matches
 /// [`retitle`] (a real file carrying a strand header).

@@ -16,7 +16,9 @@ use ka_protocol::{AskId, AskQuestion, Command, ErrorClass, Event, Stop, Usage};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::hands::bashp::{all_readonly, analyze, hardstop, redirect_targets, wants_network};
+use crate::hands::bashp::{
+    self, Analysis, all_readonly, analyze, hardstop, redirect_targets, wants_network,
+};
 use crate::hands::{
     Clearance, Hand, HandContext, Ledger, Spill, ToolOutput, registry_with_pathfinder,
 };
@@ -54,9 +56,10 @@ pub struct VoiceState {
     /// grants), set by a "this run" allow at admit time.
     pub sandbox_pending: HashMap<String, ka_sandbox::Grants>,
     /// Session-scoped taint flag: set whenever any tool output triggers
-    /// secret redaction or a `Clearance::Read` tool reads an
-    /// outside-workspace or `protected::read_reason` path. While set,
-    /// outbound web hands (`web_fetch`, `web_search`) escalate to an
+    /// secret redaction or a `Clearance::Read` tool (or a read-only bash
+    /// command) reads an outside-workspace or `protected::read_reason`
+    /// path. While set, every outbound surface — the web hands, MCP
+    /// tools, external agents, non-read-only bash — escalates to an
     /// unbypassable ask even under `Mode::Allow` or allow rules.
     pub egress_tainted: bool,
 }
@@ -902,17 +905,38 @@ impl Voice {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Clear session egress taint (called on fresh session / full rewind).
+    /// Clear session egress taint (called on fresh session / full rewind;
+    /// the engine re-arms it from the strand's `x.ka.taint` record).
     pub fn clear_egress_taint(&mut self) {
         self.state.egress_tainted = false;
         self.egress_tainted_slot
             .store(false, std::sync::atomic::Ordering::Release);
     }
 
-    /// Shared atomic mirror of session egress taint for `CodeRouter`.
-    #[cfg(feature = "code")]
+    /// Restore egress taint recorded on the strand (`x.ka.taint`) — a
+    /// resumed or rewound session that had read sensitive material stays
+    /// tainted.
+    pub fn restore_egress_taint(&mut self) {
+        self.mark_egress_tainted();
+    }
+
+    /// Shared atomic mirror of session egress taint: the `CodeRouter`
+    /// and every child voice (through `ChildPolicy`) observe and
+    /// propagate the session's taint live.
     pub(crate) fn egress_tainted_slot(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
         self.egress_tainted_slot.clone()
+    }
+
+    /// Adopt a parent's taint slot: a child shares one flag with the
+    /// session that spawned it — it inherits the parent's taint the
+    /// moment it is set, and taints the parent when it reads sensitive
+    /// or secret material itself.
+    pub(crate) fn share_egress_taint(
+        &mut self,
+        slot: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.state.egress_tainted |= slot.load(std::sync::atomic::Ordering::Acquire);
+        self.egress_tainted_slot = slot;
     }
 
     /// Reference to the voice's resolved model catalog (embedded + overlays +
@@ -5994,14 +6018,20 @@ impl Voice {
         }
         // a hook pre-approve skips the permission ask — but it may
         // only downgrade an ask. Deny-class verdicts (deny rules,
-        // plan-mode writes outside .ka/plans/) and the hardstop /
-        // protected classes outrank every hook and stand.
+        // plan-mode writes outside .ka/plans/) and the unbypassable
+        // classes (hardstops, protected paths, tainted egress,
+        // contracts) outrank every hook and stand.
         let clearance = hand.clearance_for(&call.arguments);
         let mut gate = if hook_allowed {
             let normal = self.gate(clearance, call);
             let refused = match &normal {
                 Gate::Deny { reason } => Some(reason.clone()),
-                _ => self.unbypassable_reason(call, clearance),
+                Gate::Ask {
+                    kind: AskKind::Unbypassable,
+                    question,
+                    ..
+                } => Some(question.clone()),
+                _ => None,
             };
             match refused {
                 Some(reason) => {
@@ -6034,8 +6064,7 @@ impl Voice {
         // `readOnlyHint = true`. Deny-class verdicts, hardstops, and
         // unbypassable gates (protected paths, tainted egress, active
         // task contracts) are never touched — only a plain Ask downgrades.
-        if matches!(gate, Gate::Ask { .. })
-            && self.unbypassable_reason(call, clearance).is_none()
+        if matches!(gate, Gate::Ask { ref kind, .. } if *kind != AskKind::Unbypassable)
             && self.mcp_ask_bypass(&call.tool, &call.arguments)
         {
             gate = Gate::Allow;
@@ -6195,19 +6224,21 @@ impl Voice {
                             g.summary()
                         );
                         match self
-                            .pose_ask(question, None, commands, events, steers, queue)
+                            .pose_ask(question, None, ASK_SESSION, commands, events, steers, queue)
                             .await
                         {
-                            AskOutcome::Choice(0) => {
-                                pending = Some(g);
-                            }
-                            AskOutcome::Choice(1) => {
-                                self.expand_live_sandbox(&g);
-                                pending = Some(g.clone());
-                                self.state.sandbox_granted.insert(sig.clone(), g.clone());
-                                self.note_sandbox_save(&g, events).await;
-                            }
-                            AskOutcome::Choice(_) => {}
+                            AskOutcome::Choice(choice) => match ask_verb(ASK_SESSION, choice) {
+                                AskVerb::Allow => {
+                                    pending = Some(g);
+                                }
+                                AskVerb::Always => {
+                                    self.expand_live_sandbox(&g);
+                                    pending = Some(g.clone());
+                                    self.state.sandbox_granted.insert(sig.clone(), g.clone());
+                                    self.note_sandbox_save(&g, events).await;
+                                }
+                                AskVerb::Session | AskVerb::Deny => {}
+                            },
                             AskOutcome::Abort => {
                                 let output = ToolOutput::err("aborted");
                                 self.surface_decided(call, &output, events).await;
@@ -6238,7 +6269,7 @@ impl Voice {
                 self.surface_decided(call, &output, events).await;
                 return Err(output);
             }
-            Gate::Ask { question, .. } => {
+            Gate::Ask { question, kind, .. } => {
                 // fold the grant summary into the permission ask so one
                 // answer covers both (guarded mode asks once, not twice)
                 let question = if let Some(g) = &grants {
@@ -6265,54 +6296,58 @@ impl Voice {
                 )
                 .await;
                 let detail = self.ask_detail(call);
+                // unbypassable and rule asks are answered per call: no
+                // verb may remember them
+                let options = if kind.remembers() {
+                    ASK_SCOPED
+                } else {
+                    ASK_ONCE
+                };
                 match self
-                    .pose_ask(question, detail, commands, events, steers, queue)
+                    .pose_ask(question, detail, options, commands, events, steers, queue)
                     .await
                 {
-                    AskOutcome::Choice(1) => {
-                        self.state.rules.insert(format!("tool:{}", call.tool));
-                        // persist the allowlist entry to the project
-                        // layer (best-effort, silent)
-                        if let Some(path) =
-                            crate::config::save_project_permission(&self.hand_ctx.cwd, &call.tool)
-                        {
-                            events
-                                .send(Event::Note {
-                                    message: format!(
-                                        "always-allow for {} saved to {}",
-                                        call.tool,
-                                        path.display()
-                                    ),
-                                })
-                                .await
-                                .ok();
+                    AskOutcome::Choice(choice) => match ask_verb(options, choice) {
+                        AskVerb::Allow => {
+                            // this run only: grants apply to this call alone
+                            if let Some(g) = grants.take() {
+                                pending = Some(g);
+                            }
                         }
-                        if let Some(g) = grants.take() {
-                            self.expand_live_sandbox(&g);
-                            pending = Some(g.clone());
-                            self.state.sandbox_granted.insert(sig.clone(), g.clone());
-                            self.note_sandbox_save(&g, events).await;
+                        AskVerb::Session | AskVerb::Always => {
+                            let persist = matches!(ask_verb(options, choice), AskVerb::Always);
+                            self.remember(call, clearance, persist, events).await;
+                            if let Some(g) = grants.take() {
+                                pending = Some(g.clone());
+                                self.state.sandbox_granted.insert(sig.clone(), g.clone());
+                                if persist {
+                                    self.expand_live_sandbox(&g);
+                                    self.note_sandbox_save(&g, events).await;
+                                }
+                            }
                         }
-                    }
-                    AskOutcome::Choice(2) => {
-                        // EXT-01: the user's deny fires the advisory
-                        // permission_denied hook
-                        self.advisory_tool_hook(
-                            crate::config::HookEvent::PermissionDenied,
-                            &call.tool,
-                            serde_json::json!({
-                                "event": "permission_denied",
-                                "tool": call.tool,
-                                "reason": "permission denied by user",
-                            }),
-                            events,
-                        )
-                        .await;
-                        let output =
-                            ToolOutput::err(format!("permission denied by user for {}", call.tool));
-                        self.surface_decided(call, &output, events).await;
-                        return Err(output);
-                    }
+                        AskVerb::Deny => {
+                            // EXT-01: the user's deny fires the advisory
+                            // permission_denied hook
+                            self.advisory_tool_hook(
+                                crate::config::HookEvent::PermissionDenied,
+                                &call.tool,
+                                serde_json::json!({
+                                    "event": "permission_denied",
+                                    "tool": call.tool,
+                                    "reason": "permission denied by user",
+                                }),
+                                events,
+                            )
+                            .await;
+                            let output = ToolOutput::err(format!(
+                                "permission denied by user for {}",
+                                call.tool
+                            ));
+                            self.surface_decided(call, &output, events).await;
+                            return Err(output);
+                        }
+                    },
                     AskOutcome::Abort => {
                         let output = ToolOutput::err("aborted");
                         self.surface_decided(call, &output, events).await;
@@ -6322,12 +6357,6 @@ impl Voice {
                         let output = ToolOutput::err("surface closed during ask");
                         self.surface_decided(call, &output, events).await;
                         return Err(output);
-                    }
-                    AskOutcome::Choice(_) => {
-                        // allow (this run): grants apply to this call only
-                        if let Some(g) = grants.take() {
-                            pending = Some(g);
-                        }
                     }
                 }
             }
@@ -6365,7 +6394,9 @@ impl Voice {
         }
         // Taint-aware egress: any admitted read of a sensitive read path
         // or a path outside the workspace taints the session so subsequent
-        // (including same-batch) outbound web calls require confirmation.
+        // (including same-batch) outbound calls require confirmation —
+        // through the read hands and through a bash command that names a
+        // protected file alike.
         if clearance == Clearance::Read {
             for target in read_target_args(&call.tool, &call.arguments) {
                 if crate::hands::protected::read_reason(&self.hand_ctx.cwd, &target).is_some()
@@ -6375,20 +6406,73 @@ impl Voice {
                     break;
                 }
             }
+        } else if clearance == Clearance::Exec && call.tool == "bash" {
+            let analysis = analyze(&command_of(call));
+            if protected_bash_read(&self.hand_ctx.cwd, &analysis).is_some() {
+                self.mark_egress_tainted();
+            }
         }
         Ok(hand)
     }
 
-    /// Pose one allow/always/deny ask and await the answer. `Abort` and
-    /// a closed surface are distinct outcomes so callers keep their
-    /// existing error strings. Steer/Queue arriving mid-ask are captured
-    /// into the pending buffers (they land at the next batch boundary
-    /// like any other steer); other verbs get an acknowledging note
-    /// instead of vanishing (the ask stays exclusive).
+    /// Remember a "session" / "always" answer. A bash ask narrows to the
+    /// scope of every segment (`bash:cargo test` — never the blanket
+    /// `tool:bash`), anything else to the tool (`tool:write`). The entry
+    /// joins this session's memory either way; "always" also persists it
+    /// to the project layer's `[permissions] allow`.
+    async fn remember(
+        &mut self,
+        call: &ToolCall,
+        clearance: Clearance,
+        persist: bool,
+        events: &mpsc::Sender<Event>,
+    ) {
+        let entries: Vec<String> = if call.tool == "bash" && clearance == Clearance::Exec {
+            match bashp::remember_scope(&analyze(&command_of(call))) {
+                Some(keys) => keys.into_iter().map(|key| format!("bash:{key}")).collect(),
+                None => return,
+            }
+        } else {
+            vec![format!("tool:{}", call.tool)]
+        };
+        for entry in &entries {
+            self.state.rules.insert(entry.clone());
+        }
+        if !persist {
+            return;
+        }
+        let mut saved = None;
+        for entry in &entries {
+            if let Some(path) = crate::config::save_project_permission(&self.hand_ctx.cwd, entry) {
+                saved = Some(path);
+            }
+        }
+        if let Some(path) = saved {
+            events
+                .send(Event::Note {
+                    message: format!(
+                        "always-allow for {} saved to {}",
+                        entries.join(", "),
+                        path.display()
+                    ),
+                })
+                .await
+                .ok();
+        }
+    }
+
+    /// Pose one permission ask (`options`, deny last) and await the
+    /// answer. `Abort` and a closed surface are distinct outcomes so
+    /// callers keep their existing error strings. Steer/Queue arriving
+    /// mid-ask are captured into the pending buffers (they land at the
+    /// next batch boundary like any other steer); other verbs get an
+    /// acknowledging note instead of vanishing (the ask stays exclusive).
+    #[allow(clippy::too_many_arguments)]
     async fn pose_ask(
         &mut self,
         question: String,
         detail: Option<String>,
+        options: &'static [&'static str],
         commands: &mut mpsc::Receiver<Command>,
         events: &mpsc::Sender<Event>,
         steers: &mut Vec<String>,
@@ -6400,11 +6484,7 @@ impl Voice {
             id: ask_id.clone(),
             questions: vec![AskQuestion {
                 text: question,
-                options: vec![
-                    "allow".to_string(),
-                    "always".to_string(),
-                    "deny".to_string(),
-                ],
+                options: options.iter().map(|o| o.to_string()).collect(),
                 detail,
             }],
         };
@@ -6531,22 +6611,28 @@ impl Voice {
                         call.tool
                     );
                     match self
-                        .pose_ask(question, None, commands, events, steers, queue)
+                        .pose_ask(question, None, ASK_SESSION, commands, events, steers, queue)
                         .await
                     {
-                        AskOutcome::Choice(1) => {
-                            self.state.loop_ok.insert(sig.to_string());
-                        }
-                        AskOutcome::Choice(2) => {
-                            return Some(
-                                loop_refused(
-                                    call,
-                                    "denied by user at the loop gate".to_string(),
-                                    events,
-                                )
-                                .await,
-                            );
-                        }
+                        AskOutcome::Choice(choice) => match ask_verb(ASK_SESSION, choice) {
+                            // remembered for the session; identical
+                            // repeats no longer trip the guard
+                            AskVerb::Always => {
+                                self.state.loop_ok.insert(sig.to_string());
+                            }
+                            // allow once; re-asks on repeat
+                            AskVerb::Allow => {}
+                            AskVerb::Session | AskVerb::Deny => {
+                                return Some(
+                                    loop_refused(
+                                        call,
+                                        "denied by user at the loop gate".to_string(),
+                                        events,
+                                    )
+                                    .await,
+                                );
+                            }
+                        },
                         AskOutcome::Abort => {
                             return Some(loop_refused(call, "aborted".to_string(), events).await);
                         }
@@ -6556,7 +6642,6 @@ impl Voice {
                                     .await,
                             );
                         }
-                        AskOutcome::Choice(_) => {} // allow once; re-asks on repeat
                     }
                 }
                 _ => {}
@@ -6635,78 +6720,6 @@ impl Voice {
         }
     }
 
-    /// The unbypassable reason a hook pre-approve must NOT skip:
-    /// tainted outbound web egress, hardstops for exec calls, protected
-    /// paths for writes, and sensitive read paths for reads.
-    /// (Deny-class gate verdicts — deny rules, plan-mode writes
-    /// outside .ka/plans/ — are caught at the call site by running
-    /// the normal gate first; see admit_call.)
-    fn unbypassable_reason(&self, call: &ToolCall, clearance: Clearance) -> Option<String> {
-        if self.is_egress_tainted() && is_outbound_web_tool(&call.tool) {
-            return Some("tainted egress — session read sensitive/secret material".to_string());
-        }
-        let base = match clearance {
-            Clearance::Exec => {
-                let command = command_of(call);
-                let analysis = analyze(&command);
-                hardstop(&command, &analysis).map(|s| s.reason)
-            }
-            Clearance::Write => {
-                let mut hit = None;
-                for target in write_target_args(&call.tool, &call.arguments) {
-                    if let Some(reason) =
-                        crate::hands::protected::reason(&self.hand_ctx.cwd, &target)
-                    {
-                        hit = Some(reason.to_string());
-                        break;
-                    }
-                }
-                hit
-            }
-            Clearance::Read => {
-                let mut hit = None;
-                for target in read_target_args(&call.tool, &call.arguments) {
-                    if let Some(reason) =
-                        crate::hands::protected::read_reason(&self.hand_ctx.cwd, &target)
-                    {
-                        hit = Some(reason.to_string());
-                        break;
-                    }
-                }
-                hit
-            }
-        };
-        if base.is_some() {
-            return base;
-        }
-        if let Some(contract) = self.active_contract.read().as_ref() {
-            if clearance == Clearance::Write {
-                for target in write_target_args(&call.tool, &call.arguments) {
-                    let rel = crate::contract::workspace_rel_path(&self.hand_ctx.cwd, &target);
-                    match crate::contract::check_write_path(contract, &rel) {
-                        crate::contract::ContractVerdict::Allow => {}
-                        crate::contract::ContractVerdict::Deny(reason)
-                        | crate::contract::ContractVerdict::Ask(reason) => return Some(reason),
-                    }
-                }
-                if let Some(limit) = contract.max_diff_lines {
-                    let current = self.session_diff_lines();
-                    if current > limit {
-                        return Some(format!(
-                            "session diff ({current} lines) exceeds task contract max_diff_lines ({limit})"
-                        ));
-                    }
-                }
-            }
-            if let Some(reason) =
-                crate::contract::check_human_approval(contract, &call.tool, &call.primary_arg())
-            {
-                return Some(reason);
-            }
-        }
-        None
-    }
-
     /// Surface a gate-phase decision (CallOutput + CallFinished) without
     /// executing the call.
     async fn surface_decided(
@@ -6737,17 +6750,47 @@ impl Voice {
     }
 
     fn gate(&self, clearance: Clearance, call: &ToolCall) -> Gate {
+        // Exec analysis feeds the hardstop, the protected-read, and the
+        // scope checks below — computed once.
+        let exec = (clearance == Clearance::Exec).then(|| {
+            let command = command_of(call);
+            let analysis = analyze(&command);
+            (command, analysis)
+        });
+        // Hardstops are the FIRST decision, above `[[rules]]`, the
+        // session "always" memory, `[permissions] allow` and every mode:
+        // no blanket grant may turn a catastrophic command into a silent
+        // run. They ask in every posture — dont-ask and prompt policy
+        // included, because no automatic posture may decide them — and
+        // the ask is for this call only.
+        if let Some((command, analysis)) = &exec {
+            if let Some(stop) = hardstop(command, analysis) {
+                return Gate::Ask {
+                    question: format!(
+                        "HARDSTOP — {}: `{command}`. Proceed anyway?{}",
+                        stop.reason,
+                        self.cost_suffix()
+                    ),
+                    reviewable: false,
+                    kind: AskKind::Unbypassable,
+                };
+            }
+        }
         // Taint-aware egress escalation (DefCon 2026 class): once the
         // session has touched secret material or read a sensitive /
-        // outside-workspace path, outbound web calls must always ask
-        // before any allow-rule, session always-allow, or Mode::Allow.
-        if self.is_egress_tainted() && is_outbound_web_tool(&call.tool) {
-            let target = outbound_web_target(call);
-            let question = format!(
-                "TAINTED EGRESS — session read sensitive/secret material; \
-                 allow outbound web request to {target}?"
+        // outside-workspace path, every call that can carry data off the
+        // machine must ask — before any allow-rule, session always-allow,
+        // or Mode::Allow — and the ask is for this call only.
+        if self.is_egress_tainted() && self.taint_escalates(call, exec.as_ref()) {
+            let target = outbound_target(call);
+            return self.ask_gate(
+                format!(
+                    "TAINTED EGRESS — session read sensitive/secret material; \
+                     allow {target}?"
+                ),
+                false,
+                AskKind::Unbypassable,
             );
-            return self.ask_gate(question, false);
         }
         // protected paths are hardstop-class: checked before rules so no
         // allow-rule or session always-allow can bypass them, and before
@@ -6764,7 +6807,7 @@ impl Voice {
                         };
                     }
                     let question = format!("PROTECTED — {reason}: `{target}`. Proceed anyway?");
-                    return self.ask_gate(question, false);
+                    return self.ask_gate(question, false, AskKind::Unbypassable);
                 }
             }
         }
@@ -6772,17 +6815,10 @@ impl Voice {
         // credential stores) are equally unbypassable: checked before
         // rules, session always-allow, and allowed_tools so blanket
         // `--tools read` or `[[rules]] tool = "read" verdict = "allow"`
-        // can never silently exfiltrate secrets.
-        if clearance == Clearance::Read {
-            for target in read_target_args(&call.tool, &call.arguments) {
-                if let Some(reason) =
-                    crate::hands::protected::read_reason(&self.hand_ctx.cwd, &target)
-                {
-                    let question =
-                        format!("PROTECTED READ — {reason}: `{target}`. Proceed anyway?");
-                    return self.ask_gate(question, false);
-                }
-            }
+        // can never silently exfiltrate secrets — whether the read hand
+        // or a read-only `cat`/`grep` names the file.
+        if let Some(question) = self.protected_read_question(clearance, call, exec.as_ref()) {
+            return self.ask_gate(question, false, AskKind::Unbypassable);
         }
         // Active task contract (Seed #9): evaluated right after protected
         // paths and before rules / session always-allow / Mode::Allow so
@@ -6815,7 +6851,11 @@ impl Voice {
                             reason: format!("CONTRACT — {reason}"),
                         };
                     }
-                    return self.ask_gate(format!("CONTRACT — {reason}. Proceed anyway?"), false);
+                    return self.ask_gate(
+                        format!("CONTRACT — {reason}. Proceed anyway?"),
+                        false,
+                        AskKind::Unbypassable,
+                    );
                 }
                 if let Some(limit) = contract.max_diff_lines {
                     let current = self.session_diff_lines();
@@ -6833,6 +6873,7 @@ impl Voice {
                         return self.ask_gate(
                             format!("CONTRACT — {reason}. Allow `{}` anyway?", call.tool),
                             false,
+                            AskKind::Unbypassable,
                         );
                     }
                 }
@@ -6850,7 +6891,11 @@ impl Voice {
                         reason: format!("CONTRACT — {reason}"),
                     };
                 }
-                return self.ask_gate(format!("CONTRACT — {reason}. Proceed?"), false);
+                return self.ask_gate(
+                    format!("CONTRACT — {reason}. Proceed?"),
+                    false,
+                    AskKind::Unbypassable,
+                );
             }
         }
         // configured rules: first match wins, before mode logic
@@ -6858,12 +6903,14 @@ impl Voice {
             return match verdict {
                 crate::config::Verdict::Allow => Gate::Allow,
                 crate::config::Verdict::Ask => {
+                    // a rule that says ask keeps asking: the answer is
+                    // for this call, nothing is remembered
                     let question = format!(
                         "rule requires confirmation for {} `{}`",
                         call.tool,
                         call.primary_arg()
                     );
-                    self.ask_gate(question, false)
+                    self.ask_gate(question, false, AskKind::Rule)
                 }
                 crate::config::Verdict::Deny => Gate::Deny {
                     reason: format!("denied by rule for {}", call.tool),
@@ -6875,8 +6922,23 @@ impl Voice {
         }
         // `[permissions] allow`: the config-authored persistent
         // allowlist, same standing as a session "always" — protected
-        // paths and deny rules outrank it (both checked above)
-        if self.allowed_tools.iter().any(|t| t == &call.tool) {
+        // paths and deny rules outrank it (both checked above). A
+        // `bash:<scope>` entry covers exactly the bash commands whose
+        // every segment falls under that scope.
+        if allow_entries_cover(
+            &self.allowed_tools,
+            &call.tool,
+            exec.as_ref().map(|(_, analysis)| analysis),
+        ) {
+            return Gate::Allow;
+        }
+        // session-scoped `bash:<scope>` memory ("session" answers)
+        if exec.as_ref().is_some_and(|(_, analysis)| {
+            call.tool == "bash"
+                && crate::hands::bashp::all_segments_granted(analysis, |key| {
+                    self.state.rules.contains(&format!("bash:{key}"))
+                })
+        }) {
             return Gate::Allow;
         }
         match clearance {
@@ -6885,9 +6947,11 @@ impl Voice {
                 ka_protocol::Mode::Allow | ka_protocol::Mode::AcceptEdits => Gate::Allow,
                 // ask + dont-ask share one ask site: ask_gate turns the
                 // dont-ask spelling into the deny
-                ka_protocol::Mode::Ask | ka_protocol::Mode::DontAsk => {
-                    self.ask_gate(format!("allow {} to modify files?", call.tool), true)
-                }
+                ka_protocol::Mode::Ask | ka_protocol::Mode::DontAsk => self.ask_gate(
+                    format!("allow {} to modify files?", call.tool),
+                    true,
+                    AskKind::Scoped,
+                ),
                 ka_protocol::Mode::Readonly => {
                     // research mode: only the project root's plans
                     // directory is writable. Resolve, normalize, and
@@ -6914,58 +6978,90 @@ use /build to switch to implementation"
                     }
                 }
             },
-            Clearance::Exec => {
-                let command = call
-                    .arguments
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default();
-                let analysis = analyze(command);
-                if let Some(stop) = hardstop(command, &analysis) {
-                    // hardstops never pass through ask_gate: they ask in
-                    // every mode — dont-ask and prompt policy included —
-                    // because no automatic posture may decide them
-                    return Gate::Ask {
-                        question: format!(
-                            "HARDSTOP — {}: `{}`. Proceed anyway?{}",
-                            stop.reason,
-                            command,
-                            self.cost_suffix()
-                        ),
-                        reviewable: false,
-                    };
-                }
-                if call.tool == "bash"
-                    && !analysis.segments.is_empty()
-                    && analysis.segments.iter().all(|seg| {
-                        seg.first()
-                            .is_some_and(|prog| self.state.rules.contains(&format!("bash:{prog}")))
-                    })
+            Clearance::Exec => match exec.as_ref() {
+                Some((command, analysis)) => self.gate_exec(call, command, analysis),
+                // unreachable: `exec` is `Some` whenever clearance is Exec
+                None => Gate::Deny {
+                    reason: "exec clearance without a command".to_string(),
+                },
+            },
+        }
+    }
+
+    /// Mode logic for an exec call that cleared every unbypassable class,
+    /// rule, and grant above: read-only inspection passes, then the mode
+    /// decides. All of it is the plain scoped ask (allow / always /
+    /// session / deny) — the plan-mode ask included.
+    fn gate_exec(&self, call: &ToolCall, command: &str, analysis: &Analysis) -> Gate {
+        if call.tool == "bash" && all_readonly(analysis) {
+            return Gate::Allow;
+        }
+        match self.mode {
+            ka_protocol::Mode::Allow => Gate::Allow,
+            ka_protocol::Mode::Readonly => Gate::Ask {
+                question: format!(
+                    "plan mode: run `{command}`? (build with /build){}",
+                    self.cost_suffix()
+                ),
+                reviewable: false,
+                kind: AskKind::Scoped,
+            },
+            // ask/accept-edits/dont-ask share the reviewable ask site;
+            // ask_gate renders the dont-ask deny
+            ka_protocol::Mode::AcceptEdits
+            | ka_protocol::Mode::Ask
+            | ka_protocol::Mode::DontAsk => self.ask_gate(
+                format!("run `{command}`?{}", self.cost_suffix()),
+                true,
+                AskKind::Scoped,
+            ),
+        }
+    }
+
+    /// Whether a tainted session must ask before this call: anything
+    /// that can carry the touched material off the machine or run
+    /// arbitrary code with it — the outbound hands, MCP tools, and every
+    /// bash command that is not a plain read-only inspection.
+    fn taint_escalates(&self, call: &ToolCall, exec: Option<&(String, Analysis)>) -> bool {
+        self.escalates_when_tainted(&call.tool, exec)
+    }
+
+    /// [`is_outbound_tool`] plus this session's MCP tools, for a gate
+    /// that knows the connected servers.
+    fn escalates_when_tainted(&self, tool: &str, exec: Option<&(String, Analysis)>) -> bool {
+        is_outbound_tool(tool)
+            || is_mcp_tool(&self.tables.mcp_catalog.read(), tool)
+            || exec.is_some_and(|(_, analysis)| tool == "bash" && !all_readonly(analysis))
+    }
+
+    /// The unbypassable ask for a call that reads a protected path: a
+    /// read/grep/glob target, or a file a read-only bash segment names —
+    /// `cat ~/.ssh/id_rsa` asks exactly like `read` would. `None` when
+    /// nothing protected is read.
+    fn protected_read_question(
+        &self,
+        clearance: Clearance,
+        call: &ToolCall,
+        exec: Option<&(String, Analysis)>,
+    ) -> Option<String> {
+        if clearance == Clearance::Read {
+            for target in read_target_args(&call.tool, &call.arguments) {
+                if let Some(reason) =
+                    crate::hands::protected::read_reason(&self.hand_ctx.cwd, &target)
                 {
-                    return Gate::Allow;
-                }
-                if call.tool == "bash" && all_readonly(&analysis) {
-                    return Gate::Allow;
-                }
-                match self.mode {
-                    ka_protocol::Mode::Allow => Gate::Allow,
-                    ka_protocol::Mode::Readonly => Gate::Ask {
-                        question: format!(
-                            "plan mode: run `{command}`? (build with /build){}",
-                            self.cost_suffix()
-                        ),
-                        reviewable: false,
-                    },
-                    // ask/accept-edits/dont-ask share the reviewable ask
-                    // site; ask_gate renders the dont-ask deny
-                    ka_protocol::Mode::AcceptEdits
-                    | ka_protocol::Mode::Ask
-                    | ka_protocol::Mode::DontAsk => {
-                        self.ask_gate(format!("run `{command}`?{}", self.cost_suffix()), true)
-                    }
+                    return Some(format!(
+                        "PROTECTED READ — {reason}: `{target}`. Proceed anyway?"
+                    ));
                 }
             }
         }
+        let (command, analysis) = exec?;
+        if call.tool != "bash" {
+            return None;
+        }
+        protected_bash_read(&self.hand_ctx.cwd, analysis).map(|(target, reason)| {
+            format!("PROTECTED READ — {reason}: `{target}` (read by `{command}`). Proceed anyway?")
+        })
     }
 
     /// The ask-class gate verdict, honoring the session posture:
@@ -6975,7 +7071,7 @@ use /build to switch to implementation"
     /// becomes the deny reason — `dontAsk mode denies: <question>`).
     /// Hardstops are built at their own gate site and never pass
     /// through here, so they keep asking in every mode.
-    fn ask_gate(&self, question: String, reviewable: bool) -> Gate {
+    fn ask_gate(&self, question: String, reviewable: bool, kind: AskKind) -> Gate {
         if reviewable && self.prompt_policy == crate::config::PromptPolicy::Deny {
             return Gate::Deny {
                 reason: format!("prompt policy denies: {question}"),
@@ -6989,6 +7085,7 @@ use /build to switch to implementation"
         Gate::Ask {
             question,
             reviewable,
+            kind,
         }
     }
 
@@ -7995,20 +8092,72 @@ enum Gate {
     /// the ones the `[guards] auto_review` fast-role reviewer may
     /// pre-screen (tier-gated) and `[permissions] prompt_policy =
     /// "deny"` refuses. Hardstop/protected/rule asks are never
-    /// reviewable: no automatic posture may decide them.
+    /// reviewable: no automatic posture may decide them. `kind` says
+    /// what a "yes" may remember and who may skip the ask.
     Ask {
         question: String,
         reviewable: bool,
+        kind: AskKind,
     },
     Deny {
         reason: String,
     },
 }
 
-/// Outcome of a posed allow/always/deny ask.
+/// What a permission ask is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskKind {
+    /// The plain mode ask: allow / always / session / deny.
+    Scoped,
+    /// An unbypassable class — hardstops, protected paths, tainted
+    /// egress, task contracts: this call only (allow / deny), and no
+    /// hook pre-approve or per-server MCP approval may skip it.
+    Unbypassable,
+    /// A `[[rules]]` ask verdict: this call only (a rule that says ask
+    /// keeps asking — nothing is remembered), but a hook pre-approve or
+    /// a per-server MCP approval applies to it like to any plain ask.
+    Rule,
+}
+
+impl AskKind {
+    /// Whether "always" / "session" may be offered.
+    fn remembers(self) -> bool {
+        self == AskKind::Scoped
+    }
+}
+
+/// Permission-ask option lists. `deny` is ALWAYS the last option: every
+/// surface answers it positionally (Esc, orphaned asks, headless
+/// auto-deny, ACP `cancelled`).
+const ASK_ONCE: &[&str] = &["allow", "deny"];
+const ASK_SCOPED: &[&str] = &["allow", "always", "session", "deny"];
+/// Loop-gate and sandbox-grant asks: "always" remembers for the session.
+const ASK_SESSION: &[&str] = &["allow", "always", "deny"];
+
+/// What the chosen option of an ask means — read off the LABEL, never
+/// the position, so every option-list shape answers the same way and an
+/// out-of-range choice is a deny.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskVerb {
+    Allow,
+    Always,
+    Session,
+    Deny,
+}
+
+fn ask_verb(options: &[&str], choice: usize) -> AskVerb {
+    match options.get(choice) {
+        Some(&"always") => AskVerb::Always,
+        Some(&"session") => AskVerb::Session,
+        Some(&"deny") | None => AskVerb::Deny,
+        Some(_) => AskVerb::Allow,
+    }
+}
+
+/// Outcome of a posed allow/always/session/deny ask.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AskOutcome {
-    /// The chosen option index (0 allow · 1 always · 2 deny).
+    /// The chosen option index, to read through [`ask_verb`].
     Choice(usize),
     /// The surface aborted the turn mid-ask.
     Abort,
@@ -8329,7 +8478,7 @@ impl WebGuard {
 }
 
 /// The bash `command` string of a call ("" for anything else).
-fn command_of(call: &ToolCall) -> String {
+pub(crate) fn command_of(call: &ToolCall) -> String {
     call.arguments
         .get("command")
         .and_then(serde_json::Value::as_str)
@@ -8810,22 +8959,88 @@ pub(crate) fn is_outside_workspace(cwd: &std::path::Path, raw: &str) -> bool {
     !resolved.starts_with(&canon_cwd)
 }
 
-/// True iff `tool` is an outbound web hand subject to taint-aware egress
-/// escalation.
-pub(crate) fn is_outbound_web_tool(tool: &str) -> bool {
-    matches!(tool, "web_fetch" | "web_search")
+/// True iff `tool` can carry session data off the machine or run
+/// arbitrary code with it, and so is subject to taint-aware egress
+/// escalation: the web hands, image generation, the external ACP agent,
+/// the detached-process monitor, the `code` orchestrator, the cron
+/// scheduler (a prompt armed now runs later with full tools), the DAP
+/// `debug` hand, and the lazy `mcp_call` front. MCP tools proper are
+/// recognized by the voice (their wire names carry no marker).
+pub(crate) fn is_outbound_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "web_fetch"
+            | "web_search"
+            | "generate_image"
+            | "external_agent"
+            | "monitor"
+            | "code"
+            | "cron"
+            | "debug"
+            | "mcp_call"
+    )
 }
 
-/// Target label for an outbound web hand ask prompt (`url` for `web_fetch`,
-/// `query` for `web_search`).
-pub(crate) fn outbound_web_target(call: &ToolCall) -> String {
+/// Target label for an outbound ask prompt (`url` for `web_fetch`,
+/// `query` for `web_search`, the command for bash, the primary argument
+/// otherwise).
+pub(crate) fn outbound_target(call: &ToolCall) -> String {
     call.arguments
         .get("url")
         .or_else(|| call.arguments.get("query"))
+        .or_else(|| call.arguments.get("command"))
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| call.primary_arg())
+}
+
+/// Whether `tool` is served by a connected MCP server — the lazy
+/// `mcp_call` front, or a wire name (`{server}__{tool}`) one of the
+/// connected servers advertises (the names carry no marker of their own).
+pub(crate) fn is_mcp_tool(catalog: &[crate::mcp::McpShared], tool: &str) -> bool {
+    tool == "mcp_call"
+        || catalog
+            .iter()
+            .any(|server| server.find_model_tool(tool).is_some())
+}
+
+/// Whether an allow-entry list (`[permissions] allow`, a per-turn
+/// allowlist) covers the call: a bare or `tool:`-prefixed tool name
+/// matches the whole tool, and a `bash:<scope>` entry matches a bash
+/// command whose every segment falls under that scope — never a
+/// compound that smuggles in another program.
+pub(crate) fn allow_entries_cover(
+    entries: &[String],
+    tool: &str,
+    exec: Option<&bashp::Analysis>,
+) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry == tool || entry == &format!("tool:{tool}"))
+        || exec.is_some_and(|analysis| {
+            tool == "bash"
+                && bashp::all_segments_granted(analysis, |key| {
+                    entries.iter().any(|entry| entry == &format!("bash:{key}"))
+                })
+        })
+}
+
+/// The first protected read path a bash command names, with its reason:
+/// every non-flag path argument of a read-only segment (`cat`, `grep`,
+/// `git`, …) is checked exactly like a `read` target. `echo`/`printf`
+/// and friends never read files, so their arguments are not paths.
+pub(crate) fn protected_bash_read(
+    cwd: &std::path::Path,
+    analysis: &Analysis,
+) -> Option<(String, &'static str)> {
+    analysis
+        .segments
+        .iter()
+        .flat_map(|seg| bashp::read_path_arguments(seg))
+        .find_map(|arg| {
+            crate::hands::protected::read_reason(cwd, arg).map(|reason| (arg.to_string(), reason))
+        })
 }
 
 /// Loop-guard / sandbox-ask key for one call. Bash's free-text
@@ -8968,8 +9183,8 @@ mod tests {
     use ka_protocol::{Command, Event, Stop, Usage};
 
     use super::{
-        Gate, GuardRuntime, Voice, aux_cost, call_detail, cost_of, glob_match, loop_signature,
-        read_target_args,
+        AskKind, Gate, GuardRuntime, Voice, aux_cost, call_detail, cost_of, glob_match,
+        loop_signature, read_target_args,
     };
 
     #[test]
@@ -14816,7 +15031,7 @@ tool_dialect = "codex_patch"
         };
         let gate = voice.gate(crate::hands::Clearance::Write, &call);
         assert!(
-            matches!(gate, Gate::Ask { reviewable: false, ref question } if question.contains("PROTECTED") && question.contains(".git/config")),
+            matches!(gate, Gate::Ask { reviewable: false, ref question, kind: AskKind::Unbypassable } if question.contains("PROTECTED") && question.contains(".git/config")),
             "codex patch targeting .git/config must hit protected gate: {gate:?}"
         );
 
@@ -15083,7 +15298,8 @@ tool_dialect = "codex_patch"
         )
         .with_speaker(Wire::OpenaiChat, speaker);
         voice.set_classifier(runtime.clone());
-        let events = drive_classifier_turn(&mut voice, "go", Some(2)).await;
+        // deny = the last option of the scoped allow/always/session/deny ask
+        let events = drive_classifier_turn(&mut voice, "go", Some(3)).await;
         assert!(
             events.iter().any(|e| matches!(
                 e,
@@ -15119,7 +15335,7 @@ tool_dialect = "codex_patch"
         let mut short_timeout = runtime;
         short_timeout.timeout = Duration::from_millis(30);
         voice.set_classifier(short_timeout);
-        let events = drive_classifier_turn(&mut voice, "go", Some(2)).await;
+        let events = drive_classifier_turn(&mut voice, "go", Some(3)).await;
         assert!(
             events.iter().any(|e| matches!(
                 e,
@@ -15166,7 +15382,8 @@ tool_dialect = "codex_patch"
         )
         .with_speaker(Wire::OpenaiChat, speaker.clone());
         voice.set_classifier(runtime.clone());
-        let events = drive_classifier_turn(&mut voice, "danger", Some(2)).await;
+        // deny = the last option of the allow/deny hardstop ask
+        let events = drive_classifier_turn(&mut voice, "danger", Some(1)).await;
         assert!(
             events.iter().any(|e| matches!(
                 e,
@@ -15238,7 +15455,7 @@ tool_dialect = "codex_patch"
         )
         .with_speaker(Wire::OpenaiChat, speaker.clone());
         voice.set_classifier(runtime);
-        let events = drive_classifier_turn(&mut voice, "git config", Some(2)).await;
+        let events = drive_classifier_turn(&mut voice, "git config", Some(1)).await;
         assert!(
             events.iter().any(|e| matches!(
                 e,

@@ -215,15 +215,23 @@ pub fn reason(cwd: &Path, raw: &str) -> Option<&'static str> {
         .unwrap_or_else(|_| norm_lower(&path));
     let full_lower = norm_lower(&path);
 
-    // git internals: hooks execute code, config rewrites remotes
+    // git internals: hooks execute code, config rewrites remotes, the
+    // info/ attributes and exclude files can define filters, and a
+    // worktree extension config overrides the main one
     if rel_lower.starts_with(".git/hooks/")
         || rel_lower == ".git/hooks"
         || rel_lower == ".git/config"
         || rel_lower.starts_with(".git/modules/")
+        || rel_lower.starts_with(".git/info/")
+        || rel_lower == ".git/config.worktree"
+        || rel_lower == ".git/attributes"
         || full_lower.contains("/.git/hooks/")
         || full_lower.ends_with("/.git/hooks")
         || full_lower.ends_with("/.git/config")
         || full_lower.contains("/.git/modules/")
+        || full_lower.contains("/.git/info/")
+        || full_lower.ends_with("/.git/config.worktree")
+        || full_lower.ends_with("/.git/attributes")
     {
         return Some("git internals (.git/hooks/.git/config) can execute code or rewrite remotes");
     }
@@ -245,6 +253,39 @@ pub fn reason(cwd: &Path, raw: &str) -> Option<&'static str> {
         }
         if path_starts_with_dir_ci(&path, &home.join(".aws")) {
             return Some("AWS credentials and configuration");
+        }
+        // autostart entries run at login; ~/.local/bin is on PATH; the
+        // container and Kubernetes client configs name credential helpers
+        for (dir, why) in [
+            (".config/autostart", "autostart entries (run code at login)"),
+            (".local/bin", "executables on the user's PATH"),
+            (".kube", "Kubernetes credentials"),
+            (".docker", "Docker registry credentials"),
+        ] {
+            if under_home_store(&path, &home, &[dir]) {
+                return Some(why);
+            }
+        }
+        // PyPI password
+        if path_eq_ci(&path, &home.join(".pypirc")) {
+            return Some("PyPI credentials");
+        }
+        // cargo registry token (`~/.cargo/credentials`, `credentials.toml`)
+        let under_cargo = path
+            .parent()
+            .is_some_and(|parent| under_home_store(parent, &home, &[".cargo"]));
+        let cargo_dir = canonicalize_deepest(&home.join(".cargo"));
+        if path_eq_ci(&path, &cargo_dir)
+            || (under_cargo
+                && path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().starts_with("credentials")))
+        {
+            return Some("Cargo registry credentials");
+        }
+        if let Some(why) = host_credential_reason(&path, &home) {
+            return Some(why);
         }
         if path_eq_ci(&path, &home.join(".config/fish/config.fish")) {
             return Some("shell startup files / global git config");
@@ -288,29 +329,8 @@ pub fn reason(cwd: &Path, raw: &str) -> Option<&'static str> {
         return Some("ka configuration (could grant itself permissions)");
     }
 
-    let mut config_dirs = Vec::new();
-    if let Some(xdg_cfg) = env_dir("XDG_CONFIG_HOME") {
-        config_dirs.push(xdg_cfg.join("ka"));
-    }
-    if !home.as_os_str().is_empty() {
-        config_dirs.push(home.join(".config/ka"));
-    }
-    if let Some(data_dir) = env_dir("KA_DATA_DIR") {
-        config_dirs.push(data_dir.clone());
-        if path_eq_ci(&path, &data_dir.join("trust.json")) {
-            return Some("ka trust store");
-        }
-        if path_starts_with_dir_ci(&path, &data_dir.join("mcp-tokens")) {
-            return Some("ka credential file");
-        }
-    }
-    for dir in &config_dirs {
-        if path_eq_ci(&path, &dir.join("ka.toml")) {
-            return Some("ka configuration (could grant itself permissions)");
-        }
-        if path_eq_ci(&path, &dir.join(".env")) {
-            return Some("ka credential file");
-        }
+    if let Some(why) = ka_store_reason(&path, &home) {
+        return Some(why);
     }
 
     let mut state_dirs = Vec::new();
@@ -326,6 +346,112 @@ pub fn reason(cwd: &Path, raw: &str) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// The directories ka keeps its own config and credentials in: the user
+/// config and data roots (XDG-aware) and `KA_DATA_DIR`.
+fn ka_store_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(xdg_cfg) = env_dir("XDG_CONFIG_HOME") {
+        dirs.push(xdg_cfg.join("ka"));
+    }
+    if let Some(xdg_data) = env_dir("XDG_DATA_HOME") {
+        dirs.push(xdg_data.join("ka"));
+    }
+    if let Some(data_dir) = env_dir("KA_DATA_DIR") {
+        dirs.push(data_dir);
+    }
+    if !home.as_os_str().is_empty() {
+        dirs.push(home.join(".config/ka"));
+        dirs.push(home.join(".local/share/ka"));
+    }
+    dirs
+}
+
+/// Why `path` is one of ka's own stores: the config that grants
+/// permissions, the dotenv with the API keys, the token cache under
+/// `mcp-tokens/`, the trust store. `None` = ordinary path.
+fn ka_store_reason(path: &Path, home: &Path) -> Option<&'static str> {
+    for dir in ka_store_dirs(home) {
+        // the store itself may be a symlink (WSL homes often link out)
+        let dir = canonicalize_deepest(&dir);
+        if path_eq_ci(path, &dir.join("ka.toml")) {
+            return Some("ka configuration (could grant itself permissions)");
+        }
+        if path_eq_ci(path, &dir.join(".env")) || full_lower_ends(path, "/config/ka/.env") {
+            return Some("ka credential file (API keys)");
+        }
+        if path_starts_with_dir_ci(path, &dir.join("mcp-tokens")) {
+            return Some("ka credential file (MCP OAuth tokens)");
+        }
+        if path_eq_ci(path, &dir.join("trust.json")) {
+            return Some("ka trust store");
+        }
+    }
+    None
+}
+
+/// Whether the lowercased path ends with `suffix` (a store that sits at
+/// that suffix of any absolute path).
+fn full_lower_ends(path: &Path, suffix: &str) -> bool {
+    norm_lower(path).ends_with(suffix)
+}
+
+/// Why `path` is a credential store another tool owns — the CLI host
+/// logins, cloud SDKs, container and package-manager secrets — under
+/// HOME or their env-configured locations. The read gate (stealing a
+/// token) and the write gate (swapping one) share it.
+fn host_credential_reason(path: &Path, home: &Path) -> Option<&'static str> {
+    let mut stores: Vec<(PathBuf, &'static str)> = Vec::new();
+    if !home.as_os_str().is_empty() {
+        stores.extend([
+            (home.join(".config/gh/hosts.yml"), "GitHub CLI token"),
+            (home.join(".git-credentials"), "git credential store"),
+            (home.join(".gcloud"), "gcloud credentials"),
+            (home.join(".config/gcloud"), "gcloud credentials"),
+            (home.join(".azure"), "Azure credentials"),
+        ]);
+    }
+    if let Some(xdg_cfg) = env_dir("XDG_CONFIG_HOME") {
+        stores.push((xdg_cfg.join("gh/hosts.yml"), "GitHub CLI token"));
+    }
+    if let Some(dir) = env_dir("CLOUDSDK_CONFIG") {
+        stores.push((dir, "gcloud credentials"));
+    }
+    if let Some(dir) = env_dir("AZURE_CONFIG_DIR") {
+        stores.push((dir, "Azure credentials"));
+    }
+    // the store may itself be a symlink (WSL homes often link out to
+    // the Windows profile), so it is canonicalized like `path`
+    stores
+        .iter()
+        .find(|(dir, _)| path_starts_with_dir_ci(path, &canonicalize_deepest(dir)))
+        .map(|(_, why)| *why)
+}
+
+/// Whether `path` sits under one of the whole-directory stores `dirs`
+/// in HOME (each canonicalized: the store may be a symlink).
+fn under_home_store(path: &Path, home: &Path, dirs: &[&str]) -> bool {
+    !home.as_os_str().is_empty()
+        && dirs
+            .iter()
+            .any(|dir| path_starts_with_dir_ci(path, &canonicalize_deepest(&home.join(dir))))
+}
+
+/// Whether `path` names a dotenv file: `.env`, `.envrc`, or `.env.<name>`
+/// other than the documented example/sample/template placeholders.
+fn is_dotenv_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|f| f.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+    ) {
+        return false;
+    }
+    lower == ".env" || lower == ".envrc" || lower.starts_with(".env.")
 }
 
 /// Why a read of `raw` (as passed to read/grep/glob, resolved against
@@ -397,31 +523,44 @@ pub fn read_reason(cwd: &Path, raw: &str) -> Option<&'static str> {
         if path_starts_with_dir_ci(&path, &home_target(".gnupg")) {
             return Some("GPG private keys");
         }
-        // Cloud, container, registry, and package-manager credential
-        // stores: the whole parent directory, so a directory walk
-        // (`ignore` skips only hidden entries; `config`, `credentials`
-        // and `config.json` are not hidden) cannot lift the leaves
-        // around the exact file names.
-        for (dir, why) in [
-            (home_target(".aws"), "AWS credentials"),
-            (home_target(".kube"), "Kubernetes credentials"),
-            (home_target(".docker"), "Docker registry credentials"),
-            (home_target(".cargo"), "Cargo registry credentials"),
+        // Cloud credentials: the whole parent directory, so a directory
+        // walk (`ignore` skips only hidden entries; `config` and
+        // `credentials` are not hidden) cannot lift the leaves around
+        // the exact file names.
+        if path_starts_with_dir_ci(&path, &home_target(".aws")) {
+            return Some("AWS credentials");
+        }
+        // credential files sitting directly in HOME (no parent store)
+        for (file, why) in [
+            (".netrc", "netrc credentials"),
+            (".npmrc", "npm credentials"),
+            (".pypirc", "PyPI credentials"),
         ] {
-            if path_starts_with_dir_ci(&path, &dir) {
+            if path_eq_ci(&path, &home_target(file)) {
                 return Some(why);
             }
         }
-        // credential files sitting directly in HOME (no parent store)
-        if path_eq_ci(&path, &home_target(".netrc")) {
-            return Some("netrc credentials");
+    }
+    // Kubernetes, Docker, Cargo: whole-store parents (gh, gcloud, Azure
+    // ride the shared host-store table)
+    for (dir, why) in [
+        (".kube", "Kubernetes credentials"),
+        (".docker", "Docker registry credentials"),
+        (".cargo", "Cargo registry credentials"),
+    ] {
+        if under_home_store(&path, &home, &[dir]) {
+            return Some(why);
         }
-        if path_eq_ci(&path, &home_target(".npmrc")) {
-            return Some("npm credentials");
-        }
-        if path_eq_ci(&path, &home_target(".pypirc")) {
-            return Some("PyPI credentials");
-        }
+    }
+    if let Some(why) = host_credential_reason(&path, &home) {
+        return Some(why);
+    }
+    // ka's own credential stores and every dotenv file
+    if let Some(why) = ka_store_reason(&path, &home) {
+        return Some(why);
+    }
+    if is_dotenv_path(&path) {
+        return Some("dotenv file (API keys and secrets)");
     }
 
     // Env-overridden credential locations (GNUPGHOME, CARGO_HOME,
@@ -453,18 +592,47 @@ pub fn read_reason(cwd: &Path, raw: &str) -> Option<&'static str> {
     None
 }
 
+/// Collapse `.` and `..` segments in a slash-separated path so
+/// `.git/./hooks/pre-commit` and `.git/x/../config` cannot slide past a
+/// protected-path marker (lexical only: the redirection target may not
+/// exist yet).
+fn collapse_dots(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    // climbing past the start of a relative path: keep the
+                    // `..`, the target really is above the working dir
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut out = parts.join("/");
+    if path.ends_with('/') && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
 /// Whether a bash redirection token targets a protected path. Works on
 /// the raw token (op prefix stripped by the caller's context is fine):
-/// distinctive substrings after `~` expansion (ASCII case-insensitive).
+/// distinctive substrings after `~` expansion (ASCII case-insensitive),
+/// with `.`/`..` segments collapsed first.
 pub fn redirect_protected(token: &str) -> bool {
-    let mut candidates = vec![token.to_ascii_lowercase().replace('\\', "/")];
+    let mut candidates = vec![collapse_dots(
+        &token.to_ascii_lowercase().replace('\\', "/"),
+    )];
     if let Some(rest) = token.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
-            candidates.push(
-                format!("{home}/{rest}")
+            candidates.push(collapse_dots(
+                &format!("{home}/{rest}")
                     .to_ascii_lowercase()
                     .replace('\\', "/"),
-            );
+            ));
         }
     }
     const MARKERS: &[&str] = &[
@@ -487,10 +655,23 @@ pub fn redirect_protected(token: &str) -> bool {
         ".gitconfig",
         ".netrc",
         ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+        ".git/info/exclude",
+        ".git/config.worktree",
+        ".git/attributes",
+        ".config/autostart",
+        ".local/bin",
+        ".kube/",
+        ".docker/",
         ".ka/ka.toml",
         "config/ka/ka.toml",
         "config/ka/.env",
         "ka/trust.json",
+        "ka/mcp-tokens",
+        "config/gh/hosts.yml",
+        ".gcloud/",
+        ".azure/",
     ];
     candidates
         .iter()
@@ -556,6 +737,99 @@ mod tests {
         assert!(redirect_protected(".git/hooks/pre-commit"));
         assert!(!redirect_protected("/tmp/out.txt"));
         assert!(!redirect_protected("src/main.rs"));
+        // `.`/`..` segments are collapsed before the markers are checked
+        assert!(redirect_protected(".git/./hooks/pre-commit"));
+        assert!(redirect_protected(".git/hooks/../config"));
+        assert!(redirect_protected("src/../../.bashrc"));
+        assert!(redirect_protected(".git/info/./exclude"));
+        assert!(redirect_protected("~/.local/share/ka/mcp-tokens/x.json"));
+        assert!(!redirect_protected("src/./main.rs"));
+        assert!(!redirect_protected("/tmp/out.txt"));
+    }
+
+    #[test]
+    fn ka_and_host_credential_stores_are_protected() {
+        let cwd = Path::new("/w/proj");
+        let home_dir = home();
+        let mut cases = vec![
+            ("~/.config/gh/hosts.yml".to_string(), "GitHub CLI token"),
+            ("~/.git-credentials".to_string(), "git credential store"),
+            ("~/.gcloud/credentials.db".to_string(), "gcloud credentials"),
+            (
+                "~/.config/gcloud/access_tokens.db".to_string(),
+                "gcloud credentials",
+            ),
+            (
+                "~/.azure/accessTokens.json".to_string(),
+                "Azure credentials",
+            ),
+            (
+                "~/.local/share/ka/mcp-tokens/github.json".to_string(),
+                "MCP OAuth tokens",
+            ),
+        ];
+        // the default data root, spelled absolutely (what the read hand resolves)
+        cases.push((
+            home_dir.join(".local/share/ka/.env").display().to_string(),
+            "ka credential file",
+        ));
+        for (raw, tag) in &cases {
+            let got = read_reason(cwd, raw).map(str::to_string);
+            assert!(
+                got.as_deref().is_some_and(|g| g.contains(tag)),
+                "{raw}: read {got:?}"
+            );
+            assert!(reason(cwd, raw).is_some(), "{raw}: write must be protected");
+        }
+        // the user config layer: reading it may expose inline MCP secrets
+        assert!(read_reason(cwd, "~/.config/ka/ka.toml").is_some());
+    }
+
+    #[test]
+    fn dotenv_files_are_protected_except_placeholders() {
+        let cwd = Path::new("/w/proj");
+        for raw in [
+            ".env",
+            ".env.local",
+            ".env.production",
+            "config/.env.staging",
+            "~/.env",
+            "/srv/app/.envrc",
+        ] {
+            assert!(read_reason(cwd, raw).is_some(), "{raw} must be protected");
+        }
+        for raw in [
+            ".env.example",
+            ".env.sample",
+            ".env.template",
+            "src/env.rs",
+            "environment.toml",
+        ] {
+            assert_eq!(read_reason(cwd, raw), None, "{raw} must stay readable");
+        }
+    }
+
+    #[test]
+    fn git_info_and_user_path_writes_are_protected() {
+        let cwd = Path::new("/w/proj");
+        for (raw, tag) in [
+            (".git/info/exclude", "git internals"),
+            (".git/config.worktree", "git internals"),
+            (".git/attributes", "git internals"),
+            ("~/.config/autostart/foo.desktop", "autostart"),
+            ("~/.local/bin/ka", "PATH"),
+            ("~/.kube/config", "Kubernetes credentials"),
+            ("~/.docker/config.json", "Docker registry credentials"),
+            ("~/.cargo/credentials.toml", "Cargo registry credentials"),
+            ("~/.pypirc", "PyPI credentials"),
+        ] {
+            let got = reason(cwd, raw).map(str::to_string);
+            assert!(
+                got.as_deref().is_some_and(|g| g.contains(tag)),
+                "{raw}: got {got:?}"
+            );
+        }
+        assert_eq!(reason(cwd, ".git/HEAD"), None);
     }
 
     #[test]

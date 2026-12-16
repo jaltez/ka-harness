@@ -31,6 +31,10 @@ pub struct ChildPolicy {
     pub features: Option<crate::features::FeatureSlot>,
     /// The parent's tool-call hooks (see [`ChildPolicy::tool_hooks`]).
     pub hooks: Vec<crate::config::Hook>,
+    /// The parent's egress taint, shared live: a child inherits the
+    /// parent's taint the moment it is set, and a child that reads
+    /// sensitive or secret material taints the parent.
+    pub egress_tainted: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ChildPolicy {
@@ -59,5 +63,8 @@ impl ChildPolicy {
             voice.set_feature_slot(features.clone());
         }
         voice.set_hooks(self.hooks.clone());
+        if let Some(slot) = &self.egress_tainted {
+            voice.share_egress_taint(slot.clone());
+        }
     }
 }

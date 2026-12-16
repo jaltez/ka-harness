@@ -1891,7 +1891,7 @@ mod tests {
         assert_eq!(parked["busy"], true, "{parked}");
         assert_eq!(
             parked["pending_ask"]["questions"][0]["options"],
-            json!(["allow", "always", "deny"])
+            json!(["allow", "always", "session", "deny"])
         );
         let ask_id = parked["pending_ask"]["id"].as_str().unwrap().to_string();
 
