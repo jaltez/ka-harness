@@ -464,6 +464,10 @@ pub struct StrandFile {
     /// ceiling, appends stop writing (the session continues in
     /// memory). `None` = unlimited.
     max_bytes: Option<u64>,
+    /// Synced appends this strand made (tests pin the durability policy:
+    /// which appends carry the fsync).
+    #[cfg(test)]
+    durable_appends: usize,
 }
 
 /// Namespace of two-phase tool-intent WAL records (`x.ka.tool_intent`).
@@ -647,6 +651,8 @@ impl StrandFile {
             settings: Settings::default(),
             persist: true,
             max_bytes: None,
+            #[cfg(test)]
+            durable_appends: 0,
         })
     }
 
@@ -680,14 +686,17 @@ impl StrandFile {
             .records
             .first()
             .ok_or_else(|| std::io::Error::other("strand missing header"))?;
-        writer.append(first)?;
+        // the header rides the durability of the append that materialized
+        // the strand (its own write follows immediately in `append_batch`):
+        // a strand nothing was appended to is not worth a sync of its own
+        writer.append_lines_unsynced(&[jsonl_line(first)?])?;
         // record the path BEFORE the best-effort dirent sync: a failed
         // dir fsync (EINVAL on some FUSE/NFS, fd exhaustion) must not
         // leave self.path unset — the next append would re-materialize
         // and append the header a second time
         self.path = Some(path.clone());
         // fsync the strand dir so the new dirent survives power loss
-        // (the file's own bytes were fsynced by the append above).
+        // (the file's own bytes reach disk with the append that follows).
         // Windows' FlushFileBuffers needs write access a directory
         // handle can't carry, so the dirent sync is Unix-only.
         #[cfg(not(windows))]
@@ -726,6 +735,8 @@ impl StrandFile {
             settings,
             persist: true,
             max_bytes: None,
+            #[cfg(test)]
+            durable_appends: 0,
         })
     }
 
@@ -773,8 +784,11 @@ impl StrandFile {
         })
     }
 
-    /// Append and fsync a `Started` two-phase tool-intent WAL record BEFORE
-    /// executing a tool call.
+    /// Append a `Started` two-phase tool-intent WAL record BEFORE executing
+    /// a tool call — on disk when this returns, unless the call is
+    /// `idempotent`: a read-only call has no side effect for the WAL to
+    /// protect, so its record only reaches the OS here and turns durable
+    /// with the strand's next synced append.
     pub fn record_tool_started(
         &mut self,
         call_id: &str,
@@ -790,11 +804,12 @@ impl StrandFile {
             phase: ToolIntentPhase::Started,
             ok: None,
         };
-        self.append(intent.into_record()?)
+        self.append_batch([intent.into_record()?], !idempotent)
     }
 
-    /// Append and fsync a `Finished` two-phase tool-intent WAL record AFTER
-    /// tool execution completes.
+    /// Append a `Finished` two-phase tool-intent WAL record AFTER tool
+    /// execution completes — synced exactly like [`Self::record_tool_started`]
+    /// (only a non-idempotent call's record needs to be on disk at once).
     pub fn record_tool_finished(
         &mut self,
         call_id: &str,
@@ -810,7 +825,7 @@ impl StrandFile {
             phase: ToolIntentPhase::Finished,
             ok: Some(ok),
         };
-        self.append(intent.into_record()?)
+        self.append_batch([intent.into_record()?], !idempotent)
     }
 
     /// Append and fsync an `Aborted` two-phase tool-intent WAL record when
@@ -851,6 +866,31 @@ impl StrandFile {
     /// are shared. A turn's records are persisted together, so a turn
     /// syncs once instead of once per record.
     pub fn append_all(&mut self, records: impl IntoIterator<Item = Record>) -> std::io::Result<()> {
+        self.append_batch(records, true)
+    }
+
+    /// Append one record write-through WITHOUT the fsync: visible to every
+    /// reader at once and durable with the strand's next synced append, or
+    /// with an explicit [`sync_strand`]. The engine's prompt write uses it
+    /// so a slow disk never sits between a prompt and its first token.
+    pub fn append_unsynced(&mut self, record: Record) -> std::io::Result<()> {
+        self.append_batch([record], false)
+    }
+
+    /// The writer under [`append`] / [`append_all`] / [`append_unsynced`].
+    /// `sync` is the durability of the batch: a synced batch is on disk
+    /// when this returns; an unsynced one has reached the OS (visible to
+    /// every reader, and to a reopen after a process crash) and turns
+    /// durable with the strand's next synced append. Unsynced writers are
+    /// the ones with nothing to protect right now — the engine's prompt
+    /// write and the read-only tool-intent log
+    /// ([`Self::record_tool_started`]) — plus the header at
+    /// materialization, which rides the batch that follows it.
+    fn append_batch(
+        &mut self,
+        records: impl IntoIterator<Item = Record>,
+        sync: bool,
+    ) -> std::io::Result<()> {
         // in arrival order, each with whether it goes to disk
         let mut batch: Vec<(Record, bool)> = Vec::new();
         let mut lines: Vec<Vec<u8>> = Vec::new();
@@ -881,9 +921,7 @@ impl StrandFile {
                 batch.push((record, false));
                 continue;
             }
-            let mut line = serde_json::to_vec(&record)
-                .map_err(|e| std::io::Error::other(format!("record serialize: {e}")))?;
-            line.push(b'\n');
+            let line = jsonl_line(&record)?;
             let past_ceiling = match self.max_bytes {
                 None => false,
                 Some(max) => {
@@ -912,7 +950,15 @@ impl StrandFile {
         if !lines.is_empty() {
             let path = self.materialize()?;
             let mut writer = StrandWriter::open(&path)?;
-            writer.append_lines(&lines)?;
+            if sync {
+                writer.append_lines(&lines)?;
+                #[cfg(test)]
+                {
+                    self.durable_appends += 1;
+                }
+            } else {
+                writer.append_lines_unsynced(&lines)?;
+            }
         }
         self.settings = next_settings;
         self.records
@@ -1016,10 +1062,7 @@ impl StrandWriter {
                 "cannot append non-header record to empty strand file",
             ));
         }
-        let mut line = serde_json::to_string(record)
-            .map_err(|e| std::io::Error::other(format!("record serialize: {e}")))?;
-        line.push('\n');
-        self.append_lines(&[line.into_bytes()])
+        self.append_lines(&[jsonl_line(record)?])
     }
 
     /// Append record lines (each newline-terminated) as one write and
@@ -1028,6 +1071,19 @@ impl StrandWriter {
     /// so every record before it stays resumable. Appends are the only
     /// writes strands get.
     pub fn append_lines(&mut self, lines: &[Vec<u8>]) -> std::io::Result<()> {
+        self.write_lines(lines, true)
+    }
+
+    /// Append record lines as one write WITHOUT the fsync: they are
+    /// visible to every reader at once and become durable with the next
+    /// [`append_lines`] on this file (fdatasync flushes all of the file's
+    /// unsynced bytes). Torn-tail healing applies exactly as for synced
+    /// appends.
+    pub fn append_lines_unsynced(&mut self, lines: &[Vec<u8>]) -> std::io::Result<()> {
+        self.write_lines(lines, false)
+    }
+
+    fn write_lines(&mut self, lines: &[Vec<u8>], sync: bool) -> std::io::Result<()> {
         if lines.is_empty() {
             return Ok(());
         }
@@ -1058,11 +1114,30 @@ impl StrandWriter {
             bytes.extend_from_slice(line);
         }
         self.file.write_all(&bytes)?;
-        self.file.sync_data()?;
+        if sync {
+            self.file.sync_data()?;
+        }
         self.file.flush()?;
         self.needs_header = false;
         Ok(())
     }
+}
+
+/// fsync an existing strand file where it lies: the durability half of an
+/// unsynced append ([`StrandFile::append_unsynced`]), for a caller that
+/// wants it off its own thread. `sync_data` flushes every unsynced byte of
+/// the file, so appends made since the caller's ride along.
+pub fn sync_strand(path: &Path) -> std::io::Result<()> {
+    let file = OpenOptions::new().append(true).open(store_path(path))?;
+    file.sync_data()
+}
+
+/// One record as a newline-terminated JSONL line.
+fn jsonl_line(record: &Record) -> std::io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(record)
+        .map_err(|e| std::io::Error::other(format!("record serialize: {e}")))?;
+    line.push(b'\n');
+    Ok(line)
 }
 
 /// Heal an unterminated trailing line so the next append lands after a clean
@@ -4283,6 +4358,100 @@ mod tests {
             })
             .unwrap();
         assert!(strand.unfinished_tool_intents().is_empty());
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// The durability policy behind the two-phase WAL: an append syncs
+    /// exactly when something has to be on disk — a turn record, a
+    /// non-idempotent intent before and after its call, recovery's
+    /// `Aborted` — while a read-only (idempotent) intent is logged for the
+    /// transcript without the fsync. Nothing is skipped: every record
+    /// still lands in the file.
+    #[test]
+    fn tool_intents_sync_only_around_side_effecting_calls() {
+        let data = std::env::temp_dir().join(format!("ka-intent-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        set_data_dir_for_tests(data.clone());
+        let cwd = data.join("proj");
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let mut strand = StrandFile::create(&cwd, None).unwrap();
+        let turn_record = |role, content: &str| Record::Message {
+            id: new_record_id(),
+            role,
+            content: content.to_string(),
+            calls: Vec::new(),
+            results: Vec::new(),
+            thinking: None,
+            images: Vec::new(),
+        };
+        // the prompt: one synced append (the header materialization rides
+        // it instead of syncing on its own), and one per record after
+        strand
+            .append(turn_record(Role::User, "read, then write"))
+            .unwrap();
+        assert_eq!(strand.durable_appends, 1, "one fsync for the first record");
+        strand
+            .append(turn_record(Role::Assistant, "on it"))
+            .unwrap();
+        assert_eq!(strand.durable_appends, 2, "one fsync per turn record");
+
+        // read-only call: both phases logged, neither synced
+        strand
+            .record_tool_started("r1", "read", "Cargo.toml", true)
+            .unwrap();
+        strand
+            .record_tool_finished("r1", "read", true, true)
+            .unwrap();
+        assert_eq!(strand.durable_appends, 2, "idempotent intents never fsync");
+
+        // side-effecting call: `Started` is on disk before it runs,
+        // `Finished` once it returned
+        strand
+            .record_tool_started("w1", "write", "a.txt", false)
+            .unwrap();
+        assert_eq!(strand.durable_appends, 3, "non-idempotent Started syncs");
+        strand
+            .record_tool_finished("w1", "write", false, true)
+            .unwrap();
+        assert_eq!(strand.durable_appends, 4, "non-idempotent Finished syncs");
+
+        // recovery's resolution is durable whatever the intent was
+        strand.record_tool_aborted("r2", "read", true).unwrap();
+        assert_eq!(strand.durable_appends, 5, "Aborted always syncs");
+
+        // the engine's prompt write: on the file at once, fsynced
+        // separately (off the caller's thread) by `sync_strand`
+        strand
+            .append_unsynced(turn_record(Role::User, "next prompt"))
+            .unwrap();
+        assert_eq!(strand.durable_appends, 5, "an unsynced append never fsyncs");
+        let path = strand.path().map(std::path::Path::to_path_buf).unwrap();
+        sync_strand(&path).unwrap();
+        assert_eq!(strand.durable_appends, 5, "sync_strand adds no append");
+
+        // nothing was skipped: a reopen reads every record back
+        drop(strand);
+        let reopened = StrandFile::open(&path).unwrap();
+        let logged: Vec<(String, ToolIntentPhase)> = reopened
+            .records()
+            .iter()
+            .filter_map(ToolIntent::from_record)
+            .map(|intent| (intent.call_id, intent.phase))
+            .collect();
+        assert_eq!(
+            logged,
+            [
+                ("r1".to_string(), ToolIntentPhase::Started),
+                ("r1".to_string(), ToolIntentPhase::Finished),
+                ("w1".to_string(), ToolIntentPhase::Started),
+                ("w1".to_string(), ToolIntentPhase::Finished),
+                ("r2".to_string(), ToolIntentPhase::Aborted),
+            ],
+            "every intent record reached the strand"
+        );
+        assert!(reopened.unfinished_tool_intents().is_empty());
 
         let _ = std::fs::remove_dir_all(&data);
     }

@@ -2322,7 +2322,9 @@ async fn ensure_mcp_server(ctx: &mut Ctx, cfg: crate::mcp::McpServerConfig) -> M
         });
         crate::mcp_oauth::FlowHooks {
             notes: Some(notes_tx),
-            allow_headless: std::io::IsTerminal::is_terminal(&std::io::stdin()),
+            // the browser flow is only any use where the user can see its
+            // URL and finish it: a terminal on stdin
+            interactive: std::io::IsTerminal::is_terminal(&std::io::stdin()),
             authorize_timeout: crate::mcp_oauth::DEFAULT_AUTHORIZE_TIMEOUT,
         }
     } else {
@@ -6409,22 +6411,37 @@ async fn dispatch_turn(
     let turn_model = model_override.or_else(|| state.model.clone());
     let turn_model_label = turn_model.clone();
     // Two-phase WAL for the turn itself (crash-safe restore): the
-    // turn's user record lands on disk BEFORE the turn runs, so a crash
-    // mid-tool leaves the prompt on disk and `pending_user_prompt()`
-    // (plus the restore paths) can find it. `turn` / `turn_canned`
-    // still push the voice's own in-memory copy; the persist_delta walk
-    // skips that row because `record_ids` already holds its id — no
-    // double write. `persisted_len` keeps counting only rows persisted
-    // before this turn, so the voice keeps treating the prompt as the
-    // live row (context-drop guard, current-prompt image sparing).
+    // turn's user record reaches the strand file BEFORE the turn runs, so
+    // a crash mid-tool leaves the prompt there for `pending_user_prompt()`
+    // (plus the restore paths) to find. Its fsync never sits between the
+    // prompt and the first model request (a slow disk would otherwise
+    // delay every first token): the write goes through at once, the
+    // fsync runs on the blocking pool. The record is durable no later
+    // than that fsync — and in any case before a side-effecting tool
+    // runs, because the tool-intent WAL fsyncs the same file first, and
+    // before the turn is reported done (`persist_delta`). `turn` /
+    // `turn_canned` still push the voice's own in-memory copy; the
+    // persist_delta walk skips that row because `record_ids` already
+    // holds its id — no double write. `persisted_len` keeps counting
+    // only rows persisted before this turn, so the voice keeps treating
+    // the prompt as the live row (context-drop guard, current-prompt
+    // image sparing).
     let persisted_before_turn = state.record_ids.len();
     let user_turn_msg =
         ka_dialect::speaker::TurnMessage::user_with_images(text.clone(), images.clone());
     let user_turn_record = record_from_message(&user_turn_msg);
-    let user_turn_record_id = user_turn_record.id().cloned();
-    let _ = strand.lock().append(user_turn_record);
-    if let Some(id) = user_turn_record_id {
+    if let Some(id) = user_turn_record.id().cloned() {
         state.record_ids.push(id);
+    }
+    let strand_path = {
+        let mut strand = strand.lock();
+        let _ = strand.append_unsynced(user_turn_record);
+        strand.path().map(std::path::Path::to_path_buf)
+    };
+    if let Some(path) = strand_path {
+        tokio::task::spawn_blocking(move || {
+            let _ = ka_strand::sync_strand(&path);
+        });
     }
     let usage = if let Some(model) = turn_model {
         // stage auto-commit to run inside the voice just before its
@@ -11915,6 +11932,30 @@ mod tests {
         assert_eq!(intents[3].phase, ka_strand::ToolIntentPhase::Finished);
         assert_eq!(intents[3].ok, Some(true));
         assert!(reopened.unfinished_tool_intents().is_empty());
+        // The WAL order on disk: the prompt record precedes every intent
+        // of the turn — it is written through before the model request
+        // starts, so no intent append can land ahead of it.
+        let position = |pred: fn(&ka_strand::Record) -> bool| {
+            reopened
+                .records()
+                .iter()
+                .position(&pred)
+                .unwrap_or_else(|| panic!("record not found"))
+        };
+        let prompt_at = position(|r| {
+            matches!(
+                r,
+                ka_strand::Record::Message {
+                    role: ka_strand::Role::User,
+                    ..
+                }
+            )
+        });
+        let first_intent_at = position(|r| ka_strand::ToolIntent::from_record(r).is_some());
+        assert!(
+            prompt_at < first_intent_at,
+            "the prompt must be on disk before the first tool intent: {prompt_at} vs {first_intent_at}"
+        );
 
         ka_strand::set_data_dir_override(None);
         let _ = std::fs::remove_dir_all(&base);

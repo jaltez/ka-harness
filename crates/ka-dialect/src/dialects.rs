@@ -296,14 +296,181 @@ pub struct Catalog {
     pub dialects: BTreeMap<String, Dialect>,
 }
 
+/// The build-time compiled catalog (`build.rs`): the models.dev rows plus
+/// the curated `dialects.toml`, packed into one deflated blob that is
+/// inflated once per process. Layout, all little-endian: a 24-byte header
+/// of six u32 counts (rows, strings, pool bytes, effort ids, input mods,
+/// budgets), then the rows (64 bytes each), the string pool, one u32
+/// end-offset per string (the pool starts at 0), the effort ids (u16), the
+/// input mods (u8) and the effort budgets (u16 string id + u32).
 mod embedded_data {
-    include!(concat!(env!("OUT_DIR"), "/embedded_catalog.rs"));
+    use std::io::Read;
+    use std::sync::LazyLock;
 
+    /// String-pool id of an absent optional string.
+    pub const NONE_STR: u16 = u16::MAX;
+
+    const ROW_BYTES: usize = 64;
+
+    static PACKED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_catalog.deflate"));
+    // `build.rs` proves the embedded stream round-trips, so inflating
+    // cannot come up short on a real build; the empty fallback only keeps
+    // a corrupted binary from panicking (it then carries no dialect rows)
+    static INFLATED: LazyLock<Box<[u8]>> = LazyLock::new(|| {
+        let mut out = Vec::new();
+        let _ = flate2::read::DeflateDecoder::new(PACKED).read_to_end(&mut out);
+        out.into_boxed_slice()
+    });
+
+    fn inflated() -> &'static [u8] {
+        &INFLATED
+    }
+
+    /// Little-endian reads; past the end of the blob (which the counts in
+    /// its header never allow) they read as zero.
+    fn u8_at(blob: &[u8], at: usize) -> u8 {
+        blob.get(at).copied().unwrap_or(0)
+    }
+
+    fn u16_at(blob: &[u8], at: usize) -> u16 {
+        blob.get(at..at + 2)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map_or(0, u16::from_le_bytes)
+    }
+
+    fn u32_at(blob: &[u8], at: usize) -> u32 {
+        blob.get(at..at + 4)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map_or(0, u32::from_le_bytes)
+    }
+
+    fn u64_at(blob: &[u8], at: usize) -> u64 {
+        blob.get(at..at + 8)
+            .and_then(|bytes| bytes.try_into().ok())
+            .map_or(0, u64::from_le_bytes)
+    }
+
+    /// Byte offset of each section, derived from the header counts.
+    struct Layout {
+        rows: usize,
+        pool: usize,
+        offsets: usize,
+        efforts: usize,
+        inputs: usize,
+        budgets: usize,
+    }
+
+    impl Layout {
+        fn of(blob: &[u8]) -> Self {
+            let count = |i: usize| u32_at(blob, 4 * i) as usize;
+            let rows = 24;
+            let pool = rows + count(0) * ROW_BYTES;
+            let offsets = pool + count(2);
+            let efforts = offsets + 4 * (count(1) + 1);
+            let inputs = efforts + 2 * count(3);
+            Self {
+                rows,
+                pool,
+                offsets,
+                efforts,
+                inputs,
+                budgets: inputs + count(4),
+            }
+        }
+    }
+
+    /// One compiled dialect row: string-pool ids plus packed scalars.
+    #[derive(Clone, Copy)]
+    pub struct PackedDialect {
+        pub id: u16,
+        pub base_url: u16,
+        pub api_key_env: u16,
+        pub auth: u16,
+        pub doc_url: u16,
+        pub wire_model: u16,
+        pub reasoning_field: u16,
+        pub max_tokens_field: u16,
+        pub efforts_start: u16,
+        pub efforts_len: u8,
+        pub input_start: u16,
+        pub input_len: u8,
+        pub budgets_start: u16,
+        pub budgets_len: u8,
+        /// wire, cache, discovery, priced, replay_reasoning, structured,
+        /// tools, server_search, tool_dialect and strict_tools, packed
+        /// two bits each
+        pub bits: u16,
+        pub context: u32,
+        pub max_output: u32,
+        pub ratio_bits: u32,
+        pub first_byte_timeout_ms: u64,
+        pub input_mtok_bits: u64,
+        pub output_mtok_bits: u64,
+    }
+
+    pub fn row_count() -> usize {
+        u32_at(inflated(), 0) as usize
+    }
+
+    /// Row `i` (`i < row_count()`).
+    pub fn row(i: usize) -> PackedDialect {
+        let blob = inflated();
+        let at = Layout::of(blob).rows + i * ROW_BYTES;
+        PackedDialect {
+            id: u16_at(blob, at),
+            base_url: u16_at(blob, at + 2),
+            api_key_env: u16_at(blob, at + 4),
+            auth: u16_at(blob, at + 6),
+            doc_url: u16_at(blob, at + 8),
+            wire_model: u16_at(blob, at + 10),
+            reasoning_field: u16_at(blob, at + 12),
+            max_tokens_field: u16_at(blob, at + 14),
+            efforts_start: u16_at(blob, at + 16),
+            input_start: u16_at(blob, at + 18),
+            budgets_start: u16_at(blob, at + 20),
+            efforts_len: u8_at(blob, at + 22),
+            input_len: u8_at(blob, at + 23),
+            budgets_len: u8_at(blob, at + 24),
+            bits: u16_at(blob, at + 26),
+            context: u32_at(blob, at + 28),
+            max_output: u32_at(blob, at + 32),
+            ratio_bits: u32_at(blob, at + 36),
+            first_byte_timeout_ms: u64_at(blob, at + 40),
+            input_mtok_bits: u64_at(blob, at + 48),
+            output_mtok_bits: u64_at(blob, at + 56),
+        }
+    }
+
+    /// String `id` from the pool.
     pub fn str_at(id: u16) -> &'static str {
-        let i = id as usize;
-        let start = STR_OFFSETS[i] as usize;
-        let end = STR_OFFSETS[i + 1] as usize;
-        &STR_POOL[start..end]
+        let blob = inflated();
+        let layout = Layout::of(blob);
+        let start = u32_at(blob, layout.offsets + 4 * id as usize) as usize;
+        let end = u32_at(blob, layout.offsets + 4 * id as usize + 4) as usize;
+        std::str::from_utf8(
+            blob.get(layout.pool + start..layout.pool + end)
+                .unwrap_or(&[]),
+        )
+        .unwrap_or("")
+    }
+
+    /// Effort level `k` of the shared effort-id list.
+    pub fn effort_id(k: usize) -> u16 {
+        let blob = inflated();
+        u16_at(blob, Layout::of(blob).efforts + 2 * k)
+    }
+
+    /// Input modality `k` of the shared list (1 = image).
+    pub fn input_mod(k: usize) -> u8 {
+        let blob = inflated();
+        u8_at(blob, Layout::of(blob).inputs + k)
+    }
+
+    /// Effort budget `k` of the shared list: (effort string id, tokens).
+    pub fn budget(k: usize) -> (u16, u32) {
+        let blob = inflated();
+        let at = Layout::of(blob).budgets + 6 * k;
+        (u16_at(blob, at), u32_at(blob, at + 2))
     }
 
     pub fn opt_str_at(id: u16) -> Option<String> {
@@ -312,7 +479,8 @@ mod embedded_data {
 
     pub fn build_catalog() -> super::Catalog {
         let mut dialects = std::collections::BTreeMap::new();
-        for row in PACKED_DIALECTS {
+        for i in 0..row_count() {
+            let row = row(i);
             let wire = match row.bits & 0b11 {
                 0 => super::Wire::AnthropicMessages,
                 1 => super::Wire::OpenaiResponses,
@@ -342,15 +510,13 @@ mod embedded_data {
             let strict_tools = (row.bits & (1 << 13)) != 0;
 
             let es = row.efforts_start as usize;
-            let efforts: Vec<String> = EFFORT_IDS[es..es + row.efforts_len as usize]
-                .iter()
-                .map(|&sid| str_at(sid).to_string())
+            let efforts: Vec<String> = (0..row.efforts_len as usize)
+                .map(|k| str_at(effort_id(es + k)).to_string())
                 .collect();
 
             let is = row.input_start as usize;
-            let input: Vec<super::Modality> = INPUT_MODS[is..is + row.input_len as usize]
-                .iter()
-                .map(|&m| match m {
+            let input: Vec<super::Modality> = (0..row.input_len as usize)
+                .map(|k| match input_mod(is + k) {
                     1 => super::Modality::Image,
                     _ => super::Modality::Text,
                 })
@@ -358,7 +524,8 @@ mod embedded_data {
 
             let bs = row.budgets_start as usize;
             let mut effort_budgets = std::collections::BTreeMap::new();
-            for &(sid, budget) in &BUDGETS[bs..bs + row.budgets_len as usize] {
+            for k in 0..row.budgets_len as usize {
+                let (sid, budget) = budget(bs + k);
                 effort_budgets.insert(str_at(sid).to_string(), budget);
             }
 
@@ -420,8 +587,8 @@ impl Catalog {
     /// per selector, so a hand-curated row can enrich a models.dev
     /// entry (efforts, flags) without the generator clobbering it.
     ///
-    /// Pre-parsed at build time into a compact packed table so startup
-    /// never parses 215 KB of TOML at runtime.
+    /// Pre-parsed at build time into a compact deflated packed table so
+    /// startup never parses 215 KB of TOML at runtime.
     pub fn embedded() -> Self {
         embedded_data::build_catalog()
     }
@@ -916,8 +1083,8 @@ mod tests {
 
     #[test]
     fn embedded_catalog_parses() {
-        // generated data regressions must be loud: both embedded tables
-        // parse (Catalog::embedded panics otherwise)
+        // generated data regressions must be loud: the embedded tables
+        // parse, and the compiled catalog still carries rows
         assert!(Catalog::parse(MODELS_DEV).is_ok());
         let c = Catalog::embedded();
         assert!(c.dialects.len() >= 3);

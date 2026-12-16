@@ -13052,7 +13052,7 @@ fn ghost_suggestion(
     if cursor < text.chars().count() {
         return None;
     }
-    if let Some(g) = crate::ghost::slash_ghost(text, &available_slash_commands()) {
+    if let Some(g) = crate::ghost::slash_ghost(text, available_slash_commands) {
         return Some(g);
     }
     // past the command name, /goal and /loop ghost their argument

@@ -1383,7 +1383,7 @@ fn ghost_text_suggests_and_accepts() {
         ("/model".to_string(), "pick a model".to_string()),
         ("/mode".to_string(), "permission mode".to_string()),
     ];
-    let g = ghost::slash_ghost("/mod", &cmds).expect("prefix ghost");
+    let g = ghost::slash_ghost("/mod", || cmds.clone()).expect("prefix ghost");
     assert_eq!(g.suffix("/mod"), "el");
     let mut buf = InputBuffer::default();
     buf.insert_str("/mod");
@@ -1391,8 +1391,8 @@ fn ghost_text_suggests_and_accepts() {
     ghost::accept(&g, &mut buf);
     assert_eq!(buf.text, "/model ");
     // exact commands suggest nothing; spaces end the token
-    assert!(ghost::slash_ghost("/model", &cmds).is_none());
-    assert!(ghost::slash_ghost("/mod now", &cmds).is_none());
+    assert!(ghost::slash_ghost("/model", || cmds.clone()).is_none());
+    assert!(ghost::slash_ghost("/mod now", || cmds.clone()).is_none());
 
     // @-mentions: first walk match, files complete with a trailing space
     let entries = vec![

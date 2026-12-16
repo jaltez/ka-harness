@@ -20,11 +20,21 @@ fn main() {
         root.join(".git/HEAD").display()
     );
     // Release builds set `panic = "abort"` (no stack unwinding), so the
-    // binary-search `.eh_frame_hdr` index (~124 KB) is unused dead weight.
+    // `.eh_frame` unwind tables (~1 MiB) and their binary-search
+    // `.eh_frame_hdr` index are unused dead weight: rustc >= 1.92 emits
+    // them even under `panic = "abort"` (for `RUST_BACKTRACE` frames), and
+    // `-C force-unwind-tables=no` cannot drop them from this fat-LTO build
+    // (the merged module inherits std's pre-compiled `uwtable` flag). The
+    // linker discards them instead; the trade is that a release `ka`
+    // prints no stack frames under `RUST_BACKTRACE`.
     if std::env::var("PROFILE").as_deref() == Ok("release")
         && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
     {
+        let script = Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default())
+            .join("link/discard-eh-frame.ld");
         println!("cargo:rustc-link-arg-bin=ka=-Wl,--no-eh-frame-hdr");
+        println!("cargo:rustc-link-arg-bin=ka=-Wl,-T,{}", script.display());
+        println!("cargo:rerun-if-changed={}", script.display());
     }
 }
 

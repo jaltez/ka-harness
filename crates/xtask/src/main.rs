@@ -16,7 +16,7 @@ fn main() {
     let code = match task.as_str() {
         "install" => install(),
         "publish" => publish(&rest),
-        "link" => link(),
+        "link" => finish(link()),
         "unlink" => unlink(),
         "dev" => dev(&rest),
         "ci" => ci(),
@@ -40,6 +40,17 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+/// Exit code of a task that reports its own failure as a message.
+fn finish(result: Result<(), String>) -> i32 {
+    match result {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("xtask: {message}");
+            1
+        }
+    }
 }
 
 fn print_help() {
@@ -189,36 +200,39 @@ fn published_version(name: &str) -> Option<String> {
 }
 
 /// Build release and symlink `kad` → repo's target/release/ka (dev channel).
-fn link() -> i32 {
+fn link() -> Result<(), String> {
     let build = run(Command::new("cargo")
         .args(["build", "--release", "-p", "ka-harness"])
         .current_dir(repo_root()));
     if build != 0 {
-        return build;
+        return Err(format!("release build failed (exit {build})"));
     }
     let target = repo_root().join("target/release/ka");
     if !target.exists() {
-        eprintln!("xtask: {} missing after build", target.display());
-        return 1;
+        return Err(format!("{} missing after build", target.display()));
     }
     let link = cargo_bin_dir().join("kad");
-    if link.exists() || link.symlink_metadata().is_ok() {
-        if let Err(e) = fs::remove_file(&link) {
-            eprintln!("xtask: cannot remove old kad link: {e}");
-            return 1;
-        }
+    // a symlink is a Unix primitive: say so instead of printing a `kad`
+    // path that was never created
+    #[cfg(not(unix))]
+    {
+        return Err(format!(
+            "link needs a Unix symlink — copy the binary instead:\n  cp {} {}",
+            target.display(),
+            link.display()
+        ));
     }
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&target, &link).unwrap_or_else(|e| {
-        panic!(
-            "xtask: symlink {} -> {}: {e}",
-            link.display(),
-            target.display()
-        )
-    });
-    println!("dev `kad` -> {}", target.display());
-    println!("tip: KA_DATA_DIR=/tmp/ka-dev kad ... isolates dev sessions");
-    0
+    {
+        if link.exists() || link.symlink_metadata().is_ok() {
+            fs::remove_file(&link).map_err(|e| format!("cannot remove old kad link: {e}"))?;
+        }
+        std::os::unix::fs::symlink(&target, &link)
+            .map_err(|e| format!("symlink {} -> {}: {e}", link.display(), target.display()))?;
+        println!("dev `kad` -> {}", target.display());
+        println!("tip: KA_DATA_DIR=/tmp/ka-dev kad ... isolates dev sessions");
+        Ok(())
+    }
 }
 
 /// Remove the kad symlink.
@@ -272,15 +286,15 @@ fn ci() -> i32 {
     if clippy != 0 {
         return clippy;
     }
-    // the CI check job also compiles isolated optional features — run
+    // the CI check job also tests the isolated optional features — run
     // the same matrix here so a feature-only break fails locally too
-    let feature_checks: [&[&str]; 4] = [
-        &["check", "-p", "ka-harness", "--no-default-features"],
-        &["check", "-p", "ka-harness", "--features", "index"],
-        &["check", "-p", "ka-harness", "--features", "passport"],
-        &["check", "-p", "ka-engine", "--features", "code"],
+    let feature_tests: [&[&str]; 4] = [
+        &["test", "-p", "ka-harness", "--no-default-features"],
+        &["test", "-p", "ka-harness", "--features", "index"],
+        &["test", "-p", "ka-harness", "--features", "passport"],
+        &["test", "-p", "ka-engine", "--features", "code"],
     ];
-    for args in feature_checks {
+    for args in feature_tests {
         let mut cmd = Command::new("cargo");
         cmd.args(args).current_dir(repo_root());
         let code = run(&mut cmd);
@@ -439,6 +453,21 @@ fn deps() -> i32 {
     }
 }
 
+/// The cargo that drives the release build: the one running `cargo xtask`
+/// (`$CARGO`), else `$CARGO_HOME/bin/cargo` when it exists (a distro or
+/// rustup-managed cargo elsewhere on PATH still works), else bare `cargo`.
+fn cargo_program() -> PathBuf {
+    if let Some(cargo) = env::var_os("CARGO") {
+        return PathBuf::from(cargo);
+    }
+    let home = cargo_bin_dir().join("cargo");
+    if home.exists() {
+        home
+    } else {
+        PathBuf::from("cargo")
+    }
+}
+
 /// Base64 (standard alphabet) encoder — keeps xtask dependency-light.
 fn b64(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -499,15 +528,13 @@ fn unb64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// 32 random bytes from the OS (keygen only needs /dev/urandom).
-fn os_random_32() -> Option<[u8; 32]> {
-    use std::io::Read;
+/// 32 random bytes from the OS CSPRNG — the OS source on every platform
+/// (`getrandom`/`urandom` on Linux, `arc4random` on macOS,
+/// `BCryptGenRandom` on Windows), so keygen is not Unix-only.
+fn os_random_32() -> Result<[u8; 32], String> {
     let mut key = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .ok()?
-        .read_exact(&mut key)
-        .ok()?;
-    Some(key)
+    getrandom::fill(&mut key).map_err(|e| format!("OS random source unavailable: {e}"))?;
+    Ok(key)
 }
 
 fn key_paths() -> (PathBuf, PathBuf) {
@@ -528,9 +555,12 @@ fn keygen(rest: &[String]) -> i32 {
         );
         return 2;
     }
-    let Some(seed) = os_random_32() else {
-        eprintln!("xtask: cannot read /dev/urandom");
-        return 2;
+    let seed = match os_random_32() {
+        Ok(seed) => seed,
+        Err(e) => {
+            eprintln!("xtask: {e}");
+            return 2;
+        }
     };
     let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
     let secret = b64(signing.as_bytes());
@@ -589,7 +619,7 @@ fn sign(rest: &[String]) -> i32 {
 /// `xtask release`: musl build -> tar.gz -> signature -> print artifacts.
 fn release() -> i32 {
     let target = "x86_64-unknown-linux-musl";
-    let code = run(Command::new(cargo_bin_dir().join("cargo"))
+    let code = run(Command::new(cargo_program())
         .args(["build", "-p", "ka-harness", "--release", "--target", target])
         .current_dir(repo_root()));
     if code != 0 {
@@ -622,6 +652,19 @@ fn release() -> i32 {
         "CI release job embeds KA_PUBKEY into the binary so `ka update` verifies {artifact}.sig"
     );
     0
+}
+
+/// Footprint-contract ceilings (README "Footprint contract"): cold start
+/// and session memory may not exceed these on any machine, whatever the
+/// per-machine baselines.json says.
+const HARD_CEILINGS: &[(&str, f64)] = &[("ready_ms", 50.0), ("long_own_mb", 15.0)];
+
+/// The contract ceiling of `metric`, when it has one.
+fn hard_ceiling(metric: &str) -> Option<f64> {
+    HARD_CEILINGS
+        .iter()
+        .find(|(name, _)| *name == metric)
+        .map(|(_, ceiling)| *ceiling)
 }
 
 /// One measured perf baseline.
@@ -729,13 +772,10 @@ fn bench(rest: &[String]) -> i32 {
             for (metric, value) in results {
                 if let Some(v) = value {
                     let floor = session_floor(metric);
-                    b.session.insert(
-                        metric.clone(),
-                        SessionBaseline {
-                            base: *v,
-                            max: v * 1.3 + floor,
-                        },
-                    );
+                    // a gate never relaxes past the contract
+                    let max = (v * 1.3 + floor).min(hard_ceiling(metric).unwrap_or(f64::MAX));
+                    b.session
+                        .insert(metric.clone(), SessionBaseline { base: *v, max });
                 }
             }
         }
@@ -816,18 +856,28 @@ fn bench(rest: &[String]) -> i32 {
                 println!("session {name}: not measured — skipped");
                 continue;
             };
-            match parsed.session.get(name) {
-                Some(b) => {
-                    let ok = value <= b.max;
-                    failed |= !ok;
-                    println!(
-                        "session {name}: {value} (base {}, max {}) {}",
-                        b.base,
-                        b.max,
-                        if ok { "ok" } else { "REGRESSION" }
-                    );
+            let contract = hard_ceiling(name);
+            let verdict = match contract {
+                Some(ceiling) if value > ceiling => {
+                    failed = true;
+                    format!("OVER CONTRACT (ceiling {ceiling})")
                 }
-                None => println!("session {name}: {value} — no baseline"),
+                _ => match parsed.session.get(name) {
+                    Some(b) if value > b.max => {
+                        failed = true;
+                        "REGRESSION".to_string()
+                    }
+                    Some(_) => "ok".to_string(),
+                    None => "no baseline".to_string(),
+                },
+            };
+            let ceiling = contract.map_or(String::new(), |c| format!(", contract {c}"));
+            match parsed.session.get(name) {
+                Some(b) => println!(
+                    "session {name}: {value} (base {}, max {}{ceiling}) {verdict}",
+                    b.base, b.max
+                ),
+                None => println!("session {name}: {value}{ceiling} — {verdict}"),
             }
         }
     }

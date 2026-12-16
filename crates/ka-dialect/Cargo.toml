@@ -16,12 +16,16 @@ tokio = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 keyring = { workspace = true }
+# inflates the build-time compiled catalog (embedded_catalog.deflate);
+# already in the ka binary graph through ka-engine/ka-harness
+flate2 = { workspace = true }
 
 [dev-dependencies]
 parking_lot = { workspace = true }
 
 [build-dependencies]
 toml = { workspace = true }
+flate2 = { workspace = true }
 
 [features]
 default = []

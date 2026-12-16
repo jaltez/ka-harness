@@ -19,12 +19,12 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: Feature-matrix check (isolated optional features)
+      - name: Feature-matrix tests (isolated optional features)
         run: |
-          cargo check -p ka-harness --no-default-features
-          cargo check -p ka-harness --features index
-          cargo check -p ka-harness --features passport
-          cargo check -p ka-engine --features code
+          cargo test -p ka-harness --no-default-features
+          cargo test -p ka-harness --features index
+          cargo test -p ka-harness --features passport
+          cargo test -p ka-engine --features code
       - name: Dependency allowlist (the ka binary's graph — agent-product concerns stay out)
         run: cargo run -p xtask --quiet -- deps
 
@@ -44,6 +44,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - name: Workspace unit tests (${{ matrix.os }})
+        run: cargo test --workspace --lib
       - name: Sandbox & passport tests (${{ matrix.os }})
         run: cargo test -p ka-sandbox -p ka-passport
       - name: Harness check (${{ matrix.os }})
@@ -59,6 +61,20 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build -p ka-harness --release --target x86_64-unknown-linux-musl
       - run: ls -l target/x86_64-unknown-linux-musl/release/ka
+      - name: Static link (one binary, no loader and no shared libs)
+        run: |
+          bin=target/x86_64-unknown-linux-musl/release/ka
+          file "$bin" | grep -Eq 'statically linked|static-pie linked'
+          if readelf -d "$bin" | grep -q NEEDED; then
+            echo "shared-library dependency found:"; readelf -d "$bin" | grep NEEDED; exit 1
+          fi
+      - name: Smoke check (the artifact starts and reports a healthy install)
+        env:
+          KA_DATA_DIR: /tmp/ka-ci-data
+          XDG_CONFIG_HOME: /tmp/ka-ci-config
+        run: |
+          target/x86_64-unknown-linux-musl/release/ka --version
+          target/x86_64-unknown-linux-musl/release/ka doctor < /dev/null
       - name: Size gate (footprint contract, stripped musl binary, 10 MB max)
         run: cargo run -p xtask --quiet -- size --bin target/x86_64-unknown-linux-musl/release/ka
 

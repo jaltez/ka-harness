@@ -15,6 +15,8 @@ path = "src/main.rs"
 serde = { workspace = true }
 serde_json = { workspace = true }
 ed25519-dalek = { workspace = true }
+# keygen's ed25519 seed (OS CSPRNG on every platform; already in the ka graph)
+getrandom = { workspace = true }
 
 [lints]
 workspace = true

@@ -53,12 +53,14 @@ impl Ghost {
 /// The slash-command ghost for a `/`-led, space-free draft whose cursor
 /// sits at the end. Picks the first match (`available_slash_commands`
 /// order: builtins first, then custom files). An exact match suggests
-/// nothing — there is nothing left to type.
-pub fn slash_ghost(input: &str, commands: &[(String, String)]) -> Option<Ghost> {
+/// nothing — there is nothing left to type. `commands` is only asked for
+/// such a draft: the catalog scans the command directories, far too dear
+/// to rebuild on every redraw of a streaming answer.
+pub fn slash_ghost(input: &str, commands: impl FnOnce() -> Vec<(String, String)>) -> Option<Ghost> {
     if !input.starts_with('/') || input.contains(' ') {
         return None;
     }
-    commands
+    commands()
         .iter()
         .find(|(name, _)| name.starts_with(input) && name.len() > input.len())
         .map(|(name, _)| Ghost::Slash { name: name.clone() })
@@ -175,28 +177,43 @@ mod tests {
 
     #[test]
     fn slash_ghost_suggests_the_first_match_remainder() {
-        let g = slash_ghost("/mo", &cmds()).expect("prefix matches");
+        let g = slash_ghost("/mo", cmds).expect("prefix matches");
         assert_eq!(g.suffix("/mo"), "del");
-        let g = slash_ghost("/m", &cmds()).expect("prefix matches");
+        let g = slash_ghost("/m", cmds).expect("prefix matches");
         assert_eq!(g.suffix("/m"), "odel");
     }
 
     #[test]
     fn slash_ghost_stays_quiet_off_command_shape() {
-        assert!(slash_ghost("mo", &cmds()).is_none(), "needs the slash");
+        let asked = std::cell::Cell::new(false);
+        let catalog = || {
+            asked.set(true);
+            cmds()
+        };
+        assert!(slash_ghost("mo", catalog).is_none(), "needs the slash");
         assert!(
-            slash_ghost("/mode ", &cmds()).is_none(),
+            !asked.replace(false),
+            "a draft without the slash never builds the catalog"
+        );
+        assert!(
+            slash_ghost("/mode ", catalog).is_none(),
             "space ends the command token"
         );
+        assert!(!asked.replace(false), "no catalog for a finished token");
         // an exact match with no longer sibling leaves nothing to type
-        let only = vec![("/mode".to_string(), "permission mode".to_string())];
-        assert!(slash_ghost("/mode", &only).is_none());
+        assert!(
+            slash_ghost("/mode", || vec![(
+                "/mode".to_string(),
+                "permission mode".to_string()
+            )])
+            .is_none()
+        );
     }
 
     #[test]
     fn slash_ghost_accept_completes_like_tab() {
         let mut b = draft("/mo");
-        let g = slash_ghost("/mo", &cmds()).expect("ghost");
+        let g = slash_ghost("/mo", cmds).expect("ghost");
         accept(&g, &mut b);
         assert_eq!(b.text, "/model ");
         assert_eq!(b.cursor, "/model ".chars().count());

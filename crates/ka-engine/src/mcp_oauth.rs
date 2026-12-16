@@ -96,9 +96,13 @@ pub struct FlowHooks {
     /// Progress lines surfaced as transcript Notes (the authorize URL
     /// lands here).
     pub notes: Option<mpsc::UnboundedSender<String>>,
-    /// Tests drive the callback themselves: headless flows are
-    /// allowed when true. The engine sets it from `is_terminal()`.
-    pub allow_headless: bool,
+    /// Whether the interactive browser authorization may run. The engine
+    /// sets it from `stdin().is_terminal()`; the default is false, so a
+    /// headless caller (and every default-hook connect) fails up front
+    /// with the `ka mcp login` instruction instead of waiting on a
+    /// callback nobody can complete. Tests set it explicitly — the flow
+    /// never probes the terminal itself.
+    pub interactive: bool,
     /// Code-wait timeout (tests shrink it).
     pub authorize_timeout: std::time::Duration,
 }
@@ -692,9 +696,8 @@ pub async fn refresh_tokens(
 /// → loopback callback → exchange → cache. Returns the fresh tokens
 /// plus the client id that owns them (DCR-issued or CIMD).
 ///
-/// Without a TTY (and without [`FlowHooks::allow_headless`], the test
-/// escape) the flow fails up front with the `ka mcp login` instruction
-/// — never a silent browser-less hang.
+/// Without [`FlowHooks::interactive`] the flow fails up front with the
+/// `ka mcp login` instruction — never a silent browser-less hang.
 pub async fn authorize(
     client: &reqwest::Client,
     server_name: &str,
@@ -703,8 +706,7 @@ pub async fn authorize(
     cimd_client_id: Option<&str>,
     hooks: &FlowHooks,
 ) -> Result<(TokenSet, String), String> {
-    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    if !interactive && !hooks.allow_headless {
+    if !hooks.interactive {
         return Err(format!(
             "mcp {server_name}: OAuth needs an interactive terminal for the browser \
              authorization — run `ka mcp login {server_name}`, or set bearer_token_env \
@@ -1671,7 +1673,7 @@ mod tests {
         let (notes_tx, mut notes_rx) = mpsc::unbounded_channel();
         let hooks = FlowHooks {
             notes: Some(notes_tx),
-            allow_headless: true,
+            interactive: true,
             authorize_timeout: std::time::Duration::from_secs(10),
         };
         let connect = tokio::spawn(async move {
@@ -1819,9 +1821,10 @@ mod tests {
         );
     }
 
-    /// Without cached tokens and without a TTY (allow_headless false)
-    /// the flow fails up front with the `ka mcp login` instruction —
-    /// never a silent hang.
+    /// Without cached tokens and without an interactive caller the flow
+    /// fails up front with the `ka mcp login` instruction — never a
+    /// silent hang. The verdict comes from the hook alone: the test
+    /// passes whether or not its stdin is a terminal.
     #[tokio::test]
     async fn headless_without_cache_fails_with_login_instruction() {
         let _g = test_support::tokens_guard();
@@ -1830,9 +1833,21 @@ mod tests {
         let state = std::sync::Arc::new(parking_lot::Mutex::new(FixtureState::default()));
         tokio::spawn(serve_oauth_fixture(listener, state.clone()));
         let cfg = oauth_cfg(&format!("http://{addr}/mcp"));
-        let err = McpClient::spawn_connect(&cfg).await.unwrap_err();
+        let hooks = FlowHooks {
+            interactive: false,
+            ..FlowHooks::default()
+        };
+        let err = McpClient::spawn_connect_with(&cfg, &hooks)
+            .await
+            .unwrap_err();
         assert!(err.contains("ka mcp login oauth-demo"), "{err}");
         assert!(err.contains("bearer_token_env"), "{err}");
+        // failed up front: no client was registered for a flow that
+        // could never finish
+        assert!(
+            !state.lock().hit("/register"),
+            "a headless connect registers no client"
+        );
     }
 
     /// A mid-session expiry refreshes ONCE inside the transport
