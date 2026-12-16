@@ -862,6 +862,12 @@ pub enum SkillCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Re-pin installed skills at their current content (the explicit
+    /// trust act for a change skills.lock blocks); one skill by name, or all
+    Lock {
+        /// Installed skill name (omit to re-pin every installed skill)
+        name: Option<String>,
+    },
 }
 
 /// `ka install ...`: the generalized customization lifecycle
@@ -6350,6 +6356,21 @@ mod completions_tests {
             cli.command,
             Some(CliCommand::Skill {
                 cmd: SkillCmd::Verify { json: true }
+            })
+        ));
+        // `ka skill lock [name]`: re-pin one skill, or every installed one
+        let cli = Cli::try_parse_from(["ka", "skill", "lock", "deploy"]).unwrap();
+        assert!(matches!(
+            &cli.command,
+            Some(CliCommand::Skill {
+                cmd: SkillCmd::Lock { name: Some(n) }
+            }) if n == "deploy"
+        ));
+        let cli = Cli::try_parse_from(["ka", "skill", "lock"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(CliCommand::Skill {
+                cmd: SkillCmd::Lock { name: None }
             })
         ));
     }

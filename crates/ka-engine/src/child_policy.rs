@@ -38,6 +38,17 @@ pub struct ChildPolicy {
 }
 
 impl ChildPolicy {
+    /// How the parent's config-named children launch (`[verify]`,
+    /// `[[hooks]]`, SKILL.md `` !`cmd` ``): its sandbox and `[shell]`
+    /// policies, or the unsandboxed core floor where the parent set
+    /// none.
+    pub fn child_launch(&self) -> crate::spawn::ChildLaunch {
+        crate::spawn::ChildLaunch::new(
+            self.sandbox.clone().unwrap_or(ka_sandbox::Policy::Off),
+            self.shell_env.clone().unwrap_or_default(),
+        )
+    }
+
     /// The parent's tool-call policy hooks: `pre_tool_use` (veto,
     /// argument patch, pre-approval) and `post_tool_use` (result
     /// flags, feedback). Every other event is session-scoped and

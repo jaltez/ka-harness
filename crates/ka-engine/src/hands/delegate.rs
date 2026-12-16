@@ -245,6 +245,7 @@ track it with the tasks tool.",
             }
             let roster = Some(self.tasks.rows_except(None));
             let source = self.source.read().clone();
+            let launch = source.policy.child_launch();
             // EXT-01: the run is bracketed by subagent_start/stop
             fire_subagent_hook(
                 &self.hooks,
@@ -255,6 +256,7 @@ track it with the tasks tool.",
                 task,
                 None,
                 &ctx.cwd,
+                &launch,
             )
             .await;
             let (outcome, _branch, _cost) = run_agent(
@@ -276,6 +278,7 @@ track it with the tasks tool.",
                 task,
                 Some(&outcome),
                 &ctx.cwd,
+                &launch,
             )
             .await;
             match outcome {
@@ -351,7 +354,9 @@ pub(crate) async fn arm_background(
             rows.join("\n")
         ));
     }
-    // EXT-01: subagent_start fires once the spawn is armed
+    // EXT-01: subagent_start fires once the spawn is armed; the hooks
+    // run as the parent's config-named children (sandbox, core env)
+    let launch = source.policy.child_launch();
     fire_subagent_hook(
         &hooks,
         &features,
@@ -361,6 +366,7 @@ pub(crate) async fn arm_background(
         task,
         None,
         cwd,
+        &launch,
     )
     .await;
     let tasks_in = tasks.clone();
@@ -400,6 +406,7 @@ pub(crate) async fn arm_background(
             &task_hook,
             Some(&outcome),
             &hook_cwd_in,
+            &launch,
         )
         .await;
         if let Some((kind, recorder)) = aux_ledger {
@@ -440,7 +447,8 @@ pub(crate) async fn arm_background(
 /// Fire one advisory subagent hook event (EXT-01 `subagent_start` /
 /// `subagent_stop`): failures surface as notes; nothing a hook outputs
 /// can change the spawn or its result. `outcome` rides the stop event
-/// (`status` finished|failed + a capped `summary`).
+/// (`status` finished|failed + a capped `summary`). `launch` is how
+/// the parent's config-named children run (sandbox, core environment).
 #[allow(clippy::too_many_arguments)] // advisory fan-out: every arg is a distinct engine handle
 async fn fire_subagent_hook(
     hooks: &[crate::config::Hook],
@@ -451,6 +459,7 @@ async fn fire_subagent_hook(
     task: &str,
     outcome: Option<&Result<String, String>>,
     cwd: &std::path::Path,
+    launch: &crate::spawn::ChildLaunch,
 ) {
     if hooks.is_empty() || !features.read().hooks_enabled() {
         return;
@@ -471,9 +480,17 @@ async fn fire_subagent_hook(
             Err(reason) => truncate_for_note(reason, 200),
         });
     }
-    let (failures, _steer) =
-        crate::voice::run_event_scripts(hooks, event, None, &payload, cwd, Some(events), None)
-            .await;
+    let (failures, _steer) = crate::voice::run_event_scripts(
+        hooks,
+        event,
+        None,
+        &payload,
+        cwd,
+        launch,
+        Some(events),
+        None,
+    )
+    .await;
     for reason in failures {
         events
             .send(ka_protocol::Event::Note {
@@ -550,6 +567,7 @@ impl DelegateHand {
                 match entry {
                     Ok(job) => {
                         let name = job.def.name.clone();
+                        let launch = job.source.policy.child_launch();
                         // EXT-01: each fanout leg brackets its own
                         // subagent_start/stop
                         fire_subagent_hook(
@@ -561,6 +579,7 @@ impl DelegateHand {
                             &job.task,
                             None,
                             &job.cwd,
+                            &launch,
                         )
                         .await;
                         let out = run_agent(
@@ -583,6 +602,7 @@ impl DelegateHand {
                             &job.task,
                             Some(&out),
                             &job.cwd,
+                            &launch,
                         )
                         .await;
                         (Some(name), out)
@@ -706,6 +726,21 @@ async fn run_agent(
     (outcome.0, outcome.1, total_usage)
 }
 
+/// The permission mode an isolated delegate's voice runs in: the
+/// parent's own, and only a write-capable one — isolated agents need
+/// `accept_edits` or `allow`. Preserved, never escalated: an
+/// `accept_edits` parent does not hand an isolated agent the
+/// unattended `bash` of `allow` (the ask nobody is there to answer).
+fn isolated_child_mode(parent_mode: ka_protocol::Mode) -> Result<ka_protocol::Mode, String> {
+    match parent_mode {
+        mode @ (ka_protocol::Mode::AcceptEdits | ka_protocol::Mode::Allow) => Ok(mode),
+        _ => Err(
+            "delegate: isolated agents need write access — switch to accept_edits or free mode first (/mode)"
+                .to_string(),
+        ),
+    }
+}
+
 /// Validate a name segment used to construct a worktree directory and
 /// git branch: reject path separators, `..`, leading `-`, and
 /// non-ASCII-safe characters.
@@ -783,19 +818,11 @@ async fn run_agent_once(
     // isolated agents write in a throwaway git worktree on their
     // own branch: they need a repo and write-mode permission
     let mut worktree: Option<std::path::PathBuf> = None;
+    let mut child_mode = parent_mode;
     if def.isolate {
-        if !matches!(
-            parent_mode,
-            ka_protocol::Mode::AcceptEdits | ka_protocol::Mode::Allow
-        ) {
-            return (
-                Err(
-                    "delegate: isolated agents need write access — switch to accept_edits or free mode first (/mode)"
-                        .to_string(),
-                ),
-                None,
-                ka_protocol::Usage::default(),
-            );
+        match isolated_child_mode(parent_mode) {
+            Ok(mode) => child_mode = mode,
+            Err(reason) => return (Err(reason), None, ka_protocol::Usage::default()),
         }
         if !valid_worktree_segment(agent_name) {
             return (
@@ -833,13 +860,9 @@ async fn run_agent_once(
         let mut steers = Vec::new();
         let mut queue = std::collections::VecDeque::new();
         let mut voice = if isolated {
-            // isolated agents may write — inside the worktree only
-            Voice::new(
-                source.catalog,
-                agent_cwd,
-                ka_protocol::Mode::Allow,
-                max_steps,
-            )
+            // isolated agents may write — inside the worktree only, and
+            // in the parent's own write-capable mode (never escalated)
+            Voice::new(source.catalog, agent_cwd, child_mode, max_steps)
         } else {
             Voice::new_readonly(
                 source.catalog,
@@ -1304,6 +1327,30 @@ mod tests {
             "{}",
             out.content
         );
+    }
+
+    /// An isolated delegate keeps its parent's mode: `accept_edits`
+    /// stays `accept_edits` (no unattended bash for the child), `allow`
+    /// stays `allow`, and a read-only or ask parent is refused with the
+    /// instructive error before any worktree is made.
+    #[test]
+    fn isolated_delegate_preserves_the_parent_mode() {
+        assert_eq!(
+            isolated_child_mode(ka_protocol::Mode::AcceptEdits),
+            Ok(ka_protocol::Mode::AcceptEdits)
+        );
+        assert_eq!(
+            isolated_child_mode(ka_protocol::Mode::Allow),
+            Ok(ka_protocol::Mode::Allow)
+        );
+        for refused in [
+            ka_protocol::Mode::Ask,
+            ka_protocol::Mode::Readonly,
+            ka_protocol::Mode::DontAsk,
+        ] {
+            let err = isolated_child_mode(refused).unwrap_err();
+            assert!(err.contains("isolated agents need write access"), "{err}");
+        }
     }
 
     #[test]

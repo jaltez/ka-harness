@@ -3285,6 +3285,144 @@ async fn ext07_turns(
     drop(requests);
 }
 
+/// `skills.lock` is fail-closed where skills load: a pinned skill whose
+/// content changed since the install is refused — said once at startup,
+/// absent from the inventory, and `/skill:<name>` declines with the
+/// refusal (naming `ka skill verify` and `ka skill lock`) instead of
+/// running a hollow prompt. Re-pinned at the content's real digest, the
+/// same skill loads and its `` !`cmd` `` line runs.
+/// (a plain test: the trust override wraps its own single-thread
+/// runtime, so this must not run inside tokio's)
+#[test]
+fn skills_lock_refuses_a_modified_pinned_skill_until_repinned() {
+    let dir = tmp_dir("skills-lock");
+    let skill = dir.join(".ka/skills/locked-helper");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\ndescription: helps with locks\n---\n!`echo locked-ran`\nbody",
+    )
+    .unwrap();
+    let lock = dir.join(".ka/skills.lock");
+    let entry = |sha: &str| {
+        format!(
+            "[[entries]]\nkind = \"skill\"\nname = \"locked-helper\"\n\
+             source = \"https://example.com/locked-helper\"\nsha256 = \"{sha}\"\n\
+             installed_at = \"2026-12-16T00:00:00Z\"\n"
+        )
+    };
+    let sys = Arc::new(RecSysSpeaker {
+        requests: parking_lot::Mutex::new(Vec::new()),
+    });
+
+    ka_engine::trust::test_support::with_trust_file(|_| {
+        ka_engine::trust::approve(&dir);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // pinned at a digest the content does not have
+        std::fs::write(&lock, entry(&"0".repeat(64))).unwrap();
+        rt.block_on(locked_skill_session(dir.clone(), sys.clone(), true));
+        // re-pinned at the digest the content does have
+        let actual = ka_engine::skills_lock::hash_target_sha256(&skill).unwrap();
+        std::fs::write(&lock, entry(&actual)).unwrap();
+        rt.block_on(locked_skill_session(dir.clone(), sys.clone(), false));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One engine session over a project whose `skills.lock` pins
+/// `locked-helper`: `refused` says whether the pin is expected to hold
+/// (the content does not match) or to have been re-pinned.
+async fn locked_skill_session(dir: std::path::PathBuf, sys: Arc<RecSysSpeaker>, refused: bool) {
+    let cfg = ka_engine::Config {
+        cwd: Some(dir.to_string_lossy().into_owned()),
+        model: Some("test/m".into()),
+        ..Default::default()
+    };
+    let mut handle = ka_engine::spawn_with_speaker(
+        cfg,
+        test_catalog(),
+        ka_engine::StrandChoice::New,
+        ka_dialect::Wire::OpenaiChat,
+        sys.clone(),
+    );
+    let mut notes: Vec<String> = Vec::new();
+    let inventory = loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(15), handle.events.recv()).await {
+            Ok(Some(Event::Note { message })) => notes.push(message),
+            Ok(Some(Event::Inventory { skills, .. })) => {
+                break skills.into_iter().map(|s| s.name).collect::<Vec<_>>();
+            }
+            Ok(Some(_)) => continue,
+            _ => panic!("engine ended before the inventory"),
+        }
+    };
+    let before = sys.requests.lock().len();
+    handle
+        .commands
+        .send(Command::Prompt {
+            allowed_tools: None,
+            model: None,
+            text: "use the skill".into(),
+            schema: None,
+            images: Vec::new(),
+            skills: vec!["locked-helper".to_string()],
+        })
+        .await
+        .expect("engine alive");
+    let mut turns = 0usize;
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(15), handle.events.recv()).await {
+            Ok(Some(Event::Idle)) => break,
+            Ok(Some(Event::TurnFinished { .. })) => turns += 1,
+            Ok(Some(Event::Note { message })) => notes.push(message),
+            Ok(Some(_)) => continue,
+            _ => panic!("engine ended before the prompt settled"),
+        }
+    }
+    drop(handle.commands);
+    let requests = sys.requests.lock();
+    let loaded = requests[before..]
+        .iter()
+        .any(|system| system.contains("locked-ran"));
+    if refused {
+        assert!(
+            inventory.iter().all(|name| name != "locked-helper"),
+            "a refused skill is not inventoried: {inventory:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.starts_with("skill locked-helper refused:")
+                    && note.contains("`ka skill verify`")
+                    && note.contains("`ka skill lock locked-helper`")),
+            "startup says the skill is refused and names the fix: {notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.starts_with("skill locked-helper refused:")
+                    && note.ends_with("nothing ran")),
+            "/skill: on a refused skill declines with the refusal: {notes:?}"
+        );
+        assert_eq!(turns, 0, "no hollow turn runs for a refused skill");
+        assert!(!loaded, "the refused skill's body never reaches a prompt");
+    } else {
+        assert!(
+            inventory.iter().any(|name| name == "locked-helper"),
+            "a re-pinned skill is inventoried: {inventory:?}"
+        );
+        assert!(
+            !notes.iter().any(|note| note.contains("refused")),
+            "nothing is refused once the pin matches: {notes:?}"
+        );
+        assert_eq!(turns, 1, "/skill: on a re-pinned skill runs the turn");
+        assert!(loaded, "the re-pinned skill loads and its !`cmd` line runs");
+    }
+}
+
 /// The recording speaker shared by the EXT-07/EXT-09 prompt-capture
 /// contracts.
 struct RecSysSpeaker {

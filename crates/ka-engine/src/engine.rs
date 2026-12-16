@@ -1192,6 +1192,12 @@ async fn run(
     } else {
         config.mcp.clone()
     };
+    // safe mode: `[verify]` commands (the test command, the lint rules)
+    // are user-configured executables — the whole tier goes dark here,
+    // before the engine state and every child template read it
+    if crate::conventions::bare_mode() {
+        config.verify = crate::config::Verify::default();
+    }
     let external_agents = if crate::conventions::bare_mode() || leaf {
         Vec::new()
     } else {
@@ -1337,7 +1343,7 @@ async fn run(
             } else {
                 cwd.join(p)
             };
-            let loaded = crate::contract::load_contract(&full)
+            let loaded = crate::contract::load_contract_for_session(&full)
                 .map_err(|e| -> DynError { format!("[spec] contract {raw:?}: {e}").into() })?;
             voice.set_contract(Some(loaded.clone()));
             Some((loaded, raw.to_string()))
@@ -1783,6 +1789,20 @@ async fn run(
             .push_hand(std::sync::Arc::new(crate::hands::code::CodeHand::new(
                 router, code_cfg,
             )));
+    }
+    // skills a `skills.lock` refused (content changed since the
+    // install) never load — fail closed; each refusal is said once here
+    // (leaf members report through their parent, not their own notes)
+    if !leaf {
+        let (_, refused) = crate::conventions::discover_skills_checked(&ctx.cwd);
+        for refused in refused {
+            ctx.events
+                .send(Event::Note {
+                    message: refused.reason,
+                })
+                .await
+                .ok();
+        }
     }
     // lazy `mcp_call` + meta `mcp` hands: rebuild_mcp_meta_hands — run
     // by ensure_mcp_server on every path that grows the connected set —
@@ -2893,8 +2913,21 @@ async fn handle_command(
             // run a hollow prompt (same admit-time stance as
             // SetFeature: the refusal names the toggle)
             if !skills.is_empty() {
-                let known = crate::conventions::discover_skills(&ctx.cwd);
+                let (known, refused) = crate::conventions::discover_skills_checked(&ctx.cwd);
                 for name in &skills {
+                    // a skill its skills.lock refused (content changed
+                    // since the install) never runs; the refusal names
+                    // the fix
+                    if let Some(refused) = refused.iter().find(|r| &r.name == name) {
+                        ctx.events
+                            .send(Event::Note {
+                                message: format!("{} — nothing ran", refused.reason),
+                            })
+                            .await
+                            .ok();
+                        ctx.events.send(Event::Idle).await.ok();
+                        return Ok(());
+                    }
                     let refusal = {
                         let slot = ctx.voice.feature_slot();
                         let features = slot.read();
@@ -4461,7 +4494,7 @@ async fn handle_command(
                         } else {
                             ctx.cwd.join(p)
                         };
-                        match crate::contract::load_contract(&full) {
+                        match crate::contract::load_contract_for_session(&full) {
                             Ok(contract) => {
                                 let summary = crate::contract::format_summary(&contract, Some(raw));
                                 ctx.voice.set_contract(Some(contract.clone()));
@@ -6707,15 +6740,16 @@ async fn dispatch_turn(
                 // the test can run long: keep serving the command channel
                 // so Esc/abort (and steer/queue input) still work —
                 // an abort cancels the test and skips the fix round
-                let test_fut = tokio::time::timeout(
-                    std::time::Duration::from_secs(900),
-                    tokio::process::Command::new("sh")
-                        .arg("-c")
-                        .arg(&test)
-                        .current_dir(cwd)
-                        .kill_on_drop(true)
-                        .output(),
-                );
+                // a config-named child (`crate::spawn`): the session
+                // sandbox when on, the core environment (never ka's API
+                // keys), its own process group — an abort or the 15-minute
+                // cap kills the whole tree
+                let launch = voice.child_launch();
+                let test_fut = async {
+                    let cmd = crate::spawn::config_child_command(&test, cwd, &launch)?;
+                    crate::spawn::run_to_completion(cmd, std::time::Duration::from_secs(900), "")
+                        .await
+                };
                 tokio::pin!(test_fut);
                 let mut aborted = false;
                 let ran = loop {
@@ -6737,12 +6771,12 @@ async fn dispatch_turn(
                     // aborted: the cancel note goes out with the verdict
                     None => (None, String::new()),
                     Some(ran) => match ran {
-                        Ok(Ok(out)) if out.status.success() => {
+                        Ok(out) if out.status.success() => {
                             let mut text = String::from_utf8_lossy(&out.stdout).to_string();
                             text.push_str(&String::from_utf8_lossy(&out.stderr));
                             (None, crate::verify::summarize_verify_output(true, &text))
                         }
-                        Ok(Ok(out)) => {
+                        Ok(out) => {
                             let mut text = String::from_utf8_lossy(&out.stdout).to_string();
                             text.push_str(&String::from_utf8_lossy(&out.stderr));
                             (
@@ -6754,8 +6788,7 @@ async fn dispatch_turn(
                                 String::new(),
                             )
                         }
-                        Ok(Err(e)) => (Some(format!("failed to spawn: {e}")), String::new()),
-                        Err(_) => (Some("timed out after 15 min".to_string()), String::new()),
+                        Err(e) => (Some(format!("could not run: {e}")), String::new()),
                     },
                 };
                 match verdict {

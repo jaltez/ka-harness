@@ -362,14 +362,20 @@ impl BashHand {
 /// Drop guard for a spawned child: while armed, dropping kills the whole
 /// process tree. Covers every early return and — crucially — the abort
 /// path, where the awaiting future is dropped mid-flight and nothing
-/// else would reap the child.
-struct KillGuard {
+/// else would reap the child. The child must lead its own process group
+/// (`process_group(0)`), as the bash hand's and every config-named
+/// child's do.
+pub(crate) struct KillGuard {
     pid: Option<u32>,
     armed: bool,
 }
 
 impl KillGuard {
-    fn disarm(&mut self) {
+    pub(crate) fn armed(pid: Option<u32>) -> Self {
+        Self { pid, armed: true }
+    }
+
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }

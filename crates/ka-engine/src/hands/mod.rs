@@ -296,6 +296,15 @@ pub struct HandContext {
     pub shell_env: crate::config::ShellEnvPolicy,
 }
 
+impl HandContext {
+    /// How the config-named children of this session launch
+    /// (`[verify]`, `[[hooks]]`, SKILL.md `` !`cmd` ``): the sandbox and
+    /// `[shell]` policies in force here — see [`crate::spawn`].
+    pub fn child_launch(&self) -> crate::spawn::ChildLaunch {
+        crate::spawn::ChildLaunch::new(self.sandbox.clone(), self.shell_env.clone())
+    }
+}
+
 /// The read ledger: files the model has read, with their stamps. Edits
 /// refuse files that are absent (read first) or changed since read.
 #[derive(Debug, Default)]

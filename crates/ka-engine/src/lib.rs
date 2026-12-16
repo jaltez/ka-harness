@@ -23,6 +23,8 @@ pub mod mcp_oauth;
 pub mod metrics;
 pub mod output_filter;
 pub mod readers;
+pub mod skills_lock;
+pub mod spawn;
 pub mod trust;
 pub mod verify;
 pub mod voice;

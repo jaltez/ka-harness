@@ -75,6 +75,17 @@ pub fn load_contract(path: &Path) -> Result<TaskContract, String> {
     parse_contract(&text, &origin, is_markdown)
 }
 
+/// [`load_contract`] for a live session. In safe mode the contract's gate
+/// posture stays (paths, diff budget, human approvals) but its `verify`
+/// command — a user-configured executable — is stripped and never runs.
+pub fn load_contract_for_session(path: &Path) -> Result<TaskContract, String> {
+    let mut contract = load_contract(path)?;
+    if crate::conventions::bare_mode() {
+        contract.verify = None;
+    }
+    Ok(contract)
+}
+
 /// Parse a [`TaskContract`] from text. Unknown fields are hard errors carrying
 /// exact 1-based file line numbers.
 pub fn parse_contract(text: &str, origin: &str, is_markdown: bool) -> Result<TaskContract, String> {

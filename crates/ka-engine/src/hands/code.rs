@@ -578,6 +578,7 @@ impl CodeRouter {
             name,
             args,
             &hctx.cwd,
+            &hctx.child_launch(),
             Some(&self.events),
             None,
         )

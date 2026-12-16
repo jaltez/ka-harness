@@ -658,3 +658,146 @@ async fn safe_mode_hides_external_agent_hand() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One engine turn that edits `v.txt` (read, then edit) under the given
+/// `[verify]` + `[spec] contract` config, settled to `Idle`.
+#[allow(clippy::await_holding_lock)]
+async fn editing_turn(cwd: &std::path::Path, with_contract: bool) {
+    use ka_protocol::{Command, Event};
+    let cfg = ka_engine::Config {
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        model: Some("test/m".into()),
+        verify: ka_engine::config::Verify {
+            test: Some(format!("touch {}", cwd.join("verify-test-ran").display())),
+            lints: vec![ka_engine::config::LintRule {
+                pattern: "v.txt".into(),
+                command: format!("touch {}", cwd.join("verify-lint-ran").display()),
+            }],
+            ..Default::default()
+        },
+        spec: ka_engine::config::Spec {
+            contract: with_contract.then(|| "contract.toml".to_string()),
+        },
+        ..Default::default()
+    };
+    let speaker = std::sync::Arc::new(BareReviewSpeaker {
+        calls: parking_lot::Mutex::new(std::collections::VecDeque::from([
+            ("read", serde_json::json!({"path": "v.txt"})),
+            (
+                "edit",
+                serde_json::json!({"path": "v.txt", "old": "alpha", "new": "ALPHA"}),
+            ),
+        ])),
+        verdict: "",
+    });
+    let mut handle = ka_engine::spawn_with_speaker(
+        cfg,
+        bare_catalog(),
+        ka_engine::StrandChoice::New,
+        ka_dialect::Wire::OpenaiChat,
+        speaker,
+    );
+    handle
+        .commands
+        .send(Command::Prompt {
+            allowed_tools: None,
+            model: None,
+            text: "edit the file".into(),
+            schema: None,
+            images: Vec::new(),
+            skills: Vec::new(),
+        })
+        .await
+        .expect("engine alive");
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(15), handle.events.recv()).await {
+            Ok(Some(Event::Idle)) => break,
+            Ok(Some(_)) => continue,
+            _ => panic!("engine ended before the turn settled"),
+        }
+    }
+}
+
+/// `[verify]` runs user-configured executables, so safe mode keeps the
+/// whole tier off: the test command, the `[[verify.lints]]` rules and a
+/// task contract's `verify` never run there. Outside safe mode the same
+/// config runs all three — the control that proves the gate is safe
+/// mode and not the fixture.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn safe_mode_never_runs_verify_test_lints_or_contract_verify() {
+    let guard = BareModeGuard::new(false);
+    let dir = std::env::temp_dir().join(format!("ka-bare-verify-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let markers = [
+        dir.join("verify-test-ran"),
+        dir.join("verify-lint-ran"),
+        dir.join("contract-verify-ran"),
+    ];
+    std::fs::write(
+        dir.join("contract.toml"),
+        format!(
+            "outcome = \"keep it green\"\nverify = \"touch {}\"\n",
+            dir.join("contract-verify-ran").display()
+        ),
+    )
+    .unwrap();
+    let reset = || {
+        for marker in &markers {
+            let _ = std::fs::remove_file(marker);
+        }
+        std::fs::write(dir.join("v.txt"), "alpha\n").unwrap();
+    };
+
+    // control: outside safe mode the lint rides the edit and the verify
+    // round runs the test command
+    reset();
+    editing_turn(&dir, false).await;
+    assert!(markers[0].exists(), "[verify] test runs outside safe mode");
+    assert!(
+        markers[1].exists(),
+        "[[verify.lints]] runs outside safe mode"
+    );
+    assert!(!markers[2].exists(), "no contract was configured");
+
+    // safe mode: same edits, no verify command and no lint
+    guard.set(true);
+    reset();
+    editing_turn(&dir, false).await;
+    assert_eq!(
+        std::fs::read_to_string(dir.join("v.txt")).unwrap(),
+        "ALPHA\n",
+        "the edit itself ran — only the commands stayed off"
+    );
+    assert!(
+        markers.iter().all(|m| !m.exists()),
+        "safe mode never runs [verify] test or [[verify.lints]]: {markers:?}"
+    );
+
+    // safe mode: a contract's gate posture loads, its `verify` does not run
+    reset();
+    editing_turn(&dir, true).await;
+    assert!(
+        markers.iter().all(|m| !m.exists()),
+        "safe mode never runs a contract's verify: {markers:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("v.txt")).unwrap(),
+        "ALPHA\n"
+    );
+
+    // control: the same contract runs its verify outside safe mode
+    guard.set(false);
+    reset();
+    editing_turn(&dir, true).await;
+    assert!(
+        markers[2].exists(),
+        "the contract verify runs outside safe mode"
+    );
+    assert!(
+        markers[1].exists(),
+        "the lint rides the edit outside safe mode"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

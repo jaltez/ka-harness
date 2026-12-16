@@ -407,6 +407,19 @@ pub struct Skill {
     pub max_tokens: Option<usize>,
 }
 
+/// One discovered skill that its `skills.lock` refused (see
+/// [`crate::skills_lock`]): a pinned skill whose content changed since
+/// the install never loads — not listed, not routable, not invocable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedSkill {
+    /// Skill name (directory name).
+    pub name: String,
+    /// The SKILL.md path that was not loaded.
+    pub path: PathBuf,
+    /// Why it was refused and the commands that resolve it.
+    pub reason: String,
+}
+
 /// The SKILL.md frontmatter ka reads (no YAML dep, line-based like the
 /// rule-file parser).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -477,9 +490,19 @@ pub fn parse_skill_frontmatter(content: &str) -> (SkillFrontmatter, String) {
 
 /// Discover SKILL.md skills across ka-native and ecosystem directories.
 /// Progressive disclosure: only name+description+path reach the prompt.
+/// A skill its `skills.lock` refuses never appears (see
+/// [`discover_skills_checked`]).
 pub fn discover_skills(cwd: &Path) -> Vec<Skill> {
+    discover_skills_checked(cwd).0
+}
+
+/// [`discover_skills`] plus every skill a `skills.lock` refused:
+/// fail closed — a pinned skill whose content changed since the install
+/// is not listed, not routable and not invocable, and the refusal names
+/// the fix. Empty in safe mode (no skills at all).
+pub fn discover_skills_checked(cwd: &Path) -> (Vec<Skill>, Vec<RefusedSkill>) {
     if bare_mode() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let project_trusted = crate::trust::project_trusted(cwd);
     let home = std::env::var("HOME").map(PathBuf::from).ok();
@@ -498,7 +521,7 @@ pub fn discover_skills(cwd: &Path) -> Vec<Skill> {
         ],
         None => Vec::new(),
     };
-    discover_skills_scoped(project, user, project_trusted)
+    discover_skills_scoped_checked(project, user, project_trusted)
 }
 
 /// [`discover_skills`] with explicit roots and trust decision: untrusted
@@ -512,12 +535,23 @@ pub fn discover_skills_scoped(
     user: Vec<PathBuf>,
     project_trusted: bool,
 ) -> Vec<Skill> {
+    discover_skills_scoped_checked(project, user, project_trusted).0
+}
+
+/// [`discover_skills_scoped`] plus the skills `skills.lock` refused.
+pub fn discover_skills_scoped_checked(
+    project: Vec<PathBuf>,
+    user: Vec<PathBuf>,
+    project_trusted: bool,
+) -> (Vec<Skill>, Vec<RefusedSkill>) {
     let project = if project_trusted { project } else { Vec::new() };
-    let mut skills = discover_skills_in(project);
+    let (mut skills, mut refused) = discover_skills_in_checked(project);
     if skills.len() < SKILL_CATALOG_CAP {
         let taken: std::collections::HashSet<String> =
             skills.iter().map(|s| s.name.clone()).collect();
-        for skill in discover_skills_in(user) {
+        let (user_skills, user_refused) = discover_skills_in_checked(user);
+        refused.extend(user_refused);
+        for skill in user_skills {
             if skills.len() >= SKILL_CATALOG_CAP {
                 break;
             }
@@ -527,7 +561,7 @@ pub fn discover_skills_scoped(
         }
         skills.sort_by(|a, b| a.name.cmp(&b.name));
     }
-    skills
+    (skills, refused)
 }
 
 /// Merge pre-gated project roots with always-on user roots; earlier roots
@@ -557,13 +591,26 @@ fn skill_source(root: &Path) -> String {
 
 /// Skill discovery against explicit roots (tests).
 pub fn discover_skills_in(roots: Vec<PathBuf>) -> Vec<Skill> {
+    discover_skills_in_checked(roots).0
+}
+
+/// [`discover_skills_in`] plus the skills their root's `skills.lock`
+/// refused. A `skills` directory is governed by the `skills.lock` of its
+/// parent (`.ka/skills` → `.ka/skills.lock`, `~/.config/ka/skills` →
+/// `~/.config/ka/skills.lock`); other directories carry no lockfile.
+pub fn discover_skills_in_checked(roots: Vec<PathBuf>) -> (Vec<Skill>, Vec<RefusedSkill>) {
     let mut skills: Vec<Skill> = Vec::new();
+    let mut refused: Vec<RefusedSkill> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for root in roots {
         let Ok(entries) = std::fs::read_dir(&root) else {
             continue;
         };
         let source = skill_source(&root);
+        let locks = root
+            .parent()
+            .filter(|_| root.file_name().is_some_and(|n| n == "skills"))
+            .map(crate::skills_lock::SkillLocks::load);
         for entry in entries.flatten() {
             let dir = entry.path();
             let skill_md = dir.join("SKILL.md");
@@ -573,6 +620,19 @@ pub fn discover_skills_in(roots: Vec<PathBuf>) -> Vec<Skill> {
             let name = entry.file_name().to_string_lossy().into_owned();
             if !seen.insert(name.clone()) {
                 continue; // first root wins (project > user)
+            }
+            if let Some(locks) = &locks {
+                let verdict = locks.verdict(&name, &dir);
+                if let Some(reason) = verdict.refusal(&name, locks.path()) {
+                    // the name stays taken: a same-named skill in a later
+                    // root must not quietly stand in for a refused one
+                    refused.push(RefusedSkill {
+                        name,
+                        path: skill_md,
+                        reason,
+                    });
+                    continue;
+                }
             }
             let Ok(content) = std::fs::read_to_string(&skill_md) else {
                 continue;
@@ -594,7 +654,7 @@ pub fn discover_skills_in(roots: Vec<PathBuf>) -> Vec<Skill> {
     }
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     skills.truncate(SKILL_CATALOG_CAP);
-    skills
+    (skills, refused)
 }
 
 /// Catalog cap for skill discovery: the model sees at most this many

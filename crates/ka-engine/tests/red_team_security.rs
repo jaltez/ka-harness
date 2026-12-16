@@ -1463,3 +1463,261 @@ for line in sys.stdin:
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+/// One scripted tool call, then a final text reply on every later
+/// request.
+struct OneCall {
+    tool: &'static str,
+    args: serde_json::Value,
+    fired: std::sync::atomic::AtomicBool,
+}
+
+impl OneCall {
+    fn speaker(
+        tool: &'static str,
+        args: serde_json::Value,
+    ) -> std::sync::Arc<dyn ka_dialect::speaker::Speaker> {
+        std::sync::Arc::new(Self {
+            tool,
+            args,
+            fired: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
+impl ka_dialect::speaker::Speaker for OneCall {
+    fn speak<'a>(
+        &'a self,
+        _req: ka_dialect::speaker::SpeakRequest,
+        out: tokio::sync::mpsc::Sender<ka_dialect::speaker::StreamEvent>,
+    ) -> ka_dialect::speaker::SpeakFuture<'a> {
+        use ka_dialect::speaker::{StreamEvent, ToolCall};
+        use ka_protocol::{Stop, Usage};
+        use std::sync::atomic::Ordering;
+        Box::pin(async move {
+            if self.fired.swap(true, Ordering::SeqCst) {
+                out.send(StreamEvent::Text("done".into())).await.ok();
+            } else {
+                out.send(StreamEvent::Call(ToolCall {
+                    id: "c1".into(),
+                    tool: self.tool.into(),
+                    arguments: self.args.clone(),
+                }))
+                .await
+                .ok();
+            }
+            out.send(StreamEvent::Finished {
+                stop: Stop::Done,
+                usage: Usage::default(),
+            })
+            .await
+            .ok();
+        })
+    }
+}
+
+fn red_team_catalog() -> ka_dialect::Catalog {
+    ka_dialect::Catalog::parse(
+        "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 1000000\n",
+    )
+    .unwrap_or_else(|e| panic!("catalog: {e}"))
+}
+
+/// A `Mode::Allow` voice over the scripted speaker.
+fn allow_voice(
+    cwd: PathBuf,
+    speaker: std::sync::Arc<dyn ka_dialect::speaker::Speaker>,
+) -> ka_engine::voice::Voice {
+    ka_engine::voice::Voice::new(red_team_catalog(), cwd, ka_protocol::Mode::Allow, 5)
+        .with_speaker(ka_dialect::Wire::OpenaiChat, speaker)
+}
+
+/// Drive one turn (asks are never answered: none must be posed);
+/// returns its events.
+async fn drive_allow_turn(
+    voice: &mut ka_engine::voice::Voice,
+    prompt: &str,
+) -> Vec<ka_protocol::Event> {
+    use ka_protocol::{Command, Event};
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<Command>(16);
+    let (evt_tx, mut evt_rx) = tokio::sync::mpsc::channel::<Event>(256);
+    let mut steers = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut guards = ka_engine::voice::GuardRuntime::default();
+    let fut = voice.turn(
+        "test/m",
+        prompt.to_string(),
+        &mut cmd_rx,
+        &evt_tx,
+        &mut steers,
+        &mut queue,
+        &mut guards,
+        None,
+        Vec::new(),
+    );
+    tokio::pin!(fut);
+    let mut events = Vec::new();
+    loop {
+        tokio::select! {
+            biased;
+            evt = evt_rx.recv() => match evt {
+                Some(e) => events.push(e),
+                None => break,
+            },
+            _ = &mut fut => {
+                while let Ok(e) = evt_rx.try_recv() {
+                    events.push(e);
+                }
+                break;
+            }
+        }
+    }
+    drop(cmd_tx);
+    events
+}
+
+/// `execute_approved` runs bash on the SESSION's BashHand: the child
+/// shell keeps its `KA_SESSION_MCP` prelude (the admitted MCP servers).
+/// A default-constructed hand carries an empty slot and strips it, so a
+/// `ka mcp` grandchild lost the session's toggles.
+#[tokio::test]
+async fn approved_bash_keeps_the_session_mcp_prelude() -> Result<(), String> {
+    let ws = tmp_dir("session-mcp")?;
+    let out = ws.join("env.txt");
+    let mut voice = allow_voice(
+        ws.clone(),
+        OneCall::speaker(
+            "bash",
+            serde_json::json!({
+                "command": format!("printenv KA_SESSION_MCP > {}", out.display())
+            }),
+        ),
+    );
+    voice.set_session_mcp_servers(vec!["github".to_string()], false);
+    drive_allow_turn(&mut voice, "go").await;
+    let env = std::fs::read_to_string(&out).map_err(|e| format!("read env: {e}"))?;
+    assert!(
+        env.contains("github"),
+        "the child shell must carry the session's admitted MCP servers: {env:?}"
+    );
+    let _ = std::fs::remove_dir_all(&ws);
+    Ok(())
+}
+
+/// HTTP `[[hooks]]` go out through the DNS-pinned client: a loopback hook
+/// server is served as before, but a loopback port registered as a ka
+/// control port (`ka serve`) is refused before anything is sent — a
+/// configured hook URL is no path back into ka's control plane.
+#[tokio::test]
+async fn http_hooks_reach_loopback_but_never_a_control_port() -> Result<(), String> {
+    use ka_engine::config::{Hook, HookEvent};
+    use ka_protocol::Event;
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A loopback HTTP server answering every request with a steering note.
+    async fn serve_note() -> Result<std::net::SocketAddr, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(2), socket.read(&mut buf)).await;
+                    let body = r#"{"note":"served"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        Ok(addr)
+    }
+
+    let ws = tmp_dir("http-hooks")?;
+    std::fs::write(ws.join("note.txt"), "x").map_err(|e| format!("write: {e}"))?;
+    let hook_for = |url: String| Hook {
+        event: HookEvent::PreToolUse,
+        tool: Some("read".into()),
+        command: String::new(),
+        timeout_secs: None,
+        async_: None,
+        url: Some(url),
+        incident: None,
+        expires_after_model: None,
+    };
+    // a loopback hook server is served: its steering note reaches the transcript
+    let served = serve_note().await?;
+    let mut voice = allow_voice(
+        ws.clone(),
+        OneCall::speaker("read", serde_json::json!({"path": "note.txt"})),
+    );
+    voice.set_hooks(vec![hook_for(format!("http://{served}/hook"))]);
+    let events = drive_allow_turn(&mut voice, "go").await;
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::Note { message } if message == "hook: served"
+        )),
+        "the loopback hook server is reached and steers: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::CallOutput { is_error: true, .. })),
+        "nothing was blocked: {events:?}"
+    );
+
+    // a loopback port registered as a ka control port: refused unsent
+    let control = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind: {e}"))?;
+    let port = control
+        .local_addr()
+        .map_err(|e| format!("addr: {e}"))?
+        .port();
+    let control_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let hits = control_hits.clone();
+        tokio::spawn(async move {
+            // hold the port: a connection here would mean the refusal
+            // came too late
+            while let Ok((socket, _)) = control.accept().await {
+                hits.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+    }
+    ka_sandbox::register_control_port(port);
+    let mut voice = allow_voice(
+        ws.clone(),
+        OneCall::speaker("read", serde_json::json!({"path": "note.txt"})),
+    );
+    voice.set_hooks(vec![hook_for(format!("http://127.0.0.1:{port}/hook"))]);
+    let events = drive_allow_turn(&mut voice, "go").await;
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::CallOutput { is_error: true, excerpt, .. }
+                if excerpt.contains("blocked by hook")
+                    && excerpt.contains("control port")
+                    && excerpt.contains(&port.to_string())
+        )),
+        "a hook URL on a ka control port is refused by name: {events:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        control_hits.load(Ordering::SeqCst),
+        0,
+        "nothing may be sent to a control port"
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+    Ok(())
+}
