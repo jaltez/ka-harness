@@ -41,6 +41,8 @@ pub mod snapshots;
 pub mod tangential;
 pub mod tasks;
 pub mod teams;
+#[cfg(test)]
+pub(crate) mod test_bridge;
 pub mod todo;
 pub mod tool_search;
 pub mod web;

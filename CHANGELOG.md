@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Security — sandbox containment hardening
+- **bwrap domain proxy isolation**: a domain-restricted policy (`[sandbox] net_allow_domains` / `net_deny_domains`) no longer emits `--share-net`, which undid `--unshare-all` and let any child ignoring `HTTP_PROXY` (`curl --noproxy '*'`, raw sockets, `dig`) bypass the domain filter and reach host loopback services such as `ka serve`'s control port. The child now stays in an unshared network namespace and reaches the proxy through a sandbox-internal bridge (`ka ka-sandbox-proxy-bridge`, the sandbox init) that relays a namespace-local `127.0.0.1:<port>` to the host proxy over a unix socket in a private 0700 directory mounted read-only into the sandbox — raw TCP, UDP/DNS and `--noproxy` all fail with "network unreachable" or "connection refused". The proxy serves the unix transport with the same filter, rebinding guard and control-plane refusal.
+- **`protect_git_internals` covers the whole git plumbing** on every backend: worktree/submodule pointer FILES and the git dirs they name, `commondir`, `config.worktree`, `info`, submodule git dirs and linked worktrees, a missing `hooks`/`config`/`config.worktree` created so exists()-gated overlays can cover them, and every ancestor repository between a writable root and the cwd. Landlock fails closed on a `.git` pointer file or symlink too. `GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_CONFIG_*`, `GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_EXEC_PATH` and `GIT_TEMPLATE_DIR` are stripped from sandboxed children while the protection is on.
+- **Environment hygiene**: credential-bearing variables (`*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_CREDENTIAL*`, `KA_SERVE_TOKEN`) are never offered as expansion grants, never ride an env pass-through, and are stripped (`env -u`, names only) from children of env-inheriting backends (firejail, seatbelt); the seatbelt profile denies reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.config/ka` and ka's MCP token directory unless the allowlist explicitly covers one.
+- **Landlock honesty**: the ruleset status returned by `restrict_self()` is checked — a ruleset that enforced nothing refuses to run; a requested network denial the kernel cannot deliver (ABI < 4, Linux < 6.7) is logged as a downgrade for a plain fs policy and refused for a domain-scoped one; `caps()` no longer pretends landlock denies network there. `Scope::Signal` and `Scope::AbstractUnixSocket` are requested (Linux ≥ 6.12): sandboxed children cannot signal processes outside the sandbox or connect to abstract unix sockets opened outside it.
+- **Firejail** passes `--net=none` whenever the policy denies network (a fresh namespace whose loopback is not the host's), keeping the loopback only when a domain policy needs the proxy.
+- **Proxy locality table**: RFC 8215 local-use NAT64 `64:ff9b:1::/48` and deprecated site-local `fec0::/10` are classified local (the web hand's SSRF table gains site-local parity).
+- **`monitor`** passes `KA_CONTROL_PORTS` to its children (bash and `external_agent` parity), so nested proxies refuse the control plane.
+- **`external_agent`**: the optional `cwd` must stay inside the project root (traversal, absolute paths and symlink escapes are refused before anything is spawned), and `allow_permissions = true` no longer approves blindly — a tool call that trips a hardstop, writes a protected path or reads a sensitive one is refused and the refusal is reported to the model with its reason.
+
 ## 0.14.1 — 2026-12-13
 
 ### Fixed

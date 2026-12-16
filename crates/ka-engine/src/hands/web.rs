@@ -629,6 +629,8 @@ pub(crate) fn is_private_ip(ip: IpAddr) -> bool {
                 || (s[0] & 0xfe00) == 0xfc00 // unique-local fc00::/7
                 || (s[0] & 0xffc0) == 0xfe80
             // link-local fe80::/10
+                || (s[0] & 0xffc0) == 0xfec0
+            // deprecated site-local fec0::/10 (same class as the sandbox proxy's table)
             {
                 return true;
             }

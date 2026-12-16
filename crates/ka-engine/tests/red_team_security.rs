@@ -240,6 +240,9 @@ fn web_ssrf_matrix_blocks_private_and_obfuscated_hosts() {
         "http://127.1/",
         "http://100.64.0.1/",
         "http://[64:ff9b::169.254.169.254]/",
+        "http://[64:ff9b:1::a9fe:a9fe]/",
+        "http://[fec0::1]/",
+        "http://[feff::1]/",
     ];
     for url in blocked {
         assert!(
@@ -1334,6 +1337,128 @@ async fn code_script_cannot_bypass_protected_read() -> Result<(), String> {
     assert!(
         code_output.contains("denied") && code_output.contains("PROTECTED READ"),
         "QuickJS code script must NOT silently read /proc/self/environ in Mode::Allow (got: {code_output:?})"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// CVE-2026-82533: the monitor hand passes the registered loopback
+/// control-plane ports to its children exactly like bash, so a proxy
+/// nested inside a monitored command refuses the ka control plane.
+#[tokio::test]
+async fn monitor_children_inherit_registered_control_ports() -> Result<(), String> {
+    let ctrl = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+    let port = ctrl
+        .local_addr()
+        .map_err(|e| format!("local_addr: {e}"))?
+        .port();
+    ka_sandbox::register_control_port(port);
+    let table = Arc::new(MonitorTable::new());
+    let hand = MonitorHand::new(table.clone());
+    let dir = tmp_dir("monitor-ctrl-ports")?;
+    let ctx = test_hand_ctx(dir.clone());
+    let out = hand
+        .execute(
+            &serde_json::json!({"command": "printenv KA_CONTROL_PORTS"}),
+            &ctx,
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let id = out
+        .content
+        .split(' ')
+        .nth(1)
+        .unwrap_or_default()
+        .to_string();
+    let mut seen = String::new();
+    for _ in 0..200 {
+        if let Ok(read) = table.read(&id, 0) {
+            if read.exit_code.is_some() {
+                seen = read.text;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ports: Vec<&str> = seen.trim().split(',').collect();
+    assert!(
+        ports.contains(&port.to_string().as_str()),
+        "the monitored child must see the registered control port {port}: {seen:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The external-agent hand does the same for the ACP child.
+#[tokio::test]
+async fn external_agent_children_inherit_registered_control_ports() -> Result<(), String> {
+    let python = std::process::Command::new("python3")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !python {
+        return Ok(());
+    }
+    let ctrl = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+    let port = ctrl
+        .local_addr()
+        .map_err(|e| format!("local_addr: {e}"))?
+        .port();
+    ka_sandbox::register_control_port(port);
+    let script = r#"
+import json, os, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"protocolVersion": 2}})
+    elif m == "session/new":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "ports-1"}})
+    elif m == "session/prompt":
+        text = "ports=" + (os.environ.get("KA_CONTROL_PORTS") or "unset")
+        send({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": text},
+        }}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}})
+        break
+"#;
+    let agent = ka_engine::config::ExternalAgentConfig {
+        name: "env".to_string(),
+        command: "python3".to_string(),
+        args: vec!["-u".to_string(), "-c".to_string(), script.to_string()],
+        timeout_secs: Some(15),
+        description: None,
+        allow_permissions: None,
+    };
+    let hand = ka_engine::hands::external_acp::ExternalAcpHand::new(
+        vec![agent],
+        ka_engine::features::FeatureToggles::slot(Vec::new()),
+    );
+    let dir = tmp_dir("acp-ctrl-ports")?;
+    let ctx = test_hand_ctx(dir.clone());
+    let out = hand
+        .execute(
+            &serde_json::json!({"agent": "env", "prompt": "report env"}),
+            &ctx,
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let Some(list) = out.content.trim().strip_prefix("ports=") else {
+        panic!("unexpected agent output: {}", out.content);
+    };
+    let ports: Vec<&str> = list.trim().split(',').collect();
+    assert!(
+        ports.contains(&port.to_string().as_str()),
+        "the ACP child must see the registered control port {port}: {list:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())

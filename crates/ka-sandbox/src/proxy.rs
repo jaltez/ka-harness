@@ -10,13 +10,24 @@
 //! **Honest enforcement statement:** the filter lives INSIDE the proxy.
 //! A child that ignores proxy environment variables reaches the network
 //! directly whenever the enforcement backend permits raw sockets (the
-//! landlock trampoline allows TCP connect only to the proxy port, bwrap
-//! shares the network so the loopback proxy is reachable, firejail never
-//! denies network in the fs tier). Tools that respect proxy env are
-//! filtered; raw-socket programs are not — this is documented behavior,
-//! not an oversight. The proxy never MITMs: CONNECT tunnels are pure
-//! byte pass-through after the host check (no TLS interception, no
+//! landlock trampoline allows TCP connect only to the proxy port on
+//! kernels with network support; firejail never denies network for a
+//! domain-restricted policy). Tools that respect proxy env are filtered;
+//! raw-socket programs are not — this is documented behavior, not an
+//! oversight. The proxy never MITMs: CONNECT tunnels are pure byte
+//! pass-through after the host check (no TLS interception, no
 //! certificates).
+//!
+//! **bwrap is the exception:** a domain-restricted policy there keeps
+//! the child in an `--unshare-net` namespace with no route out and no
+//! host loopback, so nothing can bypass the proxy — raw sockets, UDP,
+//! `curl --noproxy '*'` all fail with "network unreachable". The child
+//! reaches the proxy through a sandbox-internal bridge (`trampoline`'s
+//! `ka-sandbox-proxy-bridge`) that relays a namespace-local
+//! `127.0.0.1:<port>` byte-for-byte to this listener over a unix
+//! socket ([`proxy_bridge`]), bound in a private 0700
+//! directory and mounted read-only into the sandbox. Both transports
+//! are served by the one filter below.
 //!
 //! Per-connection flow: parse target → domain filter (deny beats allow;
 //! an empty allow list means "everything except denied") → resolve the
@@ -28,6 +39,9 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -195,12 +209,11 @@ pub fn ip_is_local(ip: IpAddr) -> bool {
             if mapped {
                 return ip_is_local(IpAddr::V4(Ipv4Addr::new(o[12], o[13], o[14], o[15])));
             }
+            // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+            // (RFC 8215) — both embed an IPv4 target that can be loopback
             let nat64 = seg[0] == 0x0064
                 && seg[1] == 0xff9b
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0;
+                && (seg[2] == 0x0001 || seg[2..6] == [0, 0, 0, 0]);
             let ipv4_compat = o[..12] == [0; 12] && o[12..] != [0; 4];
             let six_to_four = seg[0] == 0x2002;
             let teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
@@ -209,6 +222,7 @@ pub fn ip_is_local(ip: IpAddr) -> bool {
                 || v6.is_multicast()
                 || (o[0] & 0xfe) == 0xfc // fc00::/7 unique local
                 || (o[0] == 0xfe && (o[1] & 0xc0) == 0x80) // fe80::/10 link local
+                || (o[0] == 0xfe && (o[1] & 0xc0) == 0xc0) // fec0::/10 deprecated site local
                 || nat64
                 || ipv4_compat
                 || six_to_four
@@ -359,13 +373,185 @@ impl Drop for ConnGuard {
     }
 }
 
+/// One proxied client connection: a loopback TCP peer, or — on unix —
+/// the sandbox-internal bridge relaying a bwrap network namespace over
+/// the host-side unix listener (`NetProxy::bridge_socket`). Both
+/// transports run through the same filter and control-plane checks.
+pub(crate) enum Peer {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl Read for Peer {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Peer::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            Peer::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Peer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Peer::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            Peer::Unix(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Peer::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            Peer::Unix(s) => s.flush(),
+        }
+    }
+}
+
+/// The socket surface the serving code needs, so ONE request parser and
+/// pump serve both transports (`TcpStream` directly, [`Peer`] for the
+/// client leg).
+trait Relay: Read + Write + Send {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+    fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()>;
+    fn try_clone(&self) -> std::io::Result<Self>
+    where
+        Self: Sized;
+}
+
+impl Relay for TcpStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        TcpStream::set_write_timeout(self, timeout)
+    }
+    fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        TcpStream::shutdown(self, how)
+    }
+    fn try_clone(&self) -> std::io::Result<Self> {
+        TcpStream::try_clone(self)
+    }
+}
+
+impl Relay for Peer {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Peer::Tcp(s) => s.set_read_timeout(timeout),
+            #[cfg(unix)]
+            Peer::Unix(s) => s.set_read_timeout(timeout),
+        }
+    }
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Peer::Tcp(s) => s.set_write_timeout(timeout),
+            #[cfg(unix)]
+            Peer::Unix(s) => s.set_write_timeout(timeout),
+        }
+    }
+    fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        match self {
+            Peer::Tcp(s) => s.shutdown(how),
+            #[cfg(unix)]
+            Peer::Unix(s) => s.shutdown(how),
+        }
+    }
+    fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            Peer::Tcp(s) => s.try_clone().map(Peer::Tcp),
+            #[cfg(unix)]
+            Peer::Unix(s) => s.try_clone().map(Peer::Unix),
+        }
+    }
+}
+
+/// The host-side unix listener a sandbox bridge relays to (unix only).
+#[cfg(unix)]
+#[derive(Debug)]
+struct Bridge {
+    /// Private 0700 directory holding the socket; removed on drop.
+    dir: PathBuf,
+    /// The socket path bwrap mounts read-only into the sandbox.
+    path: PathBuf,
+    accept: std::thread::JoinHandle<()>,
+}
+
 /// A live loopback proxy instance. Dropping it stops the listener and
 /// wakes the accept loop; in-flight tunnels are allowed to finish.
 #[derive(Debug)]
 pub struct NetProxy {
     addr: SocketAddr,
+    /// Read only where a bridge socket can exist ([`Self::bridge_socket`]).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    filter: DomainFilter,
     shutdown: Arc<AtomicBool>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    active: Arc<AtomicUsize>,
     accept: Option<std::thread::JoinHandle<()>>,
+    #[cfg(unix)]
+    bridge: Option<Bridge>,
+}
+
+/// Serve one non-blocking listener until `shutdown` is raised: every
+/// connection `poll` yields gets its own thread, bounded by
+/// [`MAX_CONCURRENT_CONNS`]. `poll` returns `None` while the listener is
+/// idle (a non-blocking accept that has nothing yet).
+fn spawn_accept_thread(
+    name: &str,
+    filter: DomainFilter,
+    shutdown: Arc<AtomicBool>,
+    active: Arc<AtomicUsize>,
+    poll: impl Fn() -> Option<Peer> + Send + 'static,
+) -> Result<std::thread::JoinHandle<()>, String> {
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            while !shutdown.load(Ordering::Relaxed) {
+                match poll() {
+                    Some(peer) => {
+                        let _ = peer.set_nonblocking(false);
+                        let prev = active.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_CONCURRENT_CONNS {
+                            active.fetch_sub(1, Ordering::AcqRel);
+                            let mut peer = peer;
+                            let _ = peer.set_write_timeout(Some(Duration::from_secs(1)));
+                            respond(
+                                &mut peer,
+                                "503 Service Unavailable",
+                                "sandbox proxy: too many concurrent connections",
+                            );
+                            continue;
+                        }
+                        let guard = ConnGuard(active.clone());
+                        let filter = filter.clone();
+                        let shutdown = shutdown.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("ka-sbx-conn".into())
+                            .spawn(move || {
+                                let _guard = guard;
+                                serve_connection(peer, filter, shutdown);
+                            });
+                    }
+                    // nonblocking accept: idle poll at 50 ms — shutdown
+                    // is observed within one tick
+                    None => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        })
+        .map_err(|e| format!("sandbox proxy: spawn accept thread: {e}"))
+}
+
+impl Peer {
+    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        match self {
+            Peer::Tcp(s) => s.set_nonblocking(nonblocking),
+            #[cfg(unix)]
+            Peer::Unix(s) => s.set_nonblocking(nonblocking),
+        }
+    }
 }
 
 impl NetProxy {
@@ -381,49 +567,22 @@ impl NetProxy {
             .set_nonblocking(true)
             .map_err(|e| format!("sandbox proxy: nonblocking: {e}"))?;
         let shutdown = Arc::new(AtomicBool::new(false));
-        let active_conns = Arc::new(AtomicUsize::new(0));
-        let accept = {
-            let shutdown = shutdown.clone();
-            std::thread::Builder::new()
-                .name("ka-sbx-proxy".into())
-                .spawn(move || {
-                    while !shutdown.load(Ordering::Relaxed) {
-                        match listener.accept() {
-                            Ok((mut stream, _)) => {
-                                let _ = stream.set_nonblocking(false);
-                                let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-                                if prev >= MAX_CONCURRENT_CONNS {
-                                    active_conns.fetch_sub(1, Ordering::AcqRel);
-                                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                                    respond(
-                                        &mut stream,
-                                        "503 Service Unavailable",
-                                        "sandbox proxy: too many concurrent connections",
-                                    );
-                                    continue;
-                                }
-                                let guard = ConnGuard(active_conns.clone());
-                                let filter = filter.clone();
-                                let shutdown = shutdown.clone();
-                                let _ = std::thread::Builder::new()
-                                    .name("ka-sbx-conn".into())
-                                    .spawn(move || {
-                                        let _guard = guard;
-                                        serve_connection(stream, filter, shutdown);
-                                    });
-                            }
-                            // nonblocking accept: idle poll at 50 ms —
-                            // shutdown is observed within one tick
-                            Err(_) => std::thread::sleep(Duration::from_millis(50)),
-                        }
-                    }
-                })
-                .map_err(|e| format!("sandbox proxy: spawn accept thread: {e}"))?
-        };
+        let active = Arc::new(AtomicUsize::new(0));
+        let accept = spawn_accept_thread(
+            "ka-sbx-proxy",
+            filter.clone(),
+            shutdown.clone(),
+            active.clone(),
+            move || listener.accept().ok().map(|(stream, _)| Peer::Tcp(stream)),
+        )?;
         Ok(NetProxy {
             addr,
+            filter,
             shutdown,
+            active,
             accept: Some(accept),
+            #[cfg(unix)]
+            bridge: None,
         })
     }
 
@@ -436,18 +595,184 @@ impl NetProxy {
     pub fn url(&self) -> String {
         format!("http://{}", self.addr)
     }
+
+    /// The host-side unix socket a sandbox-internal bridge relays to
+    /// (see [`proxy_bridge`]), bound on first call. Idempotent: later
+    /// calls return the live socket. `Err` = the socket could not be
+    /// bound — callers must fail the command closed.
+    #[cfg(unix)]
+    pub(crate) fn bridge_socket(&mut self) -> Result<PathBuf, String> {
+        if let Some(bridge) = &self.bridge {
+            return Ok(bridge.path.clone());
+        }
+        let (dir, path, listener) = bind_bridge_listener()?;
+        let accept = spawn_accept_thread(
+            "ka-sbx-proxy-uds",
+            self.filter.clone(),
+            self.shutdown.clone(),
+            self.active.clone(),
+            move || listener.accept().ok().map(|(stream, _)| Peer::Unix(stream)),
+        );
+        match accept {
+            Ok(accept) => {
+                self.bridge = Some(Bridge {
+                    dir,
+                    path: path.clone(),
+                    accept,
+                });
+                Ok(path)
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(e)
+            }
+        }
+    }
+
+    /// The unix-socket bridge path on a platform without unix sockets:
+    /// no sandbox bridge can exist, so the caller fails closed.
+    #[cfg(not(unix))]
+    fn bridge_socket(&mut self) -> Result<PathBuf, String> {
+        Err(
+            "sandbox proxy: no unix sockets on this platform — the sandbox network \
+             bridge cannot be reached"
+                .into(),
+        )
+    }
+}
+
+/// Remove bridge directories left behind by processes that are gone. A
+/// process-global proxy lives in a static and is never dropped when a
+/// one-shot `ka` exits, so its directory would linger in the temp dir;
+/// the socket itself died with the process, so such a directory is
+/// dead weight. Names are `ka-proxy-<pid>-<nonce>`; a directory is
+/// stale only when its pid is gone (`/proc` is the liveness oracle —
+/// without it nothing is swept, never a wrong guess).
+#[cfg(unix)]
+fn sweep_stale_bridge_dirs(base: &Path) {
+    let prefix = "ka-proxy-";
+    if !Path::new("/proc/self").exists() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix(prefix) else {
+            continue;
+        };
+        let Some((pid, nonce)) = rest.split_once('-') else {
+            continue;
+        };
+        if pid.is_empty()
+            || !pid.bytes().all(|b| b.is_ascii_digit())
+            || nonce.is_empty()
+            || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        // a live process owns its directories — whatever their age
+        if Path::new("/proc").join(pid).exists() {
+            continue;
+        }
+        let _ = std::fs::remove_dir_all(entry.path());
+    }
+}
+
+/// Create the private 0700 directory for the bridge socket and bind the
+/// socket inside it. `mkdir` is atomic and refuses an existing name, so
+/// a pre-planted directory or symlink can never capture the socket; the
+/// owner-only mode keeps other users off it, and the sandbox gets the
+/// directory mounted read-only (a sandboxed child can connect but never
+/// unlink, replace or plant inside it).
+#[cfg(unix)]
+fn bind_bridge_listener() -> Result<(PathBuf, PathBuf, std::os::unix::net::UnixListener), String> {
+    use std::hash::BuildHasher;
+    use std::os::unix::fs::DirBuilderExt;
+    let base = std::env::temp_dir();
+    sweep_stale_bridge_dirs(&base);
+    let nonce = std::collections::hash_map::RandomState::new().hash_one(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    let mut dir = None;
+    for attempt in 0u32..64 {
+        let candidate = base.join(format!(
+            "ka-proxy-{}-{:x}{attempt:x}",
+            std::process::id(),
+            nonce
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&candidate) {
+            Ok(()) => {
+                dir = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "sandbox proxy: bridge socket directory {}: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    let dir = dir.ok_or_else(|| {
+        "sandbox proxy: cannot create a private directory for the bridge socket".to_string()
+    })?;
+    let path = dir.join("ka-proxy.sock");
+    // sun_path holds 107 bytes of path; too long a TMPDIR is an honest
+    // refusal rather than a silently unreachable bridge
+    if path.as_os_str().len() >= 108 {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!(
+            "sandbox proxy: bridge socket path {} is too long for a unix socket — \
+             set TMPDIR to a shorter path",
+            path.display()
+        ));
+    }
+    let listener = std::os::unix::net::UnixListener::bind(&path);
+    match listener.and_then(|l| l.set_nonblocking(true).map(|()| l)) {
+        Ok(listener) => Ok((dir, path, listener)),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(format!("sandbox proxy: bind {}: {e}", path.display()))
+        }
+    }
 }
 
 impl Drop for NetProxy {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Relaxed);
-        // wake a parked accept poll promptly (best effort)
+        // wake parked accept polls promptly (best effort)
         let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+        #[cfg(unix)]
+        if let Some(bridge) = &self.bridge {
+            let _ = std::os::unix::net::UnixStream::connect(&bridge.path);
+        }
         if let Some(handle) = self.accept.take() {
             let _ = handle.join();
         }
+        #[cfg(unix)]
+        if let Some(bridge) = self.bridge.take() {
+            let _ = bridge.accept.join();
+            let _ = std::fs::remove_dir_all(&bridge.dir);
+        }
     }
 }
+
+/// The environment variables carrying the proxy URL (both letter cases:
+/// curl honors lowercase `http_proxy` only; git/libcurl read lowercase,
+/// many tools read uppercase).
+pub(crate) const PROXY_URL_VARS: [&str; 4] =
+    ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
+/// The environment variables carrying the `NO_PROXY` value.
+pub(crate) const NO_PROXY_VARS: [&str; 2] = ["NO_PROXY", "no_proxy"];
 
 /// Proxy environment derived from a policy (engine-facing shape).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,13 +798,23 @@ impl ProxyEnv {
     pub fn vars(&self) -> Vec<(String, String)> {
         let url = self.url();
         let mut vars = Vec::with_capacity(6);
-        for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        for name in PROXY_URL_VARS {
             vars.push((name.to_string(), url.clone()));
         }
-        for name in ["NO_PROXY", "no_proxy"] {
-            vars.push((name.to_string(), self.no_proxy.clone()));
-        }
+        vars.extend(self.no_proxy_vars());
         vars
+    }
+
+    /// Only the `NO_PROXY` pairs. The bwrap network-namespace bridge
+    /// case hands the child a NAMESPACE-local proxy URL (the sandbox
+    /// bridge's own listener, not this process's loopback port), so the
+    /// host passes the loopback-exemption policy and the bridge sets the
+    /// URL variables itself.
+    pub(crate) fn no_proxy_vars(&self) -> Vec<(String, String)> {
+        NO_PROXY_VARS
+            .iter()
+            .map(|name| ((*name).to_string(), self.no_proxy.clone()))
+            .collect()
     }
 }
 
@@ -513,28 +848,61 @@ pub fn proxy_env(policy: &Policy) -> Result<Option<ProxyEnv>, String> {
     // poisoning is not a state worth crashing over: the payload is a
     // replaceable handle, recover and continue
     let mut active = ACTIVE.lock().unwrap_or_else(|p| p.into_inner());
-    let addr = if !matches!(active.as_ref(), Some(a) if a.filter == filter) {
-        // drop the stale instance first, then swap in a live one
-        *active = None;
-        let proxy = NetProxy::spawn(filter.clone())?;
-        let addr = proxy.addr();
-        *active = Some(Active { filter, proxy });
-        addr
-    } else {
-        // the installed instance matches the policy by construction
-        let Some(installed) = active.as_ref() else {
-            return Err("sandbox proxy: policy restricted but no live instance".to_string());
-        };
-        installed.proxy.addr()
-    };
+    let installed = ensure_active(&mut active, filter)?;
     Ok(Some(ProxyEnv {
-        addr,
+        addr: installed.addr(),
         no_proxy: no_proxy_value(),
     }))
 }
 
+/// [`proxy_env`] plus the host-side unix socket a bwrap network
+/// namespace reaches the proxy through (see the module doc): the
+/// sandbox-internal bridge relays to this path, so the child never
+/// needs the host network stack. `Ok(None)` = no domain restriction;
+/// `Err` = proxy or socket unavailable — fail the command closed.
+pub fn proxy_bridge(policy: &Policy) -> Result<Option<(ProxyEnv, PathBuf)>, String> {
+    let Policy::Fs { net, .. } = policy else {
+        stop_proxy();
+        return Ok(None);
+    };
+    if !net.is_restricted() {
+        stop_proxy();
+        return Ok(None);
+    }
+    let filter = DomainFilter::new(&net.allow, &net.deny);
+    let mut active = ACTIVE.lock().unwrap_or_else(|p| p.into_inner());
+    let installed = ensure_active(&mut active, filter)?;
+    let env = ProxyEnv {
+        addr: installed.addr(),
+        no_proxy: no_proxy_value(),
+    };
+    let socket = installed.bridge_socket()?;
+    Ok(Some((env, socket)))
+}
+
+/// The live instance for `filter`, replacing a stale one (different
+/// domain lists) with a fresh listener. Lock `active` before calling.
+fn ensure_active(
+    active: &mut Option<Active>,
+    filter: DomainFilter,
+) -> Result<&mut NetProxy, String> {
+    if !matches!(active.as_ref(), Some(a) if a.filter == filter) {
+        // drop the stale instance first, then swap in a live one
+        *active = None;
+        let proxy = NetProxy::spawn(filter.clone())?;
+        *active = Some(Active { filter, proxy });
+    }
+    match active {
+        Some(installed) => Ok(&mut installed.proxy),
+        None => Err("sandbox proxy: policy restricted but no live instance".to_string()),
+    }
+}
+
 /// Shut the process-global proxy down (policy no longer restricts).
-fn stop_proxy() {
+/// One-shot embedders call it once their children are done: the proxy
+/// lives in a static that is never dropped at exit, and dropping it is
+/// what removes the bridge socket directory.
+pub fn stop_proxy() {
     let mut active = ACTIVE.lock().unwrap_or_else(|p| p.into_inner());
     *active = None;
 }
@@ -544,7 +912,7 @@ fn stop_proxy() {
 
 /// Read one `\n`-terminated line (returned WITH its terminator), capped
 /// in length and bounded by a total wall-clock `deadline`.
-fn read_line(stream: &mut TcpStream, cap: usize, deadline: Instant) -> Result<String, String> {
+fn read_line(stream: &mut impl Relay, cap: usize, deadline: Instant) -> Result<String, String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -574,7 +942,7 @@ fn read_line(stream: &mut TcpStream, cap: usize, deadline: Instant) -> Result<St
 /// Read the header block AFTER the request line (INCLUDING the final
 /// blank line) as raw bytes, bounded by a total wall-clock `deadline`.
 /// `Ok(None)` = clean EOF before any byte (idle keep-alive probes).
-fn read_head(stream: &mut TcpStream, deadline: Instant) -> Result<Option<Vec<u8>>, String> {
+fn read_head(stream: &mut impl Relay, deadline: Instant) -> Result<Option<Vec<u8>>, String> {
     let mut buf: Vec<u8> = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -635,7 +1003,7 @@ fn header_value(head: &str, name: &str) -> Option<String> {
 }
 
 /// Write a small plain-text response in a single write and half-close.
-fn respond(stream: &mut TcpStream, status: &str, body: &str) {
+fn respond(stream: &mut impl Relay, status: &str, body: &str) {
     let payload = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: text/plain; charset=utf-8\r\n\
@@ -649,7 +1017,11 @@ fn respond(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
-fn serve_connection(mut client: TcpStream, filter: DomainFilter, shutdown: Arc<AtomicBool>) {
+fn serve_connection(
+    mut client: impl Relay + 'static,
+    filter: DomainFilter,
+    shutdown: Arc<AtomicBool>,
+) {
     if shutdown.load(Ordering::Relaxed) {
         return;
     }
@@ -679,7 +1051,12 @@ fn serve_connection(mut client: TcpStream, filter: DomainFilter, shutdown: Arc<A
 
 /// CONNECT host:port — filter the host BEFORE any tunnel exists, then
 /// pass bytes through untouched in both directions (no MITM, no certs).
-fn serve_connect(mut client: TcpStream, filter: &DomainFilter, target: &str, deadline: Instant) {
+fn serve_connect(
+    mut client: impl Relay + 'static,
+    filter: &DomainFilter,
+    target: &str,
+    deadline: Instant,
+) {
     let Some((host, port)) = parse_authority(target, None) else {
         respond(
             &mut client,
@@ -762,7 +1139,7 @@ fn serve_connect(mut client: TcpStream, filter: &DomainFilter, target: &str, dea
 /// with `Connection: close` to prevent keep-alive request smuggling;
 /// origin-form requests are routed by the Host header.
 fn serve_http(
-    mut client: TcpStream,
+    mut client: impl Relay + 'static,
     filter: &DomainFilter,
     method: &str,
     target: &str,
@@ -908,28 +1285,32 @@ fn serve_http(
     tunnel(client, upstream);
 }
 
-/// Byte-exact bidirectional copy until EITHER side closes or the WHOLE
+/// Byte-exact bidirectional copy until BOTH sides close or the WHOLE
 /// connection has been idle for [`TUNNEL_IDLE_TIMEOUT`]. Idleness is
 /// measured across both directions: a long download (client silent,
 /// origin streaming) must never be cut at the per-direction timeout.
-fn tunnel(client: TcpStream, upstream: TcpStream) {
+/// A half-close propagates as a half-close: a client that finishes
+/// writing still reads the whole response.
+fn tunnel(client: impl Relay + 'static, upstream: impl Relay + 'static) {
     const POLL: Duration = Duration::from_millis(500);
 
     /// Copy one direction; a poll timeout checks the shared
     /// last-activity stamp and ends only when the whole tunnel idled.
     fn relay(
-        mut from: TcpStream,
-        mut to: TcpStream,
+        mut from: impl Relay,
+        mut to: impl Relay,
         started: Instant,
         last_active: std::sync::Arc<std::sync::atomic::AtomicU64>,
     ) {
         let mut buf = [0u8; 16 * 1024];
-        loop {
+        // `true` when the peer finished speaking (EOF); `false` when this
+        // leg ended on a write error, a socket error or idle expiry
+        let peer_done = loop {
             match from.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => break true,
                 Ok(n) => {
                     if to.write_all(&buf[..n]).is_err() {
-                        break;
+                        break false;
                     }
                     last_active.store(
                         started.elapsed().as_millis() as u64 + 1,
@@ -945,14 +1326,20 @@ fn tunnel(client: TcpStream, upstream: TcpStream) {
                     let now = started.elapsed().as_millis() as u64;
                     let last = last_active.load(std::sync::atomic::Ordering::Relaxed);
                     if now.saturating_sub(last) >= TUNNEL_IDLE_TIMEOUT.as_millis() as u64 {
-                        break;
+                        break false;
                     }
                 }
-                Err(_) => break,
+                Err(_) => break false,
             }
+        };
+        if peer_done {
+            // half-close: the other direction keeps running until its
+            // own peer is done
+            let _ = to.shutdown(std::net::Shutdown::Write);
+        } else {
+            let _ = to.shutdown(std::net::Shutdown::Both);
+            let _ = from.shutdown(std::net::Shutdown::Both);
         }
-        let _ = to.shutdown(std::net::Shutdown::Both);
-        let _ = from.shutdown(std::net::Shutdown::Both);
     }
 
     let started = Instant::now();
@@ -1632,5 +2019,180 @@ pub(crate) mod tests {
         let deadline = Instant::now() + HEAD_TIMEOUT;
         let line = read_line(&mut returned, MAX_LINE, deadline).unwrap();
         assert_eq!(line, "GET /own HTTP/1.1\r\n");
+    }
+
+    #[test]
+    fn ip_locality_covers_local_use_nat64_and_site_local() {
+        // RFC 8215 local-use NAT64 64:ff9b:1::/48 embeds an IPv4 target
+        // (here loopback and the metadata address) — the same class as
+        // the well-known prefix, and it used to pass as "public"
+        for ip in [
+            "64:ff9b:1::7f00:1",
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1::",
+            "64:ff9b::169.254.169.254",
+        ] {
+            let addr: IpAddr = ip.parse().unwrap();
+            assert!(ip_is_local(addr), "{ip} must count as local");
+        }
+        // deprecated site-local fec0::/10 (fec0:: … feff:ffff:…) sits
+        // next to link-local fe80::/10 and was never classified
+        for ip in ["fec0::1", "feff::1", "fec0::ffff:ffff:ffff:ffff"] {
+            let addr: IpAddr = ip.parse().unwrap();
+            assert!(ip_is_local(addr), "{ip} must count as local");
+        }
+        // neither prefix leaks into public space
+        for ip in ["64:ff9b:2::1", "2001:4860::1", "2606:4700::1111"] {
+            let addr: IpAddr = ip.parse().unwrap();
+            assert!(!ip_is_local(addr), "{ip} must remain public");
+        }
+        // and the rebinding guard acts on it: an allowlisted DNS name
+        // resolving to a local-use NAT64 loopback is refused
+        let f = filter(&["rebind.example.com"], &[]);
+        assert!(
+            check_resolved_ip(
+                &f,
+                "rebind.example.com",
+                "64:ff9b:1::7f00:1".parse().unwrap()
+            )
+            .is_err(),
+            "a NAT64-embedded loopback target must be refused"
+        );
+    }
+
+    /// One request through the proxy's unix-socket transport; returns
+    /// the full response text.
+    #[cfg(unix)]
+    fn roundtrip_unix(sock: &Path, request: &str) -> String {
+        use std::os::unix::net::UnixStream;
+        let mut client = UnixStream::connect(sock).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let _ = client.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// The host-side bridge socket is the same proxy: one filter, the
+    /// same rebinding guard, over a private owner-only directory that
+    /// disappears with the proxy.
+    #[cfg(unix)]
+    #[test]
+    fn bridge_socket_serves_the_same_filter_over_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let port = spawn_fixture();
+        let mut proxy = NetProxy::spawn(filter(&["127.0.0.1"], &["denied.example"])).unwrap();
+        let sock = proxy.bridge_socket().unwrap();
+        assert_eq!(sock.file_name().unwrap(), "ka-proxy.sock");
+        let dir = sock.parent().unwrap();
+        let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "owner-only directory: {mode:o}");
+        // binding is idempotent: the same live socket comes back
+        assert_eq!(proxy.bridge_socket().unwrap(), sock);
+        // TCP and unix reach the same filter
+        let connect = format!(
+            "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\nGET / HTTP/1.1\r\nHost: fixture\r\n\r\n"
+        );
+        let resp = roundtrip_unix(&sock, &connect);
+        assert!(
+            resp.contains("200 Connection Established") && resp.contains("ka-fixture-ok"),
+            "tunnel bytes pass through the unix transport: {resp}"
+        );
+        let resp = roundtrip_unix(&sock, "CONNECT denied.example:443 HTTP/1.1\r\n\r\n");
+        assert!(resp.contains("403") && !resp.contains("200"), "{resp}");
+        // an allow list is exactly that: `localhost` is not on it
+        let resp = roundtrip_unix(&sock, "CONNECT localhost:80 HTTP/1.1\r\n\r\n");
+        assert!(
+            resp.contains("403") && resp.contains("not permitted"),
+            "allow list holds on the unix leg: {resp}"
+        );
+        let resp = roundtrip_unix(&sock, "GET http://denied.example/ HTTP/1.1\r\n\r\n");
+        assert!(resp.contains("403"), "plain HTTP is filtered too: {resp}");
+        let dir = dir.to_path_buf();
+        drop(proxy);
+        assert!(!dir.exists(), "drop removes the private socket directory");
+
+        // deny-only policy: `localhost` passes the domain filter and is
+        // stopped by the anti-rebinding guard instead
+        let mut proxy = NetProxy::spawn(filter(&[], &["denied.example"])).unwrap();
+        let sock = proxy.bridge_socket().unwrap();
+        let resp = roundtrip_unix(&sock, "CONNECT localhost:80 HTTP/1.1\r\n\r\n");
+        assert!(
+            resp.contains("403") && resp.contains("allowlisted"),
+            "rebinding guard holds on the unix leg: {resp}"
+        );
+    }
+
+    /// CVE-2026-82533 on the transport a bwrap sandbox actually uses: a
+    /// registered control-plane port is refused even when loopback is
+    /// allowlisted.
+    #[cfg(unix)]
+    #[test]
+    fn bridge_socket_refuses_registered_control_ports() {
+        let _guard = PROXY_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        crate::clear_control_ports_for_tests();
+        let ctrl = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = ctrl.local_addr().unwrap().port();
+        crate::register_control_port(port);
+        let mut proxy = NetProxy::spawn(filter(&["127.0.0.1", "localhost"], &[])).unwrap();
+        let sock = proxy.bridge_socket().unwrap();
+        let resp = roundtrip_unix(&sock, &format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n"));
+        assert!(
+            resp.contains("403") && resp.contains("control-plane"),
+            "{resp}"
+        );
+        let resp = roundtrip_unix(
+            &sock,
+            &format!(
+                "GET http://localhost:{port}/health HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"
+            ),
+        );
+        assert!(
+            resp.contains("403") && resp.contains("control-plane"),
+            "{resp}"
+        );
+        crate::clear_control_ports_for_tests();
+    }
+
+    /// `proxy_bridge` lives and dies with the restricted policy: the
+    /// socket follows the process-global proxy and is cleaned up when
+    /// the policy stops restricting.
+    #[cfg(unix)]
+    #[test]
+    fn proxy_bridge_tracks_the_restricted_policy() {
+        let _guard = PROXY_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let restricted = Policy::Fs {
+            allow_write: Vec::new(),
+            allow_net: false,
+            pass_env: Vec::new(),
+            net: NetDomains {
+                allow: vec!["example.com".into()],
+                deny: Vec::new(),
+            },
+            protect_git_internals: true,
+        };
+        assert!(proxy_bridge(&Policy::Off).unwrap().is_none());
+        let (env, sock) = proxy_bridge(&restricted)
+            .unwrap()
+            .expect("restricted policy starts the proxy and binds the bridge socket");
+        assert_eq!(env.vars()[0].1, env.url());
+        assert!(
+            sock.exists(),
+            "the bridge socket is live: {}",
+            sock.display()
+        );
+        let (again, sock_again) = proxy_bridge(&restricted).unwrap().unwrap();
+        assert_eq!(
+            (again.addr, sock_again),
+            (env.addr, sock.clone()),
+            "stable across calls"
+        );
+        let dir = sock.parent().unwrap().to_path_buf();
+        // an unrestricted policy stops the proxy — and takes the socket
+        // directory with it (nothing lingers in the temp dir)
+        assert!(proxy_bridge(&Policy::fs(Vec::new())).unwrap().is_none());
+        assert!(!dir.exists(), "socket directory removed on stop");
     }
 }

@@ -666,6 +666,19 @@ enum CliCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         argv: Vec<String>,
     },
+    /// Hidden bwrap proxy bridge: the sandbox init under a
+    /// domain-restricted policy — relays a namespace-local proxy address
+    /// to the host proxy over a unix socket. Not for humans —
+    /// ka-sandbox's wrap_command builds this argv.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    KaSandboxProxyBridge {
+        /// Host-side proxy unix socket (its directory is mounted read-only into the sandbox).
+        sock: String,
+        /// The command to run (everything after `--`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Clone)]
@@ -2668,6 +2681,13 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                 Err(e) => Err(e),
             }
         }
+        #[cfg(target_os = "linux")]
+        Some(CliCommand::KaSandboxProxyBridge { sock, argv }) => {
+            match ka_sandbox::trampoline::exec_proxy_bridge(&sock, &argv) {
+                Ok(infallible) => match infallible {},
+                Err(e) => Err(e),
+            }
+        }
         None => {
             Cli::command()
                 .print_help()
@@ -3134,6 +3154,10 @@ fn run_sandbox(fs: bool, command: &[String]) -> Result<ExitCode, String> {
     }
     let line = command.join(" ");
     let argv = ka_sandbox::wrap_command(&policy, &line, &cwd)?;
+    // a domain-restricted policy started the loopback proxy (and its
+    // bridge socket): the process is a one-shot, so the proxy is shut
+    // down — and its socket directory removed — once the child is done
+    let _proxy = ProxyShutdown;
     let (program, args) = argv.split_first().ok_or("empty sandbox argv")?;
     let status = std::process::Command::new(program)
         .args(args)
@@ -3144,6 +3168,16 @@ fn run_sandbox(fs: bool, command: &[String]) -> Result<ExitCode, String> {
         .and_then(|c| u8::try_from(c).ok())
         .map(ExitCode::from)
         .unwrap_or(ExitCode::FAILURE))
+}
+
+/// Stops the process-global domain proxy when a one-shot command ends
+/// (it lives in a static that is never dropped at exit).
+struct ProxyShutdown;
+
+impl Drop for ProxyShutdown {
+    fn drop(&mut self) {
+        ka_sandbox::proxy::stop_proxy();
+    }
 }
 
 /// One blocking-ish HTTP/1.1 request against `ka serve` (queue's
@@ -5603,6 +5637,10 @@ mod completions_tests {
             assert!(
                 !script.contains("ka-sandbox-exec"),
                 "{shell} must not complete hidden subcommands"
+            );
+            assert!(
+                !script.contains("ka-sandbox-proxy-bridge"),
+                "{shell} must not complete the hidden proxy bridge either"
             );
         }
         assert!(completions_script("powershell").is_err());

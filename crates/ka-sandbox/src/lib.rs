@@ -25,7 +25,13 @@
 //! filtering through a loopback HTTP/CONNECT proxy ([`proxy`]). The
 //! proxy is honest about its reach: it filters the clients that honor
 //! proxy environment variables; backends that permit raw sockets permit
-//! bypasses (see the module doc of [`proxy`]).
+//! bypasses (see the module doc of [`proxy`]). bwrap does NOT permit
+//! them: a domain-restricted policy keeps the child in an unshared
+//! network namespace with no route out and no host loopback, and a
+//! sandbox-internal bridge ([`trampoline::PROXY_BRIDGE_ARG`]) relays a
+//! namespace-local proxy address to the host proxy over a unix socket —
+//! `--share-net` is never emitted for a domain-restricted policy, so
+//! raw sockets, UDP and `curl --noproxy '*'` have nowhere to go.
 //!
 //! **macOS + Windows (PERM-04):** on macOS the classic Seatbelt backend
 //! (`sandbox-exec`, deprecated by Apple but functional) joins the
@@ -49,20 +55,90 @@
 //! without `.git` has nothing to protect — the same contract the other
 //! backends implement); it is never silently ignored, and policy
 //! resolution never diverts to firejail behind the caller's back:
-//! firejail keeps the child environment and the network, so such a
-//! diversion would silently weaken containment while [`caps()`] still
-//! reports landlock's deny flags.
+//! firejail keeps the child environment (minus the stripped names) and
+//! enforces nothing like landlock's in-kernel rules, so such a diversion
+//! would silently weaken containment while [`caps()`] still reports
+//! landlock's env deny.
+//!
+//! The protected set is the WHOLE git plumbing, not just `<root>/.git`:
+//! a `.git` worktree/submodule pointer FILE and the git dir it names,
+//! that dir's `commondir` (linked worktrees keep hooks/config/info in
+//! the main repository), `config.worktree`, `info`, every submodule
+//! git dir under `modules/`, every linked worktree under `worktrees/`,
+//! and — when `allow_write` covers an ancestor — every repository on
+//! the path from that root down to the cwd (see
+//! `resolve_git_internals`). Alongside the path rules, git's
+//! environment overrides (`GIT_DIR`, `GIT_CONFIG_*`, `GIT_SSH_COMMAND`,
+//! `GIT_TEMPLATE_DIR`, …) never reach a sandboxed child while the
+//! protection is on: a child that cannot write `.git/config` must not
+//! get the same powers from the environment.
+//!
+//! **Environment hygiene:** credential-bearing variables (`*_KEY`,
+//! `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_CREDENTIAL*`,
+//! `KA_SERVE_TOKEN`) are never offered as expansion grants and are
+//! stripped from children of env-inheriting backends (firejail,
+//! seatbelt) via an `env -u` prefix — env-clearing backends never had
+//! them. The Seatbelt profile additionally denies READS of the host
+//! credential stores (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, ka's
+//! config and MCP token directories) unless the operator's allowlist
+//! explicitly covers one.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
 pub mod proxy;
 pub mod trampoline;
 
-pub use proxy::{DomainFilter, NetProxy, ProxyEnv, proxy_env};
-pub use trampoline::TRAMPOLINE_ARG;
+pub use proxy::{DomainFilter, NetProxy, ProxyEnv, proxy_bridge, proxy_env};
+pub use trampoline::{PROXY_BRIDGE_ARG, TRAMPOLINE_ARG};
+
+/// `current_exe()` resolved once per process: the landlock trampoline
+/// and the bwrap proxy bridge both re-exec this binary.
+static EXE: LazyLock<Result<PathBuf, String>> =
+    LazyLock::new(|| std::env::current_exe().map_err(|e| format!("sandbox trampoline: {e}")));
+
+/// The embedder's stand-in for the bwrap proxy bridge (see
+/// [`set_proxy_bridge_exe`]); `None` = this binary serves as it.
+static BRIDGE_EXE_OVERRIDE: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Point the bwrap proxy bridge at `exe` instead of this binary. The
+/// bridge is the sandbox init under a domain-restricted bwrap policy
+/// (module doc): `<exe> <unix-sock> -- <argv…>` must spawn `argv` with
+/// the proxy variables set and relay the namespace-local listener to the
+/// socket — what `ka ka-sandbox-proxy-bridge` does. Embedders whose own
+/// executable cannot dispatch that (a test harness) install a helper
+/// here; the override is process state, never environment, so nothing a
+/// child can set reaches it. ka-sandbox ships one for its own suites at
+/// `tests/support/proxy_bridge_helper.py`.
+pub fn set_proxy_bridge_exe(exe: PathBuf) {
+    if let Ok(mut slot) = BRIDGE_EXE_OVERRIDE.lock() {
+        *slot = Some(exe);
+    }
+}
+
+/// Which program serves as the bridge for a bwrap wrap.
+enum BridgeExe {
+    /// This binary, dispatched through [`PROXY_BRIDGE_ARG`].
+    Own(PathBuf),
+    /// An embedder's stand-in, invoked without the subcommand word.
+    Override(PathBuf),
+}
+
+fn proxy_bridge_exe() -> Result<BridgeExe, String> {
+    if let Some(exe) = BRIDGE_EXE_OVERRIDE
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+    {
+        return Ok(BridgeExe::Override(exe));
+    }
+    EXE.as_ref()
+        .map_err(Clone::clone)
+        .map(|exe| BridgeExe::Own(exe.clone()))
+}
 
 /// Process-global registry of loopback control-plane ports (e.g. `ka serve`)
 /// that sandboxed children must NEVER reach via the loopback egress proxy
@@ -286,8 +362,10 @@ impl Grants {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caps {
     /// Network egress is denied. bwrap's `--unshare-all` denies it
-    /// outright; under landlock this is best-effort — restricting
-    /// network needs Landlock ABI ≥ 4 and never covers UDP.
+    /// outright (UDP and DNS included); firejail passes `--net=none`;
+    /// seatbelt's profile denies it; landlock denies TCP only on ABI ≥ 4
+    /// (Linux 6.7) and never UDP — on older kernels this is `false`, so
+    /// no grant is asked for something the backend cannot enforce.
     pub network_denied: bool,
     /// The child environment is cleared (bwrap `--clearenv`, trampoline).
     pub env_cleared: bool,
@@ -296,8 +374,11 @@ pub struct Caps {
 /// Capabilities of the detected enforcement tool.
 pub fn caps() -> Caps {
     match detect_tool() {
+        // firejail keeps the environment (minus the stripped credential
+        // and git-override names) and takes the network away with
+        // `--net=none` whenever the policy denies it
         Some(Tool::Firejail) => Caps {
-            network_denied: false,
+            network_denied: true,
             env_cleared: false,
         },
         // Seatbelt: the profile denies network (unless granted) but does
@@ -309,13 +390,41 @@ pub fn caps() -> Caps {
         },
         // None only matters under fs, where wrap_command fails closed;
         // report the stricter caps so grant computation stays honest.
-        // Landlock's net denial is best-effort (ABI ≥ 4, no UDP), so
-        // this flag may pose a grant ask the backend cannot fully
-        // enforce — it never silently under-asks.
-        Some(Tool::Bubblewrap) | Some(Tool::Landlock) | None => Caps {
+        Some(Tool::Bubblewrap) | None => Caps {
             network_denied: true,
             env_cleared: true,
         },
+        // landlock denies TCP only where the kernel can (ABI ≥ 4); the
+        // trampoline logs the downgrade on older kernels, and grants
+        // never ask for a denial the backend cannot deliver
+        Some(Tool::Landlock) => Caps {
+            network_denied: landlock_net_supported(),
+            env_cleared: true,
+        },
+    }
+}
+
+/// Whether the kernel's landlock can restrict TCP bind/connect
+/// (ABI ≥ 4, Linux 6.7). Probed once per process: the network rights are
+/// requested as a HARD requirement so an older kernel answers with an
+/// error instead of silently dropping them the way `BestEffort` would.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn landlock_net_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use landlock::{AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr};
+        static SUPPORTED: LazyLock<bool> = LazyLock::new(|| {
+            Ruleset::default()
+                .set_compatibility(CompatLevel::HardRequirement)
+                .handle_access(AccessNet::BindTcp)
+                .and_then(|ruleset| ruleset.handle_access(AccessNet::ConnectTcp))
+                .is_ok()
+        });
+        *SUPPORTED
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
     }
 }
 
@@ -465,14 +574,115 @@ fn normalize(p: &Path, cwd: &Path) -> PathBuf {
     out
 }
 
+/// `_`-delimited words marking an environment variable as
+/// credential-bearing. `*_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`,
+/// `*_CREDENTIAL*` and `KA_SERVE_TOKEN` are the contract; the
+/// word-boundary match also catches the compound spellings
+/// (`AWS_ACCESS_KEY_ID`, `GOOGLE_APPLICATION_CREDENTIALS`).
+const SECRET_ENV_WORDS: &[&str] = &[
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "APIKEY",
+];
+
+/// Git environment overrides that repoint a child's git at a foreign
+/// gitdir (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_COMMON_DIR`), an injected
+/// config (`GIT_CONFIG_GLOBAL` / `_SYSTEM` / `_PARAMETERS` /
+/// `_COUNT` / `_KEY_n` / `_VALUE_n`), other ssh/exec plumbing
+/// (`GIT_SSH_COMMAND`, `GIT_SSH`, `GIT_EXEC_PATH`) or hook templates
+/// (`GIT_TEMPLATE_DIR`).
+const GIT_OVERRIDE_ENV_EXACT: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+];
+/// Prefix of the `GIT_CONFIG_*` override family.
+const GIT_OVERRIDE_ENV_PREFIX: &str = "GIT_CONFIG_";
+
+/// Whether an environment variable NAME looks credential-bearing.
+pub fn is_secret_env_name(name: &str) -> bool {
+    name.to_ascii_uppercase()
+        .split('_')
+        .any(|word| SECRET_ENV_WORDS.contains(&word))
+}
+
+/// Whether an environment variable NAME overrides where a child's git
+/// looks for its gitdir, config, ssh/exec plumbing or hook templates.
+pub fn is_git_override_env(name: &str) -> bool {
+    GIT_OVERRIDE_ENV_EXACT.contains(&name) || name.starts_with(GIT_OVERRIDE_ENV_PREFIX)
+}
+
+/// Whether `name` may ride an env pass-through of an env-clearing
+/// backend. Credential-bearing names never may (their values would sit
+/// in the launcher's argv, and a model-authored command referencing one
+/// is exactly the grant that must not be handed over); git overrides
+/// may not while git internals are protected.
+fn pass_env_allowed(name: &str, protect_git_internals: bool) -> bool {
+    !is_secret_env_name(name) && !(protect_git_internals && is_git_override_env(name))
+}
+
+/// The names an env-inheriting backend (firejail, seatbelt) must strip
+/// from the child before `sh -c` runs it: every credential-bearing
+/// variable in the given name set, plus the git overrides when git
+/// internals are protected. Sorted and de-duplicated; names only — no
+/// value ever rides an argv.
+fn env_strips_from(
+    names: impl IntoIterator<Item = String>,
+    protect_git_internals: bool,
+) -> Vec<String> {
+    let mut strips: Vec<String> = names
+        .into_iter()
+        .filter(|name| !pass_env_allowed(name, protect_git_internals))
+        .collect();
+    strips.sort();
+    strips.dedup();
+    strips
+}
+
+/// [`env_strips_from`] over this process's environment.
+fn env_strips(protect_git_internals: bool) -> Vec<String> {
+    env_strips_from(
+        std::env::vars_os().map(|(name, _)| name.to_string_lossy().into_owned()),
+        protect_git_internals,
+    )
+}
+
+/// The argv tail that runs `command`: `sh -c <command>`, prefixed with
+/// `env -u NAME…` when `strips` is non-empty (env-inheriting backends).
+/// `env -u` on a name that is unset is a no-op, so the list needs no
+/// per-call existence check.
+fn command_tail(strips: &[String], command: &str) -> Vec<String> {
+    let mut tail = Vec::with_capacity(strips.len() * 2 + 3);
+    if !strips.is_empty() {
+        tail.push("env".into());
+        for name in strips {
+            tail.push("-u".into());
+            tail.push(name.clone());
+        }
+    }
+    tail.push("sh".into());
+    tail.push("-c".into());
+    tail.push(command.into());
+    tail
+}
+
 /// Compute what `command inputs` need beyond `policy`. Inputs come from
 /// bash command analysis (redirection targets, env assignments,
 /// network-tool detection); the result is deterministic for a given
 /// command line AND parent environment — the env pass-through check
 /// reads the live environment and broad-dir rejection reads `$HOME`.
 /// Non-grantable needs (writes beneath broad dirs like `/` or `$HOME`
-/// itself, env vars unset in the parent) are silently left out: the
-/// command will fail rather than over-ask.
+/// itself, env vars unset in the parent, credential-bearing env names)
+/// are silently left out: the command will fail rather than over-ask.
 pub fn missing_grants(
     policy: &Policy,
     cwd: &Path,
@@ -480,12 +690,27 @@ pub fn missing_grants(
     env_vars: &[String],
     wants_net: bool,
 ) -> Grants {
+    missing_grants_with(policy, cwd, redirect_targets, env_vars, wants_net, |name| {
+        std::env::var(name).ok()
+    })
+}
+
+/// [`missing_grants`] with the environment lookup injected (tests drive
+/// the secret-name filter without touching the process environment).
+fn missing_grants_with(
+    policy: &Policy,
+    cwd: &Path,
+    redirect_targets: &[String],
+    env_vars: &[String],
+    wants_net: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Grants {
     let Policy::Fs {
         allow_write,
         allow_net,
         pass_env,
         net,
-        ..
+        protect_git_internals,
     } = policy
     else {
         return Grants::default();
@@ -557,9 +782,18 @@ pub fn missing_grants(
             if pass_env.contains(name) || grants.env.contains(name) {
                 continue;
             }
+            // a credential-bearing name (or, while git internals are
+            // protected, a git override) is never offered: the ask would
+            // hand a model-authored command the keys, or the config
+            // powers the read-only overlays just took away — it stays
+            // denied (fail-closed; the operator passes secrets by
+            // configuration, never by an expansion ask)
+            if !pass_env_allowed(name, *protect_git_internals) {
+                continue;
+            }
             // only vars that actually carry a value in the parent env —
             // asking to pass through an unset var is noise
-            if std::env::var(name).map(|v| !v.is_empty()).unwrap_or(false) {
+            if lookup(name).is_some_and(|value| !value.is_empty()) {
                 grants.env.push(name.clone());
             }
         }
@@ -853,57 +1087,255 @@ struct TrampolinePolicy {
     env_pairs: Vec<(String, String)>,
 }
 
-/// The writable roots whose `.git` internals get protected: the resolved
-/// allowlist plus the canonicalized cwd (a workspace git dir can sit at
-/// the cwd even when the allowlist spells it differently).
+/// The directories whose git internals get protected: the resolved
+/// allowlist, every existing directory on the path from a writable root
+/// DOWN to the cwd (an ancestor repository inside a writable root is
+/// exactly as writable as the root's own: `allow_write` covering the
+/// parent directory exposes the project checked out beneath it), plus
+/// the canonicalized cwd (a workspace git dir can sit at the cwd even
+/// when the allowlist spells it differently).
 fn git_protect_roots(resolved: &[PathBuf], cwd: &Path) -> Vec<PathBuf> {
-    let mut roots = resolved.to_vec();
     let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for dir in resolved {
+        if canon_cwd.starts_with(dir) {
+            // cwd first, then each ancestor up to and including the root
+            let mut chain: Vec<PathBuf> =
+                std::iter::successors(Some(canon_cwd.as_path()), |p| p.parent())
+                    .take_while(|p| p.starts_with(dir))
+                    .map(Path::to_path_buf)
+                    .collect();
+            chain.reverse();
+            roots.extend(chain);
+        } else {
+            roots.push(dir.clone());
+        }
+    }
     if !roots.contains(&canon_cwd) {
         roots.push(canon_cwd);
     }
     roots
 }
 
-/// Create `<root>/.git/hooks` when `<root>/.git` is a directory without
-/// one. A missing hooks dir is invisible to the exists()-gated overlays:
-/// the child could `mkdir .git/hooks` inside the writable workspace and
-/// plant a malicious hook that later runs OUTSIDE the sandbox. An empty
-/// hooks dir is git's own default state — harmless. Best effort: `.git`
-/// as a file (worktree pointer) has no hooks subtree, and a failed
-/// creation leaves the previous behavior; Seatbelt denies by path
-/// pattern and needs no creation at all.
-fn ensure_git_hooks_dirs(roots: &[PathBuf]) {
-    for root in roots {
-        let git = root.join(".git");
-        if git.is_dir() {
-            let _ = std::fs::create_dir_all(git.join("hooks"));
+/// How deep nested git dirs are followed (submodules of submodules,
+/// linked worktrees of modules).
+const GIT_DIR_DEPTH: u8 = 4;
+
+/// Every existing path of `root`'s git repository that must stay
+/// read-only for a sandboxed child — the one resolution every backend
+/// consumes:
+///
+/// * a `.git` DIRECTORY, or a worktree/submodule POINTER FILE
+///   (`gitdir: <path>`, relative to `root`) — the pointer itself is
+///   protected: rewriting it redirects every later `git` in that
+///   checkout;
+/// * the git dir it names, and that dir's `commondir` (linked worktrees
+///   keep `hooks`/`config`/`info` in the main repository);
+/// * `hooks`, `config`, `config.worktree`, `info`, `commondir`;
+/// * the same for every submodule git dir under `modules/` and every
+///   linked worktree under `worktrees/` (bounded depth).
+///
+/// A missing `hooks` dir and a missing `config` file are CREATED inside
+/// an existing git dir so the exists()-gated overlays (bwrap, firejail)
+/// can cover them: an empty hooks dir is git's own default state and an
+/// empty config parses cleanly, whereas the gap lets a child
+/// `mkdir .git/hooks` or write `config.worktree` and plant a hook that
+/// later runs OUTSIDE the sandbox. A workspace without `.git` gets
+/// nothing invented; Seatbelt denies by path pattern and needs no
+/// creation at all.
+pub(crate) fn resolve_git_internals(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let dot_git = root.join(".git");
+    let Ok(meta) = std::fs::symlink_metadata(&dot_git) else {
+        return out;
+    };
+    if meta.is_dir() {
+        let mut seen = BTreeSet::new();
+        collect_git_dir(&dot_git, 0, &mut out, &mut seen);
+    } else if meta.is_symlink() {
+        // a `.git` symlink stands for the whole git dir: repointing it
+        // redirects git, so the link itself is read-only too
+        out.push(dot_git.clone());
+        if let Ok(target) = std::fs::canonicalize(&dot_git) {
+            if target.is_dir() {
+                let mut seen = BTreeSet::new();
+                collect_git_dir(&target, 0, &mut out, &mut seen);
+            }
+        }
+    } else {
+        out.push(dot_git.clone());
+        if let Some(gitdir) = gitdir_pointer_target(&dot_git, root) {
+            let mut seen = BTreeSet::new();
+            collect_git_dir(&gitdir, 0, &mut out, &mut seen);
+        }
+    }
+    out
+}
+
+/// The git dir a `gitdir: <path>` pointer FILE names (worktrees and
+/// submodules). Relative paths resolve against the directory holding the
+/// pointer; an absolute path is taken as is. `None` when the file is not
+/// a pointer or names nothing that exists.
+fn gitdir_pointer_target(pointer: &Path, root: &Path) -> Option<PathBuf> {
+    let text = read_small_file(pointer)?;
+    let line = text.lines().next()?.trim();
+    let target = line.strip_prefix("gitdir:")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let path = Path::new(target);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    std::fs::canonicalize(&resolved).ok()
+}
+
+/// Read a whole small text file (cap: 256 KiB — git's pointer, commondir
+/// and config files are far smaller; anything bigger is not one).
+fn read_small_file(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut text = String::new();
+    file.take(256 * 1024).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// Collect the internals of one git dir: its common dir's (or its own)
+/// `hooks`/`config`/`info`, its `commondir` and `config.worktree`, then
+/// recurse into `modules/*` and `worktrees/*`.
+fn collect_git_dir(gitdir: &Path, depth: u8, out: &mut Vec<PathBuf>, seen: &mut BTreeSet<PathBuf>) {
+    if depth > GIT_DIR_DEPTH || !seen.insert(gitdir.to_path_buf()) {
+        return;
+    }
+    let common = read_common_dir(gitdir);
+    if common.is_some() {
+        push_existing(&gitdir.join("commondir"), out);
+    }
+    // git reads hooks/config/info from the common dir: the git dir
+    // itself in a main checkout, the main repository for a linked
+    // worktree
+    let main = common.as_deref().unwrap_or(gitdir);
+    ensure_git_internals(main);
+    for rel in ["hooks", "config", "info"] {
+        push_existing(&main.join(rel), out);
+    }
+    // per-worktree config: git reads it only under
+    // extensions.worktreeConfig — exactly when planting one matters
+    let worktree_config = gitdir.join("config.worktree");
+    if config_mentions_worktree(&main.join("config")) {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&worktree_config);
+    }
+    push_existing(&worktree_config, out);
+    if depth == GIT_DIR_DEPTH {
+        return;
+    }
+    // a linked worktree's common dir is the main repository: its
+    // submodules and sibling worktrees are protected the same way
+    if let Some(common) = &common {
+        collect_git_dir(common, depth + 1, out, seen);
+    }
+    for sub in ["modules", "worktrees"] {
+        let Ok(entries) = std::fs::read_dir(gitdir.join(sub)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_git_dir(&path, depth + 1, out, seen);
+            }
         }
     }
 }
 
-/// The existing `.git/hooks` and `.git/config` paths under `roots`,
-/// de-duplicated. bwrap refuses to bind a nonexistent source and firejail
-/// cannot read-only what is not there, so only existing paths overlay
-/// (the hooks dir is ensured first — see [`ensure_git_hooks_dirs`]).
-fn existing_git_internals(roots: &[PathBuf]) -> Vec<PathBuf> {
+/// The common dir a linked git dir names in its `commondir` file. `None`
+/// for a main git dir. A relative entry (`../..`) resolves against the
+/// git dir itself, exactly as git's `get_common_dir` does.
+fn read_common_dir(gitdir: &Path) -> Option<PathBuf> {
+    let text = read_small_file(&gitdir.join("commondir"))?;
+    let line = text.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let path = Path::new(line);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        gitdir.join(path)
+    };
+    std::fs::canonicalize(&resolved).ok()
+}
+
+/// Whether the git config opts into per-worktree config
+/// (`extensions.worktreeConfig`): a substring test on the lowercased
+/// file — a comment hit only costs one harmless empty file.
+fn config_mentions_worktree(config: &Path) -> bool {
+    read_small_file(config).is_some_and(|text| text.to_ascii_lowercase().contains("worktreeconfig"))
+}
+
+/// Create the two exists()-gated internals of a git dir when missing:
+/// the `hooks` directory and an empty `config` file (git's own defaults;
+/// an empty config parses to no settings at all). Best effort — a failed
+/// creation leaves the previous coverage.
+fn ensure_git_internals(gitdir: &Path) {
+    let _ = std::fs::create_dir_all(gitdir.join("hooks"));
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(gitdir.join("config"));
+}
+
+fn push_existing(path: &Path, out: &mut Vec<PathBuf>) {
+    if path.exists() {
+        out.push(path.to_path_buf());
+    }
+}
+
+/// The de-duplicated protected git paths under `roots` (see
+/// `resolve_git_internals`). bwrap refuses to bind a nonexistent
+/// source and firejail cannot read-only what is not there, so only
+/// existing paths overlay.
+fn git_internals(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for root in roots {
-        for rel in [".git/hooks", ".git/config"] {
-            let target = root.join(rel);
-            if target.exists() && seen.insert(target.clone()) {
-                out.push(target);
+        for path in resolve_git_internals(root) {
+            if seen.insert(path.clone()) {
+                out.push(path);
             }
         }
     }
     out
 }
 
+/// Where a domain-restricted bwrap sandbox reaches the host proxy: the
+/// sandbox init relays a namespace-local listener to the host-side unix
+/// socket, whose private directory is mounted read-only into the sandbox
+/// at its host path.
+struct ProxyBridge {
+    /// The argv that launches the sandbox init before the socket path:
+    /// this binary plus [`PROXY_BRIDGE_ARG`], or an embedder's stand-in
+    /// ([`set_proxy_bridge_exe`]).
+    launch: Vec<String>,
+    /// The private directory holding the host-side socket.
+    dir: PathBuf,
+    /// The socket path (the same inside and outside the sandbox).
+    sock: PathBuf,
+}
+
 /// Build the `bwrap` argv for a resolved `Fs` policy. Shared by
 /// [`wrap_command`] and [`bwrap_argv`] so tests can verify mount ordering
-/// (including `.git/hooks` and `.git/config` read-only overlays) on every
-/// host regardless of whether `bwrap` is installed.
+/// (including the git-internals read-only overlays and the bridge socket
+/// directory) on every host regardless of whether `bwrap` is installed.
+///
+/// `--unshare-all` stands unless an explicit full-network grant
+/// (`allow_net`, never offered under a domain restriction) re-shares the
+/// stack. A domain-restricted policy NEVER does: the child stays in the
+/// unshared network namespace — no route out, no host loopback — and
+/// reaches the proxy only through the sandbox-internal `bridge`.
 #[allow(clippy::too_many_arguments)]
 fn build_bwrap_argv(
     resolved: &[PathBuf],
@@ -911,6 +1343,7 @@ fn build_bwrap_argv(
     pass_env: &[String],
     extra_env: &[(String, String)],
     restricted: bool,
+    bridge: Option<&ProxyBridge>,
     protect_git_internals: bool,
     cwd: &Path,
     command: &str,
@@ -928,10 +1361,9 @@ fn build_bwrap_argv(
         "--proc".into(),
         "/proc".into(),
     ];
-    if allow_net || restricted {
-        // ordered after --unshare-all: re-share the network stack — for the
-        // expansion grant (full net) or so the domain-restricted child can
-        // reach the loopback proxy at all
+    if allow_net && !restricted {
+        // ordered after --unshare-all: re-share the network stack for the
+        // full-network expansion grant
         argv.push("--share-net".into());
     }
     for dir in resolved {
@@ -939,16 +1371,26 @@ fn build_bwrap_argv(
         argv.push(dir.to_string_lossy().into_owned());
         argv.push(dir.to_string_lossy().into_owned());
     }
+    if let Some(bridge) = bridge {
+        // AFTER the writable binds, so the directory stays reachable at
+        // its host path yet read-only even beneath a writable /tmp: a
+        // connect() needs no filesystem write, but an unlink or a
+        // planted socket of the child's own does — and is refused
+        let dir = bridge.dir.to_string_lossy().into_owned();
+        argv.push("--ro-bind".into());
+        argv.push(dir.clone());
+        argv.push(dir);
+    }
     if protect_git_internals {
-        // Overlay-bind `.git/hooks` and `.git/config` read-only AFTER the
-        // writable `--bind` mounts so sandboxed bash children cannot
-        // plant malicious hooks or rewrite git config inside a writable
-        // workspace. A missing hooks dir is CREATED first (bwrap cannot
-        // bind what does not exist, and the child could otherwise create
-        // and plant it); remaining missing paths are skipped.
+        // Overlay-bind the resolved git internals read-only AFTER the
+        // writable `--bind` mounts so sandboxed children cannot plant
+        // hooks, rewrite config, or repoint a worktree's `.git` file
+        // inside a writable workspace. A missing hooks dir and config
+        // are CREATED first (bwrap cannot bind what does not exist, and
+        // the child could otherwise create and plant them); see
+        // [`resolve_git_internals`] for the whole protected set.
         let roots = git_protect_roots(resolved, cwd);
-        ensure_git_hooks_dirs(&roots);
-        for target in existing_git_internals(&roots) {
+        for target in git_internals(&roots) {
             let s = target.to_string_lossy().into_owned();
             argv.push("--ro-bind".into());
             argv.push(s.clone());
@@ -958,9 +1400,12 @@ fn build_bwrap_argv(
     argv.push("--clearenv".into());
     // --setenv values ride bwrap's own argv, so they are visible in
     // /proc/<pid>/cmdline to anyone who can read it — never expand the
-    // pass-through with secret-bearing env names (the proxy URL and control
-    // port numbers are non-secret loopback metadata: fine)
-    for name in pass_env {
+    // pass-through with secret-bearing or git-override names (the proxy
+    // URL and control port numbers are non-secret loopback metadata: fine)
+    for name in pass_env
+        .iter()
+        .filter(|name| pass_env_allowed(name, protect_git_internals))
+    {
         if let Ok(value) = std::env::var(name) {
             argv.push("--setenv".into());
             argv.push(name.clone());
@@ -973,6 +1418,14 @@ fn build_bwrap_argv(
         argv.push(name.clone());
         argv.push(value.clone());
     }
+    if let Some(bridge) = bridge {
+        // the bridge replaces `sh` as the sandbox init and spawns the
+        // command itself, with the proxy variables pointing at its
+        // namespace-local listener (the host's URL would be unreachable)
+        argv.extend(bridge.launch.iter().cloned());
+        argv.push(bridge.sock.to_string_lossy().into_owned());
+        argv.push("--".into());
+    }
     argv.push("sh".into());
     argv.push("-c".into());
     argv.push(command.into());
@@ -980,15 +1433,20 @@ fn build_bwrap_argv(
 }
 
 /// Build the firejail argv for a resolved `Fs` policy — pure so the
-/// argv contract is testable on every host (firejail keeps the child
-/// environment and the network; `--env=` re-sets what the ka process
-/// itself never carried). `git_protect` paths become `--read-only`:
-/// firejail's equivalent of bwrap's ro-bind overlays, so sandboxed
-/// children cannot plant git hooks or rewrite git config.
+/// argv contract is testable on every host. firejail keeps the child
+/// environment: `--env=` re-sets what the ka process itself never
+/// carried, `strips` names the overrides an `env -u` prefix removes
+/// before the command runs, `git_protect` paths become `--read-only`
+/// (firejail's equivalent of bwrap's ro-bind overlays), and `deny_net`
+/// takes the whole network away with `--net=none` (a fresh namespace
+/// with only its own loopback — the host's `127.0.0.1` services are
+/// unreachable, CVE-2026-82533).
 fn build_firejail_argv(
     resolved: &[PathBuf],
     extra_env: &[(String, String)],
     git_protect: &[PathBuf],
+    deny_net: bool,
+    strips: &[String],
     command: &str,
 ) -> Vec<String> {
     let mut argv = vec![
@@ -997,6 +1455,9 @@ fn build_firejail_argv(
         "--private=.".into(),
         "--read-only=/".into(),
     ];
+    if deny_net {
+        argv.push("--net=none".into());
+    }
     for dir in resolved {
         argv.push(format!("--whitelist={}", dir.display()));
     }
@@ -1007,211 +1468,323 @@ fn build_firejail_argv(
         argv.push(format!("--env={name}={value}"));
     }
     argv.push("--".into());
-    argv.push("sh".into());
-    argv.push("-c".into());
-    argv.push(command.into());
+    argv.extend(command_tail(strips, command));
     argv
 }
 
 /// Assemble the firejail argv for an already-resolved `Fs` policy — the
-/// Firejail backend arm's single path, so git-internals read-only marks
-/// and proxy env ride every firejail wrap.
-fn firejail_argv_for_policy(
-    resolved: &[PathBuf],
-    extra_env: &[(String, String)],
-    protect_git_internals: bool,
-    cwd: &Path,
-    command: &str,
-) -> Vec<String> {
-    let git_protect = if protect_git_internals {
-        let roots = git_protect_roots(resolved, cwd);
-        ensure_git_hooks_dirs(&roots);
-        existing_git_internals(&roots)
+/// Firejail backend arm's single path, so git-internals read-only
+/// marks, proxy env, the network stance and the env strips ride every
+/// firejail wrap.
+fn firejail_argv_for_policy(rp: &ResolvedPolicy, cwd: &Path, command: &str) -> Vec<String> {
+    let git_protect = if rp.protect_git_internals {
+        git_internals(&git_protect_roots(&rp.resolved, cwd))
     } else {
         Vec::new()
     };
-    build_firejail_argv(resolved, extra_env, &git_protect, command)
+    build_firejail_argv(
+        &rp.resolved,
+        &backend_env(rp, false),
+        &git_protect,
+        // a domain-restricted child must reach the loopback proxy
+        !rp.allow_net && !rp.restricted,
+        &env_strips(rp.protect_git_internals),
+        command,
+    )
+}
+
+/// An `Fs` policy resolved for one backend: every writable entry lands
+/// on its real inode, the network stance is spelled out, and the domain
+/// proxy (if the policy restricts domains) is live.
+struct ResolvedPolicy<'a> {
+    /// Writable roots, symlink-resolved.
+    resolved: Vec<PathBuf>,
+    /// Explicit full-network expansion grant.
+    allow_net: bool,
+    /// Env names that may be re-set by an env-clearing backend.
+    pass_env: &'a [String],
+    /// The policy carries domain lists: the proxy is the network story.
+    restricted: bool,
+    protect_git_internals: bool,
+    /// The live proxy of a restricted policy.
+    proxy: Option<ProxyEnv>,
+    /// TCP connect exceptions for the landlock trampoline — the proxy's
+    /// port under a restricted policy without a full-network grant
+    /// (landlock is port-granular; the proxy does the domain filtering).
+    net_ports: Vec<u16>,
+}
+
+/// Resolve the writable entries of an `Fs` policy (refusing any that
+/// lands on or above a broad root via symlink) and start the domain
+/// proxy a restricted policy needs.
+fn resolve_fs_policy<'a>(
+    allow_write: &[PathBuf],
+    allow_net: bool,
+    pass_env: &'a [String],
+    net: &NetDomains,
+    protect_git_internals: bool,
+    policy: &Policy,
+) -> Result<ResolvedPolicy<'a>, String> {
+    let resolved: Vec<PathBuf> = allow_write
+        .iter()
+        .map(|d| resolve_writable(d.as_path()))
+        .collect::<Result<_, _>>()?;
+    let restricted = net.is_restricted();
+    // PERM-03: a domain-restricted policy needs its loopback proxy
+    // reachable, so it is live before any argv is built; `Err` fails
+    // the command closed rather than running it unfiltered
+    let proxy = if restricted {
+        Some(
+            proxy::proxy_env(policy)?
+                .ok_or_else(|| "sandbox proxy: restricted policy without proxy".to_string())?,
+        )
+    } else {
+        None
+    };
+    let net_ports = match (&proxy, allow_net) {
+        (Some(proxy), false) if restricted => vec![proxy.addr.port()],
+        _ => Vec::new(),
+    };
+    Ok(ResolvedPolicy {
+        resolved,
+        allow_net,
+        pass_env,
+        restricted,
+        protect_git_internals,
+        proxy,
+        net_ports,
+    })
+}
+
+/// The env pairs that must survive an env-clearing backend (bwrap
+/// `--clearenv`, the landlock trampoline): the proxy variables and the
+/// control-port list (CVE-2026-82533). With the bwrap bridge owning the
+/// proxy URL, only the `NO_PROXY` pairs ride — the host's URL would name
+/// an unreachable port inside the sandbox.
+fn backend_env(rp: &ResolvedPolicy, bridge_owns_url: bool) -> Vec<(String, String)> {
+    let mut env = match (&rp.proxy, bridge_owns_url) {
+        (Some(proxy), true) => proxy.no_proxy_vars(),
+        (Some(proxy), false) => proxy.vars(),
+        (None, _) => Vec::new(),
+    };
+    if let Some(ports) = control_ports_env() {
+        env.push(("KA_CONTROL_PORTS".into(), ports));
+    }
+    env
+}
+
+/// The bwrap argv for a resolved policy — the Bubblewrap arm of
+/// [`wrap_command`] and of the public [`bwrap_argv`]. A domain-restricted
+/// policy without a full-network grant reaches its proxy through the
+/// sandbox-internal bridge: this binds the host-side unix socket
+/// (idempotent) and re-execs this binary as the sandbox init.
+fn bubblewrap_argv(
+    policy: &Policy,
+    rp: &ResolvedPolicy,
+    cwd: &Path,
+    command: &str,
+) -> Result<Vec<String>, String> {
+    let bridge = if rp.restricted && !rp.allow_net {
+        let (_, sock) = proxy::proxy_bridge(policy)?
+            .ok_or_else(|| "sandbox proxy: restricted policy without proxy".to_string())?;
+        let launch = match proxy_bridge_exe()? {
+            BridgeExe::Own(exe) => {
+                vec![exe.to_string_lossy().into_owned(), PROXY_BRIDGE_ARG.into()]
+            }
+            BridgeExe::Override(exe) => vec![exe.to_string_lossy().into_owned()],
+        };
+        Some(ProxyBridge {
+            launch,
+            dir: sock
+                .parent()
+                .ok_or_else(|| "sandbox proxy: bridge socket without a directory".to_string())?
+                .to_path_buf(),
+            sock,
+        })
+    } else {
+        None
+    };
+    let extra_env = backend_env(rp, bridge.is_some());
+    Ok(build_bwrap_argv(
+        &rp.resolved,
+        rp.allow_net,
+        rp.pass_env,
+        &extra_env,
+        rp.restricted,
+        bridge.as_ref(),
+        rp.protect_git_internals,
+        cwd,
+        command,
+    ))
 }
 
 /// Build the `bwrap` argv for `policy` without requiring `bwrap` to be
 /// detected on the current host (for deterministic unit/red-team tests).
+/// A domain-restricted policy starts the proxy and binds its bridge
+/// socket, exactly as [`wrap_command`] would on a bwrap host.
 pub fn bwrap_argv(policy: &Policy, command: &str, cwd: &Path) -> Result<Vec<String>, String> {
-    match policy {
-        Policy::Off => Ok(vec!["sh".into(), "-c".into(), command.into()]),
-        Policy::Fs {
-            allow_write,
-            allow_net,
-            pass_env,
-            net,
-            protect_git_internals,
-        } => {
-            let resolved: Vec<PathBuf> = allow_write
-                .iter()
-                .map(|d| resolve_writable(d.as_path()))
-                .collect::<Result<_, _>>()?;
-            let restricted = net.is_restricted();
-            let mut extra_env = if restricted {
-                let env = proxy::proxy_env(policy)?
-                    .ok_or_else(|| "sandbox proxy: restricted policy without proxy".to_string())?;
-                env.vars()
-            } else {
-                Vec::new()
-            };
-            if let Some(ports) = control_ports_env() {
-                extra_env.push(("KA_CONTROL_PORTS".into(), ports));
-            }
-            Ok(build_bwrap_argv(
-                &resolved,
-                *allow_net,
-                pass_env,
-                &extra_env,
-                restricted,
-                *protect_git_internals,
-                cwd,
-                command,
-            ))
-        }
-    }
+    let Policy::Fs {
+        allow_write,
+        allow_net,
+        pass_env,
+        net,
+        protect_git_internals,
+    } = policy
+    else {
+        return Ok(vec!["sh".into(), "-c".into(), command.into()]);
+    };
+    let rp = resolve_fs_policy(
+        allow_write,
+        *allow_net,
+        pass_env,
+        net,
+        *protect_git_internals,
+        policy,
+    )?;
+    bubblewrap_argv(policy, &rp, cwd, command)
+}
+
+/// Build the landlock trampoline argv for `policy` without requiring
+/// landlock to be the detected backend (for deterministic unit/red-team
+/// tests) — the same path [`wrap_command`] takes on a landlock host,
+/// including its fail-closed git-internals check.
+pub fn landlock_argv(policy: &Policy, command: &str, cwd: &Path) -> Result<Vec<String>, String> {
+    let Policy::Fs {
+        allow_write,
+        allow_net,
+        pass_env,
+        net,
+        protect_git_internals,
+    } = policy
+    else {
+        return Ok(vec!["sh".into(), "-c".into(), command.into()]);
+    };
+    let rp = resolve_fs_policy(
+        allow_write,
+        *allow_net,
+        pass_env,
+        net,
+        *protect_git_internals,
+        policy,
+    )?;
+    let extra_env = backend_env(&rp, false);
+    landlock_trampoline_argv(
+        &rp.resolved,
+        cwd,
+        rp.allow_net,
+        &rp.net_ports,
+        rp.pass_env,
+        &extra_env,
+        rp.protect_git_internals,
+        command,
+    )
 }
 
 /// Build the wrapped argv for `command` under the given policy.
 /// `Err` = fail closed (no enforcement tool available).
 pub fn wrap_command(policy: &Policy, command: &str, cwd: &Path) -> Result<Vec<String>, String> {
-    match policy {
-        Policy::Off => Ok(vec!["sh".into(), "-c".into(), command.into()]),
-        Policy::Fs {
-            allow_write,
-            allow_net,
-            pass_env,
-            net,
-            protect_git_internals,
-        } => {
-            // both backends bind/attach the RESOLVED inode: resolve
-            // every writable entry up front and refuse (fail closed)
-            // any that lands on or above a broad root via symlink
-            let resolved: Vec<PathBuf> = allow_write
-                .iter()
-                .map(|d| resolve_writable(d.as_path()))
-                .collect::<Result<_, _>>()?;
-            // PERM-03: a domain-restricted policy needs its loopback
-            // proxy reachable. Under landlock the child may CONNECT to
-            // exactly the proxy's port; bwrap shares the network stack
-            // (it cannot scope ports — raw sockets can bypass the proxy
-            // env filter; see proxy module doc for the honest matrix).
-            // The proxy env vars ride the BACKEND, not just the spawned
-            // process: env-clearing backends (bwrap --clearenv, the
-            // trampoline) would otherwise wipe them before the child
-            // ever sees them. The URL is a loopback address — never
-            // secret, so --setenv argv exposure is fine.
-            let restricted = net.is_restricted();
-            let (mut extra_env, proxy_port) = if restricted {
-                let env = proxy::proxy_env(policy)?
-                    .ok_or_else(|| "sandbox proxy: restricted policy without proxy".to_string())?;
-                let port = env.addr.port();
-                (env.vars(), Some(port))
-            } else {
-                (Vec::new(), None)
-            };
-            if let Some(ports) = control_ports_env() {
-                extra_env.push(("KA_CONTROL_PORTS".into(), ports));
-            }
-            let net_ports = if restricted && !*allow_net {
-                proxy_port.map(|p| vec![p]).unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            match detect_tool() {
-                Some(Tool::Bubblewrap) => Ok(build_bwrap_argv(
-                    &resolved,
-                    *allow_net,
-                    pass_env,
-                    &extra_env,
-                    restricted,
-                    *protect_git_internals,
-                    cwd,
-                    command,
-                )),
-                Some(Tool::Firejail) => {
-                    // firejail keeps the environment and (without --net=none)
-                    // the network: only the write allowlist applies
-                    Ok(firejail_argv_for_policy(
-                        &resolved,
-                        &extra_env,
-                        *protect_git_internals,
-                        cwd,
-                        command,
-                    ))
-                }
-                Some(Tool::Landlock) => {
-                    // landlock rules only ever grant: with a protectable
-                    // `.git` under the roots the git-internals flag cannot
-                    // be enforced in-kernel, so the trampoline fails
-                    // closed with a named error. Diverting to the firejail
-                    // backend is NOT a substitute: firejail keeps the
-                    // child environment and the network, so the diversion
-                    // would silently weaken containment while caps()
-                    // still reports landlock's network/env denies.
-                    landlock_trampoline_argv(
-                        &resolved,
-                        cwd,
-                        *allow_net,
-                        &net_ports,
-                        pass_env,
-                        &extra_env,
-                        *protect_git_internals,
-                        command,
-                    )
-                }
-                Some(Tool::Seatbelt) => {
-                    // PERM-04: macOS Seatbelt. `sandbox-exec` has been
-                    // deprecated by Apple (since 10.13) but remains the
-                    // OS's own sandboxing mechanism and still works; when
-                    // Apple removes it, detection stops finding it and fs
-                    // fails closed like any other missing backend. The
-                    // arm is compiled everywhere (detection only ever
-                    // returns Seatbelt on macOS) so the match stays
-                    // exhaustive without cfg-gating. The profile is
-                    // generated by the pure `seatbelt_profile`
-                    // (testable on every OS) from the RESOLVED allowlist —
-                    // same symlink-parity rules as the other backends.
-                    let resolved_policy = Policy::Fs {
-                        allow_write: resolved.clone(),
-                        allow_net: *allow_net,
-                        pass_env: Vec::new(),
-                        net: net.clone(),
-                        protect_git_internals: *protect_git_internals,
-                    };
-                    seatbelt_profile_check(&resolved_policy)?;
-                    // the git-protect roots join the canonicalized cwd
-                    // (like bwrap/firejail/landlock), so an ancestor
-                    // allow_write still protects a repo checked out at
-                    // the cwd; those derived paths become SBPL string
-                    // literals too — validate them like the allowlist.
-                    // Only a protecting policy emits them: with the flag
-                    // off the profile carries no cwd-derived rules, so an
-                    // exotic cwd must not reject the command.
-                    seatbelt_check_derived_paths(&resolved, cwd, *protect_git_internals)?;
-                    let profile =
-                        seatbelt_profile_with_cwd(&resolved_policy, proxy_port, Some(cwd));
-                    Ok(seatbelt_argv(&profile, command))
-                }
-                None => Err(format!(
-                    "sandbox: mode \"fs\" requires an enforcement backend and none is \
-                     available on this host ({}) — refusing to run unsandboxed",
-                    detect_reason()
-                )),
-            }
+    let Policy::Fs {
+        allow_write,
+        allow_net,
+        pass_env,
+        net,
+        protect_git_internals,
+    } = policy
+    else {
+        return Ok(vec!["sh".into(), "-c".into(), command.into()]);
+    };
+    // every backend binds/attaches the RESOLVED inode: resolve each
+    // writable entry up front and refuse (fail closed) any that lands on
+    // or above a broad root via symlink
+    let rp = resolve_fs_policy(
+        allow_write,
+        *allow_net,
+        pass_env,
+        net,
+        *protect_git_internals,
+        policy,
+    )?;
+    let proxy_port = rp.proxy.as_ref().map(|proxy| proxy.addr.port());
+    match detect_tool() {
+        Some(Tool::Bubblewrap) => bubblewrap_argv(policy, &rp, cwd, command),
+        Some(Tool::Firejail) => Ok(firejail_argv_for_policy(&rp, cwd, command)),
+        Some(Tool::Landlock) => {
+            // landlock rules only ever grant: with a protectable `.git`
+            // under the roots the git-internals flag cannot be enforced
+            // in-kernel, so the trampoline fails closed with a named
+            // error. Diverting to the firejail backend is NOT a
+            // substitute: firejail keeps the child environment, so the
+            // diversion would silently weaken containment while caps()
+            // still reports landlock's env deny.
+            let extra_env = backend_env(&rp, false);
+            landlock_trampoline_argv(
+                &rp.resolved,
+                cwd,
+                rp.allow_net,
+                &rp.net_ports,
+                rp.pass_env,
+                &extra_env,
+                rp.protect_git_internals,
+                command,
+            )
         }
+        Some(Tool::Seatbelt) => {
+            // PERM-04: macOS Seatbelt. `sandbox-exec` has been
+            // deprecated by Apple (since 10.13) but remains the OS's
+            // own sandboxing mechanism and still works; when Apple
+            // removes it, detection stops finding it and fs fails closed
+            // like any other missing backend. The arm is compiled
+            // everywhere (detection only ever returns Seatbelt on macOS)
+            // so the match stays exhaustive without cfg-gating. The
+            // profile is generated by the pure `seatbelt_profile`
+            // (testable on every OS) from the RESOLVED allowlist — same
+            // symlink-parity rules as the other backends.
+            let resolved_policy = Policy::Fs {
+                allow_write: rp.resolved.clone(),
+                allow_net: rp.allow_net,
+                pass_env: Vec::new(),
+                net: net.clone(),
+                protect_git_internals: rp.protect_git_internals,
+            };
+            seatbelt_profile_check(&resolved_policy)?;
+            // the git-protect roots join the canonicalized cwd (like
+            // bwrap/firejail/landlock), so an ancestor allow_write still
+            // protects a repo checked out at the cwd; those derived
+            // paths become SBPL string literals too — validate them like
+            // the allowlist. Only a protecting policy emits them: with
+            // the flag off the profile carries no cwd-derived rules, so
+            // an exotic cwd must not reject the command.
+            seatbelt_check_derived_paths(&rp.resolved, cwd, rp.protect_git_internals)?;
+            seatbelt_check_credential_paths(&rp.resolved)?;
+            let profile = seatbelt_profile_with_cwd(&resolved_policy, proxy_port, Some(cwd));
+            // sandbox-exec inherits this process's environment: the
+            // credential-bearing and git-override names are stripped
+            // from the child before the command runs
+            Ok(seatbelt_argv_with_strips(
+                &profile,
+                &env_strips(rp.protect_git_internals),
+                command,
+            ))
+        }
+        None => Err(format!(
+            "sandbox: mode \"fs\" requires an enforcement backend and none is \
+             available on this host ({}) — refusing to run unsandboxed",
+            detect_reason()
+        )),
     }
 }
 
-/// Whether a protectable `.git` directory sits under `roots`. This is the
-/// protection contract every backend implements: the hooks/config of an
-/// EXISTING repo (bwrap overlays and firejail marks are also
-/// exists()-gated, and Seatbelt's pattern denies only matter once the
-/// paths exist). A workspace without `.git` has nothing to plant into.
+/// Whether a protectable `.git` sits under `roots`: a directory, a
+/// symlink, or a worktree/submodule POINTER FILE (rewriting the pointer
+/// redirects every later `git` in that checkout just like planting a
+/// hook). This is the protection contract every backend implements for
+/// an EXISTING repo; a workspace without `.git` has nothing to plant
+/// into. Landlock has no deny rules to carve one out of a granted
+/// subtree, so there this means "refuse".
 fn has_protectable_git(roots: &[PathBuf]) -> bool {
-    roots.iter().any(|root| root.join(".git").is_dir())
+    roots
+        .iter()
+        .any(|root| std::fs::symlink_metadata(root.join(".git")).is_ok())
 }
 
 /// Build the landlock self re-exec trampoline argv (the hidden
@@ -1222,14 +1795,20 @@ fn has_protectable_git(roots: &[PathBuf]) -> bool {
 /// `--dev` is a fresh tmpfs, so granting the host /dev wholesale was
 /// never the parity) plus the net/env expansion grants.
 ///
-/// `protect_git_internals` FAILS CLOSED when a protectable `.git`
-/// directory sits under the roots: landlock rules only ever GRANT — a
-/// granted workspace subtree cannot have `.git` carve-outs, so silently
-/// ignoring the flag would leave hooks/config plantable. A workspace
-/// without `.git` has nothing to protect (the same contract the other
-/// backends implement), so it runs. [`wrap_command`] surfaces the same
-/// error; set `[sandbox] protect_git_internals = false` explicitly to
-/// keep landlock with the flag off.
+/// `protect_git_internals` FAILS CLOSED when a protectable `.git` — a
+/// directory, a symlink, or a worktree/submodule pointer file — sits
+/// anywhere under the roots (including the path from a writable root
+/// down to the cwd): landlock rules only ever GRANT — a granted
+/// workspace subtree cannot have `.git` carve-outs, so silently ignoring
+/// the flag would leave hooks/config plantable or the pointer
+/// rewritable. A workspace without `.git` has nothing to protect (the
+/// same contract the other backends implement), so it runs — and so
+/// does a session in a SUBDIRECTORY of a repository whose writable roots
+/// do not cover the repository's `.git`: landlock grants are
+/// path-beneath, so an ancestor `.git` outside every writable root is
+/// not writable by the child and needs no carve-out. [`wrap_command`]
+/// surfaces the same error; set `[sandbox] protect_git_internals =
+/// false` explicitly to keep landlock with the flag off.
 #[allow(clippy::too_many_arguments)]
 fn landlock_trampoline_argv(
     resolved: &[PathBuf],
@@ -1244,7 +1823,8 @@ fn landlock_trampoline_argv(
     if protect_git_internals && has_protectable_git(&git_protect_roots(resolved, cwd)) {
         return Err(
             "sandbox: landlock cannot enforce protect_git_internals for this \
-             workspace (a .git directory exists and landlock has no deny \
+             workspace (a .git directory, symlink or worktree pointer file \
+             exists under the writable roots and landlock has no deny \
              rules to carve it out of the granted workspace subtree) — \
              refusing to run (fail closed); use bubblewrap, or \
              set [sandbox] protect_git_internals = false"
@@ -1258,18 +1838,22 @@ fn landlock_trampoline_argv(
             .filter(|p| Path::new(p).exists())
             .map(|p| PathBuf::from(*p)),
     );
+    // the trampoline re-sets pass-through names from this process's
+    // environment after its env_clear: credential-bearing names (and,
+    // while git internals are protected, git overrides) never ride along
+    let env: Vec<String> = pass_env
+        .iter()
+        .filter(|name| pass_env_allowed(name, protect_git_internals))
+        .cloned()
+        .collect();
     let policy = serde_json::to_string(&TrampolinePolicy {
         writable,
         net: allow_net,
-        env: pass_env.to_vec(),
+        env,
         net_ports: net_ports.to_vec(),
         env_pairs: extra_env.to_vec(),
     })
     .map_err(|e| format!("sandbox policy: {e}"))?;
-    // readlink(/proc/self/exe) once per process, not per call
-    static EXE: std::sync::LazyLock<Result<PathBuf, String>> = std::sync::LazyLock::new(|| {
-        std::env::current_exe().map_err(|e| format!("sandbox trampoline: {e}"))
-    });
     let exe = EXE.as_ref().map_err(Clone::clone)?;
     Ok(vec![
         exe.to_string_lossy().into_owned(),
@@ -1294,11 +1878,12 @@ fn seatbelt_path_is_safe(p: &Path) -> bool {
     })
 }
 
-/// Validate the cwd-derived git-protect roots for a Seatbelt profile.
-/// Only a protecting policy emits cwd-derived SBPL string literals (the
-/// profile generator gates the deny rules on `protect_git_internals`),
-/// so a non-protecting config must not reject exotic cwds. Pure so the
-/// gate is testable on every OS.
+/// Validate the cwd-derived git-protect roots — and every resolved git
+/// internal beneath them (a worktree's git dir may live anywhere) — for
+/// a Seatbelt profile. Only a protecting policy emits cwd-derived SBPL
+/// string literals (the profile generator gates the deny rules on
+/// `protect_git_internals`), so a non-protecting config must not reject
+/// exotic cwds.
 fn seatbelt_check_derived_paths(
     resolved: &[PathBuf],
     cwd: &Path,
@@ -1307,12 +1892,96 @@ fn seatbelt_check_derived_paths(
     if !protect_git_internals {
         return Ok(());
     }
-    for root in git_protect_roots(resolved, cwd) {
-        if !seatbelt_path_is_safe(&root) {
+    let roots = git_protect_roots(resolved, cwd);
+    let mut paths = git_internals(&roots);
+    paths.extend(roots);
+    for path in paths {
+        if !seatbelt_path_is_safe(&path) {
             return Err(format!(
                 "sandbox: cwd-derived path {} contains characters the \
                  Seatbelt profile cannot express — refusing (fail closed)",
-                root.display()
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Credential stores relative to the home directory that a Seatbelt
+/// child must not READ: ssh/aws/gnupg/kube keys and tokens, ka's own
+/// configuration (which may embed provider keys and grants) and its MCP
+/// OAuth token directory.
+const HOME_CREDENTIAL_DIRS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".config/ka",
+    ".local/share/ka/mcp-tokens",
+];
+
+/// The credential directories the Seatbelt profile denies reads of: the
+/// home-directory stores plus `KA_DATA_DIR/mcp-tokens` when ka's data
+/// dir is relocated. A directory the operator's writable allowlist
+/// explicitly covers — the entry itself, something beneath it, or an
+/// ancestor of it — is the operator's call and stays readable. Pure:
+/// `home` and `data_dir` are injected by [`seatbelt_credential_denies`].
+fn credential_denies(
+    home: Option<&Path>,
+    data_dir: Option<&Path>,
+    allow_write: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = home
+        .into_iter()
+        .filter(|home| home.is_absolute())
+        .flat_map(|home| HOME_CREDENTIAL_DIRS.iter().map(move |rel| home.join(rel)))
+        .collect();
+    if let Some(data_dir) = data_dir.filter(|dir| dir.is_absolute()) {
+        dirs.push(data_dir.join("mcp-tokens"));
+    }
+    let mut out = Vec::new();
+    for dir in dirs {
+        if allow_write
+            .iter()
+            .any(|grant| dir.starts_with(grant) || grant.starts_with(&dir))
+        {
+            continue;
+        }
+        // a store reached through a symlink is denied under both its
+        // spelling and its target
+        if let Ok(target) = std::fs::canonicalize(&dir) {
+            if target != dir && !out.contains(&target) {
+                out.push(target);
+            }
+        }
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+/// [`credential_denies`] for this process: `$HOME` and `KA_DATA_DIR`.
+fn seatbelt_credential_denies(allow_write: &[PathBuf]) -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let data_dir = std::env::var_os("KA_DATA_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from);
+    credential_denies(home.as_deref(), data_dir.as_deref(), allow_write)
+}
+
+/// Refuse a credential directory the Seatbelt profile cannot express:
+/// silently skipping the deny would leave the keys readable, so an
+/// exotic `$HOME` is an honest refusal instead.
+fn seatbelt_check_credential_paths(allow_write: &[PathBuf]) -> Result<(), String> {
+    for dir in seatbelt_credential_denies(allow_write) {
+        if !seatbelt_path_is_safe(&dir) {
+            return Err(format!(
+                "sandbox: credential directory {} contains characters the Seatbelt \
+                 profile cannot express — refusing (fail closed)",
+                dir.display()
             ));
         }
     }
@@ -1449,22 +2118,46 @@ pub fn seatbelt_profile_with_cwd(
     }
     // protect_git_internals: SBPL is last-matching-rule-wins, so these
     // path-scoped denies AFTER the workspace allow win for `.git` —
-    // children cannot plant hooks or rewrite git config. Denying by
-    // pattern also covers a NOT-YET-EXISTING `.git/hooks` (the create
-    // itself is refused; no dir pre-creation needed here).
+    // children cannot plant hooks, rewrite config or repoint a
+    // worktree's `.git` file. Denying by pattern also covers a
+    // NOT-YET-EXISTING path (the create itself is refused; no dir
+    // pre-creation needed here), so every root gets the fixed internals
+    // whether or not they exist yet, plus whatever resolve_git_internals
+    // found (pointer files, commondirs, submodule and worktree git dirs).
     if protect_git_internals {
         let git_roots = match cwd {
             Some(cwd) => git_protect_roots(&allow_write, cwd),
             None => allow_write.clone(),
         };
+        let mut denied = git_internals(&git_roots);
         for root in &git_roots {
-            for rel in [".git/hooks", ".git/config"] {
+            for rel in [
+                ".git/hooks",
+                ".git/config",
+                ".git/info",
+                ".git/config.worktree",
+            ] {
+                denied.push(root.join(rel));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for path in denied {
+            if seen.insert(path.clone()) {
                 profile.push_str(&format!(
                     "(deny file-write* (subpath \"{}\"))\n",
-                    seatbelt_quote(&root.join(rel))
+                    seatbelt_quote(&path)
                 ));
             }
         }
+    }
+    // credential stores: the base `(allow file-read*)` stops here — a
+    // sandboxed child cannot read ssh/cloud/gnupg/kube keys, ka's
+    // configuration or its MCP tokens (unless the allowlist names them)
+    for dir in seatbelt_credential_denies(&allow_write) {
+        profile.push_str(&format!(
+            "(deny file-read* (subpath \"{}\"))\n",
+            seatbelt_quote(&dir)
+        ));
     }
     if allow_net {
         profile.push_str("(allow network*)\n");
@@ -1491,14 +2184,22 @@ pub fn seatbelt_profile_with_cwd(
 /// so the argv contract is testable on every OS.
 #[must_use]
 pub fn seatbelt_argv(profile: &str, command: &str) -> Vec<String> {
-    vec![
+    seatbelt_argv_with_strips(profile, &[], command)
+}
+
+/// [`seatbelt_argv`] with the `env -u NAME…` prefix `strips` names:
+/// sandbox-exec inherits the caller's environment, so the
+/// credential-bearing and git-override variables are removed right
+/// before the command runs.
+#[must_use]
+pub fn seatbelt_argv_with_strips(profile: &str, strips: &[String], command: &str) -> Vec<String> {
+    let mut argv = vec![
         "/usr/bin/sandbox-exec".to_string(),
         "-p".to_string(),
         profile.to_string(),
-        "sh".to_string(),
-        "-c".to_string(),
-        command.to_string(),
-    ]
+    ];
+    argv.extend(command_tail(strips, command));
+    argv
 }
 
 #[cfg(test)]
@@ -1506,6 +2207,39 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// A fresh canonical scratch directory.
+    fn scratch(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "ka-sbx-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::canonicalize(&base).unwrap_or(base)
+    }
+
+    /// Write `text` to `path`, creating its parent directories.
+    #[cfg(unix)]
+    fn touch(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// An fs policy over `allow`, protecting git internals or not.
+    fn fs_policy(allow: Vec<PathBuf>, protect_git_internals: bool) -> Policy {
+        Policy::Fs {
+            allow_write: allow,
+            allow_net: false,
+            pass_env: Vec::new(),
+            net: NetDomains::default(),
+            protect_git_internals,
+        }
+    }
 
     #[test]
     fn mode_parses_and_fails_closed_on_unknown() {
@@ -2210,7 +2944,9 @@ mod tests {
     fn wrap_command_injects_proxy_env_through_the_backend() {
         // PERM-03: the proxy vars must reach the CHILD through the
         // backend (env-clearing backends wipe the process env), and a
-        // restricted policy shares the network so the proxy is reachable.
+        // restricted policy keeps a path to the proxy open — the shared
+        // stack on firejail/seatbelt, the proxy port on landlock, the
+        // sandbox bridge on bwrap.
         let _guard = proxy::tests::PROXY_TEST_LOCK
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -2244,24 +2980,60 @@ mod tests {
         };
         match detect_tool() {
             Some(Tool::Bubblewrap) => {
+                // the restricted policy NEVER re-shares the host network:
+                // the child stays in the unshared namespace and reaches
+                // the proxy through the sandbox-internal bridge
                 assert!(
-                    argv.contains(&"--share-net".to_string()),
-                    "restricted policy shares net so the child can reach the proxy: {argv:?}"
+                    !argv.contains(&"--share-net".to_string()),
+                    "a domain-restricted policy must keep --unshare-net: {argv:?}"
                 );
+                let marker = argv
+                    .iter()
+                    .position(|a| a == PROXY_BRIDGE_ARG)
+                    .expect("the bridge subcommand is the sandbox init");
+                assert_eq!(
+                    PathBuf::from(&argv[marker - 1]),
+                    std::env::current_exe().unwrap(),
+                    "the bridge is this binary, re-exec'd"
+                );
+                let sock = PathBuf::from(&argv[marker + 1]);
+                assert!(
+                    sock.exists()
+                        && sock.file_name() == Some(std::ffi::OsStr::new("ka-proxy.sock")),
+                    "{}",
+                    sock.display()
+                );
+                assert_eq!(argv[marker + 2], "--", "{argv:?}");
+                assert!(argv.ends_with(&["sh".to_string(), "-c".to_string(), "true".to_string()]));
+                // its private directory is mounted read-only AFTER the
+                // writable binds: connectable, never unwritable-proof
+                let dir = sock.parent().unwrap().to_string_lossy().into_owned();
+                let ro = argv
+                    .windows(3)
+                    .position(|w| w[0] == "--ro-bind" && w[1] == dir && w[2] == dir)
+                    .expect("the socket directory is ro-bound");
+                let last_bind = argv.iter().rposition(|a| a == "--bind").unwrap();
+                assert!(ro > last_bind, "{argv:?}");
                 let setenv = |name: &str| {
                     argv.windows(3)
                         .find(|w| w[0] == "--setenv" && w[1] == name)
                         .map(|w| w[2].clone())
                 };
-                let https = setenv("HTTPS_PROXY").expect("bwrap setenv carries HTTPS_PROXY");
-                assert!(https.starts_with("http://127.0.0.1:"), "{https}");
-                assert_eq!(
-                    setenv("HTTPS_PROXY"),
-                    setenv("https_proxy"),
-                    "both cases injected"
-                );
+                // the host proxy URL would name an unreachable port
+                // inside the namespace: the bridge sets the child's
+                // proxy variables to its own listener instead
+                for name in proxy::PROXY_URL_VARS {
+                    assert!(
+                        setenv(name).is_none(),
+                        "{name} must not ride --setenv: {argv:?}"
+                    );
+                }
                 assert_eq!(
                     setenv("NO_PROXY").as_deref(),
+                    Some(proxy::NO_PROXY_LOOPBACK)
+                );
+                assert_eq!(
+                    setenv("no_proxy").as_deref(),
                     Some(proxy::NO_PROXY_LOOPBACK)
                 );
             }
@@ -2348,14 +3120,11 @@ mod tests {
         assert!(pol.writable.contains(&canon));
         assert_eq!(argv[3], "--");
         assert_eq!(argv[6], "true");
-        // a workspace WITHOUT a .git dir has nothing to protect — the same
-        // contract the exists()-gated backends implement — so it runs
+        // a workspace WITHOUT a .git entry has nothing to protect — the
+        // same contract the exists()-gated backends implement — so it runs
         let none = std::env::temp_dir().join(format!("ka-sbx-ll-nogit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&none);
         std::fs::create_dir_all(&none).unwrap();
-        // (and a `.git` FILE — worktree pointer — is not protectable
-        // either: no hooks subtree can exist under it)
-        std::fs::write(none.join(".git"), "gitdir: /elsewhere\n").unwrap();
         let argv = landlock_trampoline_argv(
             std::slice::from_ref(&none),
             &none,
@@ -2368,6 +3137,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(argv[1], TRAMPOLINE_ARG, "{argv:?}");
+        // a `.git` FILE is a worktree/submodule pointer: rewriting it
+        // redirects every later git in that checkout, and landlock cannot
+        // carve it out of the granted subtree — fails closed like a dir
+        std::fs::write(none.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        let err = landlock_trampoline_argv(
+            std::slice::from_ref(&none),
+            &none,
+            false,
+            &[],
+            &[],
+            &[],
+            true,
+            "true",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("refusing") && err.contains("protect_git_internals"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&none);
     }
@@ -2381,6 +3169,8 @@ mod tests {
                 PathBuf::from("/work/proj/.git/hooks"),
                 PathBuf::from("/work/proj/.git/config"),
             ],
+            false,
+            &[],
             "true",
         );
         let wl = argv
@@ -2410,10 +3200,47 @@ mod tests {
             "{argv:?}"
         );
         // without protection entries nothing git-related is marked
-        let bare = build_firejail_argv(&[PathBuf::from("/work/proj")], &[], &[], "true");
+        let bare =
+            build_firejail_argv(&[PathBuf::from("/work/proj")], &[], &[], false, &[], "true");
         assert!(
             !bare.iter().any(|a| a.contains(".git/")),
             "empty protect list → no git read-only marks: {bare:?}"
+        );
+        // a denied network takes the whole stack away (--net=none: a
+        // fresh namespace with only its own loopback — the host's
+        // 127.0.0.1 services are unreachable), and an `env -u` prefix
+        // strips the named overrides right before the command
+        let hardened = build_firejail_argv(
+            &[PathBuf::from("/work/proj")],
+            &[("HTTPS_PROXY".to_string(), "http://127.0.0.1:1".to_string())],
+            &[],
+            true,
+            &["GIT_DIR".to_string(), "OPENAI_API_KEY".to_string()],
+            "true",
+        );
+        assert_eq!(hardened[4], "--net=none", "{hardened:?}");
+        assert!(
+            hardened.ends_with(&[
+                "--".to_string(),
+                "env".to_string(),
+                "-u".to_string(),
+                "GIT_DIR".to_string(),
+                "-u".to_string(),
+                "OPENAI_API_KEY".to_string(),
+                "sh".to_string(),
+                "-c".to_string(),
+                "true".to_string(),
+            ]),
+            "{hardened:?}"
+        );
+        // the only argv element carrying a value is the explicit --env=
+        let stripped: Vec<&String> = hardened
+            .iter()
+            .filter(|a| a.contains("127.0.0.1:1"))
+            .collect();
+        assert!(
+            stripped.len() == 1 && stripped[0].starts_with("--env="),
+            "a value never rides the strip list: {hardened:?}"
         );
     }
 
@@ -2569,7 +3396,17 @@ mod tests {
         std::fs::create_dir_all(base.join(".git/hooks")).unwrap();
         std::fs::write(base.join(".git/config"), "[core]\n").unwrap();
         let canon = std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
-        let argv = firejail_argv_for_policy(std::slice::from_ref(&canon), &[], true, &base, "true");
+        let policy = Policy::fs(vec![canon.clone()]);
+        let rp = resolve_fs_policy(
+            std::slice::from_ref(&canon),
+            false,
+            &[],
+            &NetDomains::default(),
+            true,
+            &policy,
+        )
+        .unwrap();
+        let argv = firejail_argv_for_policy(&rp, &base, "true");
         let wl = argv
             .iter()
             .position(|a| *a == format!("--whitelist={}", canon.display()))
@@ -2583,6 +3420,8 @@ mod tests {
             .position(|a| *a == format!("--read-only={}/.git/config", canon.display()))
             .expect("config mark present");
         assert!(wl < hooks && wl < cfg, "{argv:?}");
+        // an unrestricted policy without a network grant is offline
+        assert!(argv.contains(&"--net=none".to_string()), "{argv:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2642,36 +3481,450 @@ mod tests {
     }
 
     #[test]
-    fn git_internals_protection_creates_missing_hooks_dir() {
-        let base = std::env::temp_dir().join(format!("ka-sbx-gitprot-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(base.join(".git")).unwrap();
-        std::fs::write(base.join(".git/config"), "[core]\n").unwrap();
-        let canon = std::fs::canonicalize(&base).unwrap_or_else(|_| base.clone());
+    fn git_internals_protection_creates_missing_hooks_dir_and_config() {
+        let base = scratch("gitprot");
+        // a `.git` WITHOUT hooks/ or config: both are created so the
+        // exists()-gated overlays can cover them (otherwise the child
+        // could mkdir + plant a hook, or write its own config)
+        std::fs::create_dir_all(base.join(".git/objects")).unwrap();
         // the cwd joins the protect roots even when the allowlist spells
         // the workspace differently
         let roots = git_protect_roots(&[], &base);
-        assert_eq!(roots, vec![canon.clone()], "cwd joins the roots");
-        // a `.git` WITHOUT hooks/ gets its hooks dir created so the
-        // exists()-gated overlays can cover it (otherwise the child could
-        // mkdir + plant a hook)
-        ensure_git_hooks_dirs(&roots);
+        assert_eq!(roots, vec![base.clone()], "cwd joins the roots");
+        let paths = git_internals(&roots);
         assert!(
             base.join(".git/hooks").is_dir(),
-            "missing hooks dir created before the overlay"
+            "missing hooks dir created before the overlay: {paths:?}"
         );
-        let paths = existing_git_internals(&roots);
-        assert!(paths.contains(&canon.join(".git/hooks")), "{paths:?}");
-        assert!(paths.contains(&canon.join(".git/config")), "{paths:?}");
+        assert_eq!(
+            std::fs::read_to_string(base.join(".git/config")).unwrap(),
+            "",
+            "missing config created EMPTY"
+        );
+        assert!(paths.contains(&base.join(".git/hooks")), "{paths:?}");
+        assert!(paths.contains(&base.join(".git/config")), "{paths:?}");
+        // git itself accepts the empty config: a minimal repository (HEAD
+        // + objects + refs, no config) is a valid repo before and after
+        let git = std::process::Command::new("git")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if git {
+            let repo = scratch("gitprot-status");
+            let gitdir = repo.join(".git");
+            std::fs::create_dir_all(gitdir.join("objects")).unwrap();
+            std::fs::create_dir_all(gitdir.join("refs/heads")).unwrap();
+            std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            let status = |dir: &Path| {
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(dir)
+                    .args(["status", "--porcelain"])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            };
+            assert!(
+                status(&repo),
+                "git status before: a config-less repo is valid"
+            );
+            git_internals(&git_protect_roots(std::slice::from_ref(&repo), &repo));
+            assert!(gitdir.join("config").exists(), "empty config ensured");
+            assert!(
+                status(&repo),
+                "git status after: the empty config parses cleanly"
+            );
+            let _ = std::fs::remove_dir_all(&repo);
+        }
         // a workspace without `.git` gets nothing invented
-        let none = std::env::temp_dir().join(format!("ka-sbx-gitnone-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&none);
-        std::fs::create_dir_all(&none).unwrap();
+        let none = scratch("gitnone");
         let roots = git_protect_roots(std::slice::from_ref(&none), &none);
-        ensure_git_hooks_dirs(&roots);
+        assert!(git_internals(&roots).is_empty());
         assert!(!none.join(".git").exists(), "no .git invented");
-        assert!(existing_git_internals(&roots).is_empty());
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&none);
+    }
+
+    /// A worktree checkout protects its POINTER FILE, the git dir it
+    /// names (commondir, config.worktree) and — through the commondir —
+    /// the main repository's hooks/config/info; the main checkout
+    /// protects its submodule git dirs and linked worktrees.
+    #[cfg(unix)]
+    #[test]
+    fn git_internals_cover_worktree_pointers_commondir_modules_and_info() {
+        let base = scratch("gitwt");
+        let main = base.join("main");
+        let git = main.join(".git");
+        touch(
+            &git.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n[extensions]\n\tworktreeConfig = true\n",
+        );
+        touch(&git.join("info/exclude"), "");
+        std::fs::create_dir_all(git.join("hooks")).unwrap();
+        // a submodule's git dir
+        touch(&git.join("modules/sub/config"), "[core]\n");
+        std::fs::create_dir_all(git.join("modules/sub/hooks")).unwrap();
+        // a linked worktree git dir; commondir is relative to the git dir
+        let wt_git = git.join("worktrees/wt");
+        touch(&wt_git.join("commondir"), "../..\n");
+        touch(&wt_git.join("gitdir"), "../../wt/.git\n");
+        touch(&wt_git.join("HEAD"), "ref: refs/heads/wt\n");
+        // the linked checkout: a pointer FILE naming the git dir relative
+        // to the checkout (git itself writes absolute paths; both resolve)
+        let wt = base.join("wt");
+        touch(&wt.join(".git"), "gitdir: ../main/.git/worktrees/wt\n");
+
+        let main_paths = git_internals(&git_protect_roots(std::slice::from_ref(&main), &main));
+        for rel in [
+            "hooks",
+            "config",
+            "info",
+            "config.worktree",
+            "modules/sub/hooks",
+            "modules/sub/config",
+            "worktrees/wt/commondir",
+            "worktrees/wt/config.worktree",
+        ] {
+            assert!(
+                main_paths.contains(&git.join(rel)),
+                "{rel} missing: {main_paths:?}"
+            );
+        }
+        // git reads no hooks from a linked worktree's own git dir —
+        // nothing is invented there
+        assert!(
+            !wt_git.join("hooks").exists(),
+            "no hooks dir invented in a linked worktree git dir"
+        );
+        // the subdirectory checkout
+        let wt_paths = git_internals(&git_protect_roots(std::slice::from_ref(&wt), &wt));
+        assert!(
+            wt_paths.contains(&wt.join(".git")),
+            "the pointer file itself is read-only: {wt_paths:?}"
+        );
+        for path in [
+            wt_git.join("commondir"),
+            wt_git.join("config.worktree"),
+            git.join("hooks"),
+            git.join("config"),
+            git.join("info"),
+            git.join("modules/sub/config"),
+        ] {
+            assert!(
+                wt_paths.contains(&path),
+                "{} missing: {wt_paths:?}",
+                path.display()
+            );
+        }
+        // de-duplicated
+        let mut seen = BTreeSet::new();
+        assert!(
+            wt_paths.iter().all(|p| seen.insert(p.clone())),
+            "{wt_paths:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `allow_write` covering a PARENT directory exposes every repository
+    /// on the path down to the cwd: each is a protect root.
+    #[test]
+    fn git_protect_roots_cover_ancestors_between_writable_root_and_cwd() {
+        let base = scratch("gitchain");
+        let proj = base.join("proj");
+        let sub = proj.join("pkg/app");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        std::fs::create_dir_all(proj.join(".git/hooks")).unwrap();
+        let roots = git_protect_roots(std::slice::from_ref(&base), &sub);
+        assert_eq!(
+            roots,
+            vec![base.clone(), proj.clone(), proj.join("pkg"), sub.clone()],
+            "every directory from the root down to the cwd"
+        );
+        let paths = git_internals(&roots);
+        assert!(paths.contains(&proj.join(".git/hooks")), "{paths:?}");
+        assert!(paths.contains(&base.join(".git/config")), "{paths:?}");
+        // a root that is not an ancestor of the cwd is just itself (the
+        // cwd still joins)
+        let other = scratch("gitother");
+        assert_eq!(
+            git_protect_roots(std::slice::from_ref(&other), &sub),
+            vec![other.clone(), sub.clone()]
+        );
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    /// Landlock fails closed on every form of `.git` under the writable
+    /// roots — directory, worktree pointer FILE, symlink, and an ancestor
+    /// repository inside a writable root — and still runs for a workspace
+    /// with none, including a session in a subdirectory whose writable
+    /// roots do not cover the repository's `.git` (not writable by the
+    /// child under landlock's path-beneath grants).
+    #[cfg(unix)]
+    #[test]
+    fn landlock_fails_closed_on_every_git_form_under_the_roots() {
+        let policy_for = |root: &Path| Policy::fs(vec![root.to_path_buf()]);
+        let base = scratch("gitll");
+        std::fs::create_dir_all(base.join(".git")).unwrap();
+        let err = landlock_argv(&policy_for(&base), "true", &base).unwrap_err();
+        assert!(
+            err.contains("protect_git_internals") && err.contains("refusing"),
+            "{err}"
+        );
+        // no .git: runs; pointer file: refuses (rewriting it redirects git)
+        let wt = scratch("gitll-pointer");
+        let argv = landlock_argv(&policy_for(&wt), "true", &wt).unwrap();
+        assert_eq!(argv[1], TRAMPOLINE_ARG, "{argv:?}");
+        std::fs::write(wt.join(".git"), "gitdir: /elsewhere/.git/worktrees/x\n").unwrap();
+        let err = landlock_argv(&policy_for(&wt), "true", &wt).unwrap_err();
+        assert!(
+            err.contains("protect_git_internals"),
+            "a worktree pointer file is protectable: {err}"
+        );
+        // a dangling pointer and a symlink count the same
+        std::fs::write(wt.join(".git"), "gitdir: /does/not/exist\n").unwrap();
+        assert!(landlock_argv(&policy_for(&wt), "true", &wt).is_err());
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        std::os::unix::fs::symlink("/does/not/exist", wt.join(".git")).unwrap();
+        assert!(landlock_argv(&policy_for(&wt), "true", &wt).is_err());
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        // the flag off keeps landlock with the pointer present
+        std::fs::write(wt.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        let off = fs_policy(vec![wt.clone()], false);
+        landlock_argv(&off, "true", &wt).unwrap();
+        // an ancestor repository INSIDE the writable root: refuses
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        std::fs::create_dir_all(wt.join(".git")).unwrap();
+        std::fs::create_dir_all(wt.join("sub")).unwrap();
+        let sub = wt.join("sub");
+        let err = landlock_argv(&Policy::fs(vec![wt.clone()]), "true", &sub).unwrap_err();
+        assert!(err.contains("protect_git_internals"), "{err}");
+        // …while the same subdirectory with only ITSELF writable runs
+        landlock_argv(&policy_for(&sub), "true", &sub).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    #[test]
+    fn secret_and_git_env_names_are_classified() {
+        for name in [
+            "OPENAI_API_KEY",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "GITHUB_TOKEN",
+            "KA_SERVE_TOKEN",
+            "DB_PASSWORD",
+            "USER_PASSWD",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "STRIPE_APIKEY",
+            "anthropic_key",
+        ] {
+            assert!(is_secret_env_name(name), "{name} is credential-bearing");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "CARGO_TARGET_DIR",
+            "RUST_BACKTRACE",
+            "LANG",
+            "TERM",
+            "GITHUB_REPOSITORY",
+            "KEYCLOAK_URL",
+            "MONKEY",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(!is_secret_env_name(name), "{name} is ordinary");
+        }
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_SSH_COMMAND",
+            "GIT_SSH",
+            "GIT_EXEC_PATH",
+            "GIT_TEMPLATE_DIR",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+        ] {
+            assert!(is_git_override_env(name), "{name} overrides git");
+        }
+        for name in [
+            "GIT_AUTHOR_NAME",
+            "GIT_EDITOR",
+            "GIT_PAGER",
+            "GIT_TERMINAL_PROMPT",
+            "GIT_TRACE",
+            "GIT_LFS_SKIP_SMUDGE",
+        ] {
+            assert!(!is_git_override_env(name), "{name} is ordinary");
+        }
+        // the classes never overlap
+        assert!(!is_secret_env_name("GIT_DIR"));
+        assert!(!is_git_override_env("OPENAI_API_KEY"));
+    }
+
+    /// A command referencing a credential variable (or a git override
+    /// while internals are protected) never earns an env grant ask: it
+    /// stays denied instead of handing a model-authored command the keys.
+    #[test]
+    fn missing_grants_never_offer_secret_or_git_env_names() {
+        let policy = Policy::fs(vec![PathBuf::from("/tmp")]);
+        let names = [
+            "KA_SB_PLAIN",
+            "OPENAI_API_KEY",
+            "KA_SERVE_TOKEN",
+            "GIT_DIR",
+            "GIT_CONFIG_COUNT",
+            "GIT_EDITOR",
+        ]
+        .map(String::from);
+        let lookup = |name: &str| Some(format!("{name}-value"));
+        let grants = missing_grants_with(&policy, Path::new("/tmp"), &[], &names, false, lookup);
+        if caps().env_cleared {
+            assert_eq!(grants.env, vec!["KA_SB_PLAIN", "GIT_EDITOR"], "{grants:?}");
+        } else {
+            assert!(grants.env.is_empty(), "{grants:?}");
+        }
+        // with git internals unprotected the overrides ride like any other
+        // variable — secrets never do
+        let off = fs_policy(vec![PathBuf::from("/tmp")], false);
+        let grants = missing_grants_with(&off, Path::new("/tmp"), &[], &names, false, lookup);
+        if caps().env_cleared {
+            assert_eq!(
+                grants.env,
+                vec!["KA_SB_PLAIN", "GIT_DIR", "GIT_CONFIG_COUNT", "GIT_EDITOR"],
+                "{grants:?}"
+            );
+        } else {
+            assert!(grants.env.is_empty(), "{grants:?}");
+        }
+        // an env-clearing backend's pass-through skips the same names
+        assert!(pass_env_allowed("PATH", true));
+        assert!(!pass_env_allowed("GIT_DIR", true));
+        assert!(pass_env_allowed("GIT_DIR", false));
+        assert!(!pass_env_allowed("AWS_SESSION_TOKEN", false));
+    }
+
+    /// The env strips are sorted, de-duplicated, names only, and become
+    /// an `env -u NAME…` prefix right before the command.
+    #[test]
+    fn env_strips_are_sorted_deduped_and_names_only() {
+        let names = [
+            "Z_TOKEN",
+            "PATH",
+            "GIT_DIR",
+            "A_KEY",
+            "GIT_DIR",
+            "GIT_EDITOR",
+            "HOME",
+        ]
+        .map(String::from);
+        let names = || names.iter().cloned();
+        assert_eq!(
+            env_strips_from(names(), true),
+            vec!["A_KEY", "GIT_DIR", "Z_TOKEN"]
+        );
+        assert_eq!(
+            env_strips_from(names(), false),
+            vec!["A_KEY", "Z_TOKEN"],
+            "git overrides ride unless internals are protected"
+        );
+        assert_eq!(
+            command_tail(&["A_KEY".to_string(), "GIT_DIR".to_string()], "echo hi"),
+            vec!["env", "-u", "A_KEY", "-u", "GIT_DIR", "sh", "-c", "echo hi"]
+        );
+        assert_eq!(command_tail(&[], "echo hi"), vec!["sh", "-c", "echo hi"]);
+        assert_eq!(
+            seatbelt_argv_with_strips("(version 1)", &["GIT_DIR".to_string()], "true"),
+            vec![
+                "/usr/bin/sandbox-exec",
+                "-p",
+                "(version 1)",
+                "env",
+                "-u",
+                "GIT_DIR",
+                "sh",
+                "-c",
+                "true",
+            ]
+        );
+        assert_eq!(
+            seatbelt_argv("(version 1)", "true"),
+            vec![
+                "/usr/bin/sandbox-exec",
+                "-p",
+                "(version 1)",
+                "sh",
+                "-c",
+                "true"
+            ]
+        );
+    }
+
+    /// The Seatbelt profile denies READS of the host credential stores,
+    /// unless the operator's allowlist explicitly covers one.
+    #[cfg(unix)]
+    #[test]
+    fn seatbelt_profile_denies_credential_reads_unless_allowlisted() {
+        let home = Path::new("/Users/tester");
+        let denies = credential_denies(Some(home), None, &[PathBuf::from("/work/proj")]);
+        assert_eq!(
+            denies,
+            vec![
+                home.join(".ssh"),
+                home.join(".aws"),
+                home.join(".gnupg"),
+                home.join(".kube"),
+                home.join(".config/ka"),
+                home.join(".local/share/ka/mcp-tokens"),
+            ]
+        );
+        // a relocated data dir adds its token store
+        let denies = credential_denies(Some(home), Some(Path::new("/data/ka")), &[]);
+        assert!(denies.contains(&PathBuf::from("/data/ka/mcp-tokens")));
+        assert_eq!(denies.len(), 7, "{denies:?}");
+        // an allowlist entry that covers a store — itself, a child, or
+        // an ancestor — lifts its deny: the operator's call
+        let denies = credential_denies(
+            Some(home),
+            None,
+            &[
+                PathBuf::from("/Users/tester/.kube/config"),
+                PathBuf::from("/Users"),
+            ],
+        );
+        assert!(denies.is_empty(), "{denies:?}");
+        let denies = credential_denies(
+            Some(home),
+            None,
+            &[PathBuf::from("/Users/tester/.aws/credentials")],
+        );
+        assert!(!denies.contains(&home.join(".aws")), "{denies:?}");
+        assert!(denies.contains(&home.join(".ssh")), "{denies:?}");
+        // no home, or a relative one: nothing to deny
+        assert!(credential_denies(None, Some(Path::new("/data/ka")), &[]).len() == 1);
+        assert!(credential_denies(Some(Path::new("relative")), None, &[]).is_empty());
+        // the profile carries every deny AFTER the read allow
+        let policy = Policy::fs(vec![PathBuf::from("/work/proj")]);
+        let profile = seatbelt_profile(&policy);
+        let allow_pos = profile.find("(allow file-read*)\n").unwrap();
+        for dir in seatbelt_credential_denies(&[PathBuf::from("/work/proj")]) {
+            let line = format!("(deny file-read* (subpath \"{}\"))", seatbelt_quote(&dir));
+            let Some(pos) = profile.find(&line) else {
+                panic!("credential deny missing: {line}\n{profile}");
+            };
+            assert!(pos > allow_pos, "SBPL is last-match-wins: {profile}");
+        }
+        // an unexpressible credential path refuses the command instead
+        // of leaving the store readable
+        assert!(seatbelt_check_credential_paths(&[]).is_ok());
     }
 }

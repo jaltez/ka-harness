@@ -147,6 +147,12 @@ impl MonitorTable {
             Ok(None) => {}
             Err(e) => return Err(format!("monitor spawn: sandbox proxy: {e}")),
         }
+        // CVE-2026-82533: propagate registered loopback control-plane
+        // ports to the child so nested proxies enforce isolation (bash
+        // hand and external-agent parity)
+        if let Some(ports) = ka_sandbox::control_ports_env() {
+            command.env("KA_CONTROL_PORTS", ports);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

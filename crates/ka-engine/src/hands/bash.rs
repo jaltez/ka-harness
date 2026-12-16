@@ -713,8 +713,10 @@ mod tests {
         // wrap_command needs an enforcement backend; on hosts without
         // one the fs command fails closed before any env is injected,
         // so the injection itself is only observable where a backend
-        // exists (CI linux always has landlock)
-        if ka_sandbox::detect_tool().is_none() {
+        // exists — and a bwrap host additionally needs the sandbox-init
+        // proxy bridge (the test harness cannot serve as it; ka-sandbox's
+        // python stand-in does, where python3 exists)
+        if ka_sandbox::detect_tool().is_none() || !crate::hands::test_bridge::available() {
             return;
         }
         let dir = std::env::temp_dir().join(format!("ka-bash-proxy-{}", std::process::id()));

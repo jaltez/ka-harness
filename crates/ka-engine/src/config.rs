@@ -850,14 +850,23 @@ pub struct Sandbox {
     /// domain and its subdomains; IP literals must be listed verbatim.
     /// Non-empty ⇒ children get `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
     /// injected (filtering = the child uses the proxy; curl/wget/git
-    /// respect it) and the landlock backend scopes raw TCP to the proxy
-    /// port. Enforcement is honest: tools ignoring proxy env bypass the
-    /// filter wherever the backend allows raw sockets.
+    /// respect it). bwrap keeps the child in an unshared network
+    /// namespace and reaches the proxy through a sandbox-internal bridge
+    /// — raw sockets, UDP and `curl --noproxy '*'` have nowhere to go;
+    /// landlock scopes raw TCP to the proxy port on kernels that can
+    /// (Linux ≥ 6.7; older kernels refuse a domain-scoped policy) and
+    /// never covers UDP; firejail and seatbelt honor the proxy variables
+    /// only as far as their network stance allows.
     pub net_allow_domains: Vec<String>,
     /// PERM-03: denied domains — they win over `net_allow_domains`.
     pub net_deny_domains: Vec<String>,
-    /// Protect `<workspace>/.git/hooks` and `<workspace>/.git/config`
-    /// from writes inside the sandbox via read-only overlays (`None` = `true`).
+    /// Protect the workspace's git plumbing — `.git/hooks`, `config`,
+    /// `info`, `config.worktree`, worktree pointer files and their git
+    /// dirs, submodule git dirs, and the same for ancestor repositories
+    /// inside a writable root — from writes inside the sandbox via
+    /// read-only overlays (`None` = `true`). Git's `GIT_DIR` /
+    /// `GIT_CONFIG_*`-style environment overrides are stripped from
+    /// sandboxed children while this is on.
     pub protect_git_internals: Option<bool>,
 }
 
