@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 /// Bytes per packed row — the layout `embedded_data::row` reads back.
-const ROW_BYTES: usize = 64;
+const ROW_BYTES: usize = 96;
 /// Blob header: six little-endian u32 counts (rows, strings, pool bytes,
 /// effort ids, input mods, budgets).
 const HEADER_BYTES: usize = 24;
@@ -71,6 +71,7 @@ fn generate() -> Result<(), String> {
         let auth = opt_str_id(tbl, "auth", selector, &mut pool)?;
         let doc_url = opt_str_id(tbl, "doc_url", selector, &mut pool)?;
         let wire_model = opt_str_id(tbl, "wire_model", selector, &mut pool)?;
+        let cache_ttl = opt_str_id(tbl, "cache_ttl", selector, &mut pool)?;
         let discovery: u8 = match opt_str(tbl, "discovery", selector)? {
             None => 0,
             Some("ollama") => 1,
@@ -131,6 +132,8 @@ fn generate() -> Result<(), String> {
         let ratio = opt_f64(tbl, "ratio", selector)?.map_or(4.0_f32, |v| v as f32);
         let first_byte_timeout_ms =
             opt_u64(tbl, "first_byte_timeout_ms", selector)?.unwrap_or(120_000);
+        let stream_idle_timeout_ms =
+            opt_u64(tbl, "stream_idle_timeout_ms", selector)?.unwrap_or(300_000);
 
         let budgets_start = u16::try_from(budgets.len())
             .map_err(|_| "effort_budgets pool overflow (>65535)".to_string())?;
@@ -148,22 +151,32 @@ fn generate() -> Result<(), String> {
             }
         }
 
-        let (input_per_mtok, output_per_mtok) = if let Some(p_v) = tbl.get("price") {
-            let pt = p_v
-                .as_table()
-                .ok_or_else(|| format!("{selector}: price must be a table"))?;
-            for k in pt.keys() {
-                if k != "input_per_mtok" && k != "output_per_mtok" {
-                    return Err(format!("{selector}: unknown price key {k:?}"));
+        let (input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok) =
+            if let Some(p_v) = tbl.get("price") {
+                let pt = p_v
+                    .as_table()
+                    .ok_or_else(|| format!("{selector}: price must be a table"))?;
+                for k in pt.keys() {
+                    if !matches!(
+                        k.as_str(),
+                        "input_per_mtok"
+                            | "output_per_mtok"
+                            | "cache_read_per_mtok"
+                            | "cache_write_per_mtok"
+                    ) {
+                        return Err(format!("{selector}: unknown price key {k:?}"));
+                    }
                 }
-            }
-            (
-                opt_f64(pt, "input_per_mtok", selector)?.unwrap_or(0.0),
-                opt_f64(pt, "output_per_mtok", selector)?.unwrap_or(0.0),
-            )
-        } else {
-            (0.0, 0.0)
-        };
+                (
+                    opt_f64(pt, "input_per_mtok", selector)?.unwrap_or(0.0),
+                    opt_f64(pt, "output_per_mtok", selector)?.unwrap_or(0.0),
+                    // an unset optional tier packs as NaN bits
+                    opt_f64(pt, "cache_read_per_mtok", selector)?.unwrap_or(f64::NAN),
+                    opt_f64(pt, "cache_write_per_mtok", selector)?.unwrap_or(f64::NAN),
+                )
+            } else {
+                (0.0, 0.0, f64::NAN, f64::NAN)
+            };
 
         let priced = opt_bool(tbl, "priced", selector)?.unwrap_or(false);
 
@@ -176,6 +189,7 @@ fn generate() -> Result<(), String> {
             server_search,
             tool_dialect,
             strict_tools,
+            adaptive_thinking,
         ) = if let Some(f_v) = tbl.get("flags") {
             let ft = f_v
                 .as_table()
@@ -191,6 +205,7 @@ fn generate() -> Result<(), String> {
                         | "server_search"
                         | "tool_dialect"
                         | "strict_tools"
+                        | "adaptive_thinking"
                 ) {
                     return Err(format!("{selector}: unknown flags key {k:?}"));
                 }
@@ -211,10 +226,21 @@ fn generate() -> Result<(), String> {
                 opt_bool(ft, "server_search", selector)?.unwrap_or(false),
                 tool_dialect,
                 opt_bool(ft, "strict_tools", selector)?.unwrap_or(false),
+                opt_bool(ft, "adaptive_thinking", selector)?.unwrap_or(false),
             )
         } else {
             // When `[flags]` table is absent, serde uses `Flags::default()` (`structured: false`).
-            (u16::MAX, false, u16::MAX, false, false, false, 0, false)
+            (
+                u16::MAX,
+                false,
+                u16::MAX,
+                false,
+                false,
+                false,
+                0,
+                false,
+                false,
+            )
         };
 
         let packed_bits: u16 = u16::from(wire)
@@ -226,11 +252,12 @@ fn generate() -> Result<(), String> {
             | (u16::from(tools) << 9)
             | (u16::from(server_search) << 10)
             | (u16::from(tool_dialect) << 11)
-            | (u16::from(strict_tools) << 13);
+            | (u16::from(strict_tools) << 13)
+            | (u16::from(adaptive_thinking) << 14);
 
-        // little-endian, fixed 64-byte rows: 11 string-pool ids, the
-        // three span lengths, one pad byte, the flag bits, three u32
-        // scalars and three u64 scalars
+        // little-endian, fixed 96-byte rows: 12 string-pool ids, the
+        // three span lengths, one pad byte, the flag bits, two pad
+        // bytes, three u32 scalars, one u32 pad, then six u64 scalars
         for id in [
             id,
             base_url,
@@ -240,6 +267,7 @@ fn generate() -> Result<(), String> {
             wire_model,
             reasoning_field,
             max_tokens_field,
+            cache_ttl,
             efforts_start,
             input_start,
             budgets_start,
@@ -248,13 +276,18 @@ fn generate() -> Result<(), String> {
         }
         packed_rows.extend_from_slice(&[efforts_len, input_len, budgets_len, 0]);
         packed_rows.extend_from_slice(&packed_bits.to_le_bytes());
+        packed_rows.extend_from_slice(&[0, 0]);
         for scalar in [context, max_output, ratio.to_bits()] {
             packed_rows.extend_from_slice(&scalar.to_le_bytes());
         }
+        packed_rows.extend_from_slice(&[0; 4]);
         for scalar in [
             first_byte_timeout_ms,
             input_per_mtok.to_bits(),
             output_per_mtok.to_bits(),
+            cache_read_per_mtok.to_bits(),
+            cache_write_per_mtok.to_bits(),
+            stream_idle_timeout_ms,
         ] {
             packed_rows.extend_from_slice(&scalar.to_le_bytes());
         }
@@ -383,6 +416,8 @@ fn validate_dialect_keys(selector: &str, tbl: &toml::Table) -> Result<(), String
                 | "cache"
                 | "ratio"
                 | "first_byte_timeout_ms"
+                | "stream_idle_timeout_ms"
+                | "cache_ttl"
                 | "effort_budgets"
                 | "price"
                 | "priced"

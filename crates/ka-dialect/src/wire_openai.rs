@@ -2,12 +2,12 @@
 //! OpenAI, Ollama/LM Studio/vLLM compat endpoints, and OpenAI-shaped
 //! gateways.
 
-use futures_util::StreamExt;
 use ka_protocol::Stop;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::client::{WireError, post_sse};
+use crate::client::{KeyRotation, WireError, next_chunk, post_sse_with_keys};
+use crate::dialects::{Cache, Dialect};
 use crate::json_repair::repair_json;
 use crate::speaker::{SpeakRequest, Speaker, StreamEvent, ToolCall, speak_failed};
 use crate::sse::SseParser;
@@ -65,17 +65,35 @@ async fn speak_openai(
     };
     let url = format!("{}/chat/completions", base.trim_end_matches('/'));
 
+    let vendor = req.model_id.split('/').next().unwrap_or_default();
     let mut headers: Vec<(String, String)> =
         vec![("content-type".into(), "application/json".into())];
+    let has_token = req.token.is_some();
     if let Some(token) = req.token.clone() {
         headers.push(("authorization".into(), format!("Bearer {token}")));
     }
+    // a comma-separated key ring fails over on 401/429
+    let keys = KeyRotation {
+        header: "authorization",
+        prefix: "Bearer ",
+        alternates: if has_token {
+            req.alt_tokens.clone()
+        } else {
+            Vec::new()
+        },
+    };
+    // OpenRouter ranks apps by these headers (every openrouter.ai endpoint
+    // and every `openrouter/` selector)
+    headers.extend(crate::providers::attribution_headers(
+        dialect.base_url.as_deref().unwrap_or_default(),
+        vendor,
+    ));
+    // OpenAI-Organization / OpenAI-Project when the environment sets them
+    headers.extend(crate::providers::resolved_env_headers(vendor));
     // gateways that route by conversation require a stable session id on
     // every request (opencode-go answers HTTP 400 without
     // `x-opencode-session`)
-    if let Some(header) =
-        crate::providers::session_header(req.model_id.split('/').next().unwrap_or_default())
-    {
+    if let Some(header) = crate::providers::session_header(vendor) {
         if let Some(sid) = req.session_id.as_deref().filter(|s| !s.is_empty()) {
             headers.push((header.to_string(), sid.to_string()));
         }
@@ -178,7 +196,16 @@ async fn speak_openai(
     };
     let mut messages = Vec::new();
     if !req.system.is_empty() {
-        messages.push(json!({"role": "system", "content": req.system}));
+        // OpenRouter passes Anthropic `cache_control` through to Claude
+        // models: a `cache = "control"` row puts the breakpoint on the
+        // system prompt (OpenRouter's documented prompt-caching shape)
+        messages.push(match crate::wire_anthropic::cache_control(dialect) {
+            Some(control) => json!({
+                "role": "system",
+                "content": [{ "type": "text", "text": req.system, "cache_control": control }],
+            }),
+            None => json!({"role": "system", "content": req.system}),
+        });
     }
     for m in &req.messages {
         match m.role {
@@ -257,20 +284,29 @@ async fn speak_openai(
     if dialect.max_output > 0 {
         body[max_field.as_str()] = json!(dialect.max_output);
     }
-    if let Some(effort) = req.effort.as_deref()
-        && let Some(name) =
-            resolved_effort(dialect, effort, dialect.flags.reasoning_field.is_some())
-    {
-        body["reasoning_effort"] = json!(name);
+    if let Some(effort) = req.effort.as_deref() {
+        apply_reasoning_field(&mut body, dialect, effort);
+    }
+    // implicit prompt caching: a stable per-conversation key routes a
+    // strand's requests to one cache (and one cache accounting), and the
+    // optional retention hint keeps entries past the default lifetime
+    if dialect.cache == Cache::Key {
+        if let Some(key) = req.cache_key.as_deref().filter(|k| !k.is_empty()) {
+            body["prompt_cache_key"] = json!(key);
+        }
+        if let Some(retention) = dialect.cache_ttl.as_deref().filter(|t| !t.is_empty()) {
+            body["prompt_cache_retention"] = json!(retention);
+        }
     }
 
-    let resp = post_sse(
+    let resp = post_sse_with_keys(
         client,
         &url,
         &headers,
         serde_json::to_string(&body).unwrap_or_else(|_| "{}".into()),
         dialect.first_byte_timeout_ms,
         3,
+        keys,
     )
     .await?;
 
@@ -285,34 +321,8 @@ async fn speak_openai(
     let mut saw_finish_reason = false;
 
     let mut first_chunk = true;
-    loop {
-        // The HTTP layer's first-byte timeout resolves at headers; the
-        // wire must separately bound time-to-first-STREAM-chunk so a
-        // stalled prefill behind 200 OK still fails fast and retryably.
-        let deadline = if first_chunk && dialect.first_byte_timeout_ms > 0 {
-            tokio::time::Duration::from_millis(dialect.first_byte_timeout_ms)
-        } else {
-            std::time::Duration::from_secs(300)
-        };
-        let item = match tokio::time::timeout(deadline, stream.next()).await {
-            Ok(item) => item,
-            Err(_) if first_chunk && dialect.first_byte_timeout_ms > 0 => {
-                return Err(WireError::network(format!(
-                    "no first byte within {}ms (headers arrived, stream stalled)",
-                    dialect.first_byte_timeout_ms
-                )));
-            }
-            Err(_) => {
-                return Err(WireError::network(
-                    "idle timeout: 300s without a stream chunk",
-                ));
-            }
-        };
+    while let Some(chunk) = next_chunk(&mut stream, first_chunk, dialect).await? {
         first_chunk = false;
-        let Some(chunk) = item else {
-            break;
-        };
-        let chunk = chunk.map_err(|e| WireError::network(e.to_string()))?;
         for evt in parser.feed(&chunk) {
             handle_openai_event(
                 &evt,
@@ -501,6 +511,40 @@ fn parse_usage(u: &Value, usage: &mut ka_protocol::Usage) {
         .and_then(Value::as_u64)
         .unwrap_or(usage.output);
     usage.cache_read = cached;
+    // OpenRouter reports what the request actually cost: keep it, the
+    // engine prefers a provider-reported cost over its own estimate
+    if let Some(cost) = ["cost", "total_cost"]
+        .iter()
+        .filter_map(|k| u.get(k))
+        .find_map(Value::as_f64)
+        .filter(|c| c.is_finite() && *c >= 0.0)
+    {
+        usage.cost = cost;
+    }
+}
+
+/// Send `effort` the way `flags.reasoning_field` names it — one or
+/// several comma-separated wire fields, each applied: OpenRouter's
+/// `reasoning` takes `{"effort": level}`, `thinking` switches thinking on
+/// (`{"type": "enabled"}`, the z.ai shape), `enable_thinking` is Qwen's
+/// `true`, and any other name (`reasoning_effort`, `effort`) carries the
+/// level itself. An unlisted level resolves like every chat dialect
+/// (downgrade to the highest published tier); "off" sends nothing.
+fn apply_reasoning_field(body: &mut Value, dialect: &Dialect, effort: &str) {
+    let Some(fields) = dialect.flags.reasoning_field.as_deref() else {
+        return;
+    };
+    let Some(level) = resolved_effort(dialect, effort, true) else {
+        return;
+    };
+    for field in fields.split(',').map(str::trim).filter(|f| !f.is_empty()) {
+        match field {
+            "reasoning" => body["reasoning"] = json!({ "effort": level }),
+            "thinking" => body["thinking"] = json!({ "type": "enabled" }),
+            "enable_thinking" => body["enable_thinking"] = json!(true),
+            other => body[other] = json!(level),
+        }
+    }
 }
 
 /// The reasoning-effort value the endpoint accepts, if any. The dialect
@@ -522,7 +566,13 @@ pub(crate) fn resolved_effort(
     if dialect.efforts.iter().any(|s| s == effort) {
         return Some(effort.to_string());
     }
-    const RANK: [(&str, u8); 4] = [("low", 1), ("medium", 2), ("high", 3), ("max", 4)];
+    const RANK: [(&str, u8); 5] = [
+        ("low", 1),
+        ("medium", 2),
+        ("high", 3),
+        ("xhigh", 4),
+        ("max", 5),
+    ];
     let rank = |name: &str| RANK.iter().find(|(n, _)| *n == name).map(|(_, r)| *r);
     match dialect
         .efforts

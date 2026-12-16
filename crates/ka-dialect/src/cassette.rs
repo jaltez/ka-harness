@@ -31,6 +31,12 @@ pub enum CassetteEvent {
     Thought {
         text: String,
     },
+    /// A provider reasoning block kept for byte-exact replay. Opaque
+    /// fields (`signature`, `data`, `encrypted_content`, ids) stay
+    /// verbatim; readable text is redacted like any other.
+    ReasoningBlock {
+        block: Value,
+    },
     Call {
         id: String,
         tool: String,
@@ -52,6 +58,9 @@ impl CassetteEvent {
         match ev {
             StreamEvent::Text(t) => Self::Text { text: redact(t) },
             StreamEvent::Thought(t) => Self::Thought { text: redact(t) },
+            StreamEvent::ReasoningBlock(block) => Self::ReasoningBlock {
+                block: redact_reasoning_block(block, redact),
+            },
             StreamEvent::Call(c) => {
                 let raw_args = serde_json::to_string(&c.arguments).unwrap_or_default();
                 let clean_args = redact(&raw_args);
@@ -83,6 +92,7 @@ impl CassetteEvent {
         match self {
             Self::Text { text } => StreamEvent::Text(text),
             Self::Thought { text } => StreamEvent::Thought(text),
+            Self::ReasoningBlock { block } => StreamEvent::ReasoningBlock(block),
             Self::Call {
                 id,
                 tool,
@@ -104,6 +114,40 @@ impl CassetteEvent {
             },
         }
     }
+}
+
+/// Redact the readable text of a replayed reasoning block, leaving the
+/// provider's opaque fields untouched (a redacted signature would be
+/// rejected on replay).
+fn redact_reasoning_block(block: &Value, redact: &(dyn Fn(&str) -> String + Send + Sync)) -> Value {
+    fn walk(v: &Value, opaque: bool, redact: &(dyn Fn(&str) -> String + Send + Sync)) -> Value {
+        match v {
+            Value::String(s) if opaque => Value::String(s.clone()),
+            Value::String(s) => Value::String(redact(s)),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|v| walk(v, false, redact)).collect())
+            }
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            walk(
+                                v,
+                                matches!(
+                                    k.as_str(),
+                                    "signature" | "data" | "encrypted_content" | "id"
+                                ),
+                                redact,
+                            ),
+                        )
+                    })
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    walk(block, false, redact)
 }
 
 /// One recorded model round-trip (one JSONL line in a cassette file).
@@ -307,6 +351,7 @@ mod tests {
             messages: Vec::new(),
             tools: Vec::new(),
             token: None,
+            alt_tokens: Vec::new(),
             cache_key: None,
             session_id: None,
             schema: None,

@@ -263,6 +263,83 @@ pub fn resolve_token_with(fallback: &HashMap<String, String>, spec: &str) -> Opt
         .or_else(|| keyring_lookup(spec))
 }
 
+/// The keys a comma-separated value names: trimmed, non-empty,
+/// de-duplicated in order (`"k1, k2 ,k1"` → `["k1", "k2"]`). A single
+/// key is the common case.
+pub fn split_key_ring(raw: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for key in raw.split(',') {
+        let key = key.trim();
+        if !key.is_empty() && !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
+        }
+    }
+    keys
+}
+
+/// Every key configured for `spec`, primary first: the comma-separated
+/// entries of the variable itself (ladder: env > dotenv > passport >
+/// keyring), then those of the plural fallback (`OPENAI_API_KEYS` for
+/// `OPENAI_API_KEY`). Empty when nothing resolves.
+pub fn resolve_token_keys(spec: &str) -> Vec<String> {
+    key_ring_with(resolve_token, spec)
+}
+
+/// Testable core of [`resolve_token_keys`] against an explicit fallback
+/// map (standing in for the dotenv layer).
+pub fn resolve_token_keys_with(fallback: &HashMap<String, String>, spec: &str) -> Vec<String> {
+    key_ring_with(|s| resolve_token_with(fallback, s), spec)
+}
+
+fn key_ring_with(resolve: impl Fn(&str) -> Option<String>, spec: &str) -> Vec<String> {
+    let spec = spec.trim();
+    let mut keys = split_key_ring(&resolve(spec).unwrap_or_default());
+    // `X_API_KEY` falls back to the plural `X_API_KEYS` for extra keys
+    if let Some(plural) = spec
+        .strip_suffix("_KEY")
+        .filter(|stem| !stem.is_empty())
+        .map(|stem| format!("{stem}_KEYS"))
+    {
+        for key in split_key_ring(&resolve(&plural).unwrap_or_default()) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
+/// [`resolve_token_keys`] rotated to this request's start: successive
+/// calls start on successive keys (round-robin per variable, across the
+/// process). The wire sends the first and keeps the rest for failover on
+/// 429/401 (`client.rs`).
+pub fn resolve_token_ring(spec: &str) -> Vec<String> {
+    rotate_ring(resolve_token_keys(spec), ring_cursor(spec))
+}
+
+/// `keys` rotated so index `cursor` (mod the ring length) comes first.
+fn rotate_ring(mut keys: Vec<String>, cursor: usize) -> Vec<String> {
+    if !keys.is_empty() {
+        // split the borrows: the length is read before the rotation
+        let len = keys.len();
+        keys.rotate_left(cursor % len);
+    }
+    keys
+}
+
+static RING_CURSORS: LazyLock<std::sync::RwLock<HashMap<String, usize>>> =
+    LazyLock::new(|| std::sync::RwLock::new(HashMap::new()));
+
+fn ring_cursor(spec: &str) -> usize {
+    if let Ok(mut cursors) = RING_CURSORS.write() {
+        let cursor = cursors.entry(spec.to_string()).or_insert(0);
+        let current = *cursor;
+        *cursor = cursor.wrapping_add(1);
+        return current;
+    }
+    0
+}
+
 fn run_command(cmd: &str) -> Option<String> {
     let mut parts = cmd.split_whitespace();
     let program = parts.next()?;
@@ -422,6 +499,66 @@ mod tests {
         assert!(!key_is_set("   "));
     }
 
+    #[test]
+    fn key_rings_split_dedupe_and_fall_back_to_the_plural_variable() {
+        assert_eq!(split_key_ring("k1"), vec!["k1".to_string()]);
+        assert_eq!(
+            split_key_ring(" k1, k2 ,,k1,k3 "),
+            vec!["k1".to_string(), "k2".to_string(), "k3".to_string()]
+        );
+        assert!(split_key_ring("").is_empty());
+        assert!(split_key_ring(" , ").is_empty());
+        // a fallback map standing in for the dotenv layer: the plural
+        // variable's keys join the primary's, after it, without repeats
+        let fb = map(&[
+            ("KA_TEST_RING_API_KEY", "a, b"),
+            ("KA_TEST_RING_API_KEYS", "b, c"),
+        ]);
+        assert_eq!(
+            resolve_token_keys_with(&fb, "KA_TEST_RING_API_KEY"),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        // primary unset: the plural variable alone supplies the ring
+        let fb = map(&[
+            ("KA_TEST_RING_API_KEY", ""),
+            ("KA_TEST_RING_API_KEYS", "c, d"),
+        ]);
+        assert_eq!(
+            resolve_token_keys_with(&fb, "KA_TEST_RING_API_KEY"),
+            vec!["c".to_string(), "d".to_string()]
+        );
+        // nothing anywhere: no ring
+        assert!(resolve_token_keys_with(&HashMap::new(), "KA_TEST_RING_NONE_XYZ").is_empty());
+        // a spec that is not a `*_KEY` variable has no plural fallback
+        let fb = map(&[("KA_TEST_RING_TOKEN", "a"), ("KA_TEST_RING_TOKENS", "z")]);
+        assert_eq!(
+            resolve_token_keys_with(&fb, "KA_TEST_RING_TOKEN"),
+            vec!["a".to_string()]
+        );
+    }
+
+    #[test]
+    fn key_ring_rotates_round_robin() {
+        // a unique spec keeps this test independent of the cursor state
+        // other tests leave behind
+        let spec = "KA_TEST_RING_ROTATE_XYZ_7731";
+        let ring = || vec!["a".to_string(), "b".into(), "c".to_string()];
+        let starts: Vec<String> = (0..4)
+            .map(|_| rotate_ring(ring(), ring_cursor(spec)).remove(0))
+            .collect();
+        assert_eq!(starts, vec!["a", "b", "c", "a"]);
+        // the cursor wraps instead of overflowing
+        assert_eq!(
+            rotate_ring(vec!["a".into(), "b".into()], usize::MAX),
+            vec!["b".to_string(), "a".to_string()]
+        );
+        // one key (or none): nothing to rotate
+        assert_eq!(
+            rotate_ring(vec!["only".into()], 7),
+            vec!["only".to_string()]
+        );
+        assert!(rotate_ring(Vec::new(), 3).is_empty());
+    }
     #[test]
     fn dotenv_lines_parse() {
         assert_eq!(parse_env_line("A=1"), Some(("A".into(), "1".into())));

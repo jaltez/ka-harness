@@ -15,12 +15,15 @@ pub fn repair_json(raw: &str) -> Value {
     if let Ok(v) = serde_json::from_str::<Value>(s) {
         return v;
     }
-    let repaired = close_open(s);
+    // Complete whatever token the stream died in (a cut key, literal,
+    // number or `\u` escape), then close what is still open.
+    let repaired = complete_truncated(s);
     if let Ok(v) = serde_json::from_str::<Value>(&repaired) {
         return v;
     }
-    // Truncated mid-key (`{"a": 1, "b"`): close_open leaves the dangling
-    // key unparsed. Complete the pair and re-close before salvage.
+    // Truncated right after a key's CLOSING quote (`{"a": 1, "b"`): the
+    // key is complete but its `: value` never came. Complete the pair
+    // and re-close before salvage.
     if s.ends_with('"') && !quote_escaped(s, s.len() - 1) {
         let completed = close_open(&format!("{s}: null"));
         if let Ok(v) = serde_json::from_str::<Value>(&completed) {
@@ -63,32 +66,28 @@ fn quote_escaped(s: &str, quote_end: usize) -> bool {
 
 const MAX_NESTING_DEPTH: usize = 128;
 
-fn close_open(s: &str) -> String {
-    let mut out = s.to_string();
-    // Drop a trailing fragment that cannot be part of a complete value:
-    // e.g. `"key": "partial` or `"key": 12.` or a trailing `,`.
-    loop {
-        let trimmed = out.trim_end();
-        if trimmed.ends_with(',') {
-            out.truncate(trimmed.len() - 1);
-            continue;
-        }
-        if trimmed.ends_with(':') {
-            // dangling key — drop the key entirely is hard; neutralize value
-            out.truncate(trimmed.len());
-            out.push_str(" null");
-            break;
-        }
-        if trimmed.ends_with('.') {
-            out.truncate(trimmed.len() - 1);
-            continue;
-        }
-        break;
-    }
+/// Where a scan of the text leaves the parser.
+struct Scan {
+    /// Open containers, outermost first (capped at [`MAX_NESTING_DEPTH`]).
+    stack: Vec<char>,
+    /// A string is open at the end of the text.
+    in_string: bool,
+    /// The open string began as an object KEY — the stream died before
+    /// its `: value` arrived, so the whole pair never started.
+    open_key: bool,
+    /// Byte offset of the open string's opening quote.
+    string_start: usize,
+}
+
+fn scan(s: &str) -> Scan {
     let mut stack: Vec<char> = Vec::new();
+    // per container: the next token is an object key
+    let mut key_next: Vec<bool> = Vec::new();
     let mut in_string = false;
     let mut escape = false;
-    for ch in out.chars() {
+    let mut open_key = false;
+    let mut string_start = 0;
+    for (at, ch) in s.char_indices() {
         if in_string {
             if escape {
                 escape = false;
@@ -97,31 +96,188 @@ fn close_open(s: &str) -> String {
             } else if ch == '"' {
                 in_string = false;
             }
-        } else {
-            match ch {
-                '"' => in_string = true,
-                '{' | '[' => {
-                    if stack.len() < MAX_NESTING_DEPTH {
-                        stack.push(ch);
-                    }
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                string_start = at;
+                open_key = key_next.last() == Some(&true);
+            }
+            '{' | '[' => {
+                if stack.len() < MAX_NESTING_DEPTH {
+                    stack.push(ch);
+                    key_next.push(ch == '{');
                 }
-                '}' if stack.last() == Some(&'{') => {
-                    stack.pop();
+            }
+            '}' if stack.last() == Some(&'{') => {
+                stack.pop();
+                key_next.pop();
+            }
+            ']' if stack.last() == Some(&'[') => {
+                stack.pop();
+                key_next.pop();
+            }
+            ':' => {
+                if let Some(last) = key_next.last_mut() {
+                    *last = false;
                 }
-                ']' if stack.last() == Some(&'[') => {
-                    stack.pop();
+            }
+            ',' => {
+                if stack.last() == Some(&'{')
+                    && let Some(last) = key_next.last_mut()
+                {
+                    *last = true;
                 }
-                _ => {}
+            }
+            _ => {}
+        }
+    }
+    Scan {
+        stack,
+        in_string,
+        open_key: in_string && open_key,
+        string_start,
+    }
+}
+
+/// Complete a stream that died mid-token, then close what is open. A
+/// partial KEY is dropped with its separator (the pair never started:
+/// `{"a": 1, "b` → `{"a": 1}`, never `{}`); a partial VALUE keeps what
+/// arrived, minus a dangling `\`, a cut `\uXX` escape or the lone high
+/// surrogate its low half never followed; a cut bare literal completes
+/// (`tru` → `true`); a cut number falls back to its last valid prefix
+/// (`1e-` → `1`).
+fn complete_truncated(s: &str) -> String {
+    let scan = scan(s);
+    if scan.in_string {
+        if scan.open_key {
+            let mut cut = s.to_string();
+            cut.truncate(scan.string_start);
+            return close_open(&cut);
+        }
+        return close_open(&trim_partial_escape(s));
+    }
+    close_open(&complete_tail_token(s))
+}
+
+/// Drop the unterminated tail of an open string: a dangling `\`, a
+/// `\u` escape with fewer than four hex digits, and a high surrogate
+/// whose low half was the cut escape.
+fn trim_partial_escape(s: &str) -> String {
+    if s.ends_with('\\') && !quote_escaped(s, s.len() - 1) {
+        return s[..s.len() - 1].to_string();
+    }
+    // `\u`, `\uH`, `\uHH`, `\uHHH` — a full `\uHHHH` is complete
+    for len in (2..=5).rev() {
+        let Some(start) = s.len().checked_sub(len) else {
+            continue;
+        };
+        if !s.is_char_boundary(start) || !s[start..].bytes().all(|b| b.is_ascii()) {
+            continue;
+        }
+        let tail = &s[start..];
+        if tail.starts_with("\\u")
+            && tail[2..].bytes().all(|b| b.is_ascii_hexdigit())
+            && !quote_escaped(s, start)
+        {
+            let mut out = s[..start].to_string();
+            if let Some(head) = out.len().checked_sub(6)
+                && out.is_char_boundary(head)
+                && out[head..].starts_with("\\u")
+                && out[head + 2..].bytes().all(|b| b.is_ascii_hexdigit())
+                && !quote_escaped(&out, head)
+                && matches!(out.as_bytes()[head + 2], b'd' | b'D')
+                && matches!(
+                    out.as_bytes()[head + 3],
+                    b'8'..=b'9' | b'a'..=b'b' | b'A'..=b'B'
+                )
+            {
+                out.truncate(head);
+            }
+            return out;
+        }
+    }
+    s.to_string()
+}
+
+/// Complete the bare token the stream died in (only outside a string):
+/// a cut `true`/`false`/`null` completes, a cut number (`1e`, `1e-`,
+/// `1.`, a bare `-`) falls back to its longest valid prefix — `null`
+/// when nothing of it is valid. Anything else is returned unchanged.
+fn complete_tail_token(s: &str) -> String {
+    let boundary = |before: &str| {
+        before
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || matches!(c, ':' | ',' | '['))
+    };
+    let num_start = s
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !(c.is_ascii_digit() || matches!(c, 'e' | 'E' | '+' | '-' | '.')))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    if num_start < s.len() && boundary(&s[..num_start]) {
+        let token = &s[num_start..];
+        let mut end = token.len();
+        while end > 0 && serde_json::from_str::<serde_json::Number>(&token[..end]).is_err() {
+            end -= 1;
+        }
+        if end < token.len() {
+            return format!(
+                "{}{}",
+                &s[..num_start],
+                if end == 0 { "null" } else { &token[..end] }
+            );
+        }
+        return s.to_string();
+    }
+    let lit_start = s
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !c.is_ascii_lowercase())
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let tail = &s[lit_start..];
+    if !tail.is_empty() && boundary(&s[..lit_start]) {
+        for word in ["true", "false", "null"] {
+            if tail.len() < word.len() && word.starts_with(tail) {
+                return format!("{}{word}", &s[..lit_start]);
             }
         }
     }
-    if in_string {
-        if escape {
-            // Strip a dangling trailing `\` so the closing quote is not escaped.
-            out.pop();
-        }
+    s.to_string()
+}
+
+fn close_open(s: &str) -> String {
+    let scan = scan(s);
+    let mut out = s.to_string();
+    if scan.in_string {
+        // a dangling `\` must go or it would escape the closing quote
+        out = trim_partial_escape(&out);
         out.push('"');
+    } else {
+        // Drop a trailing fragment that cannot be part of a complete
+        // value: e.g. `"key": 12.` or a trailing `,`.
+        loop {
+            let trimmed = out.trim_end();
+            if trimmed.ends_with(',') {
+                out.truncate(trimmed.len() - 1);
+                continue;
+            }
+            if trimmed.ends_with(':') {
+                // dangling key — drop the key entirely is hard; neutralize value
+                out.truncate(trimmed.len());
+                out.push_str(" null");
+                continue;
+            }
+            if trimmed.ends_with('.') {
+                out.truncate(trimmed.len() - 1);
+                continue;
+            }
+            break;
+        }
     }
+    let mut stack = scan.stack;
     while let Some(open) = stack.pop() {
         out.push(match open {
             '{' => '}',
@@ -229,6 +385,106 @@ mod tests {
         assert!(!quote_escaped("\\\\\"", 2)); // escaped backslash + real quote
         assert!(quote_escaped("\\\\\\\"", 3)); // three: escapes
         assert!(!quote_escaped("\"", 0)); // bare quote
+    }
+
+    #[test]
+    fn partial_key_is_dropped_with_its_separator() {
+        // the stream died inside a key string: the pair never started, so
+        // salvage keeps every complete pair instead of collapsing to `{}`
+        let v = repair_json(r#"{"a": 1, "b"#);
+        assert_eq!(v, serde_json::json!({"a": 1}));
+        // a partial key as the very first entry leaves an empty object
+        assert_eq!(repair_json(r#"{"ke"#), serde_json::json!({}));
+        // nested: the outer pairs and containers survive
+        let v = repair_json(r#"{"a": {"x": 1, "y"#);
+        assert_eq!(v, serde_json::json!({"a": {"x": 1}}));
+        // an escaped quote INSIDE the partial key still reads as one key
+        let v = repair_json(r#"{"a": 1, "b\"c"#);
+        assert_eq!(v, serde_json::json!({"a": 1}));
+        // a partial VALUE keeps its text — only a key is ever dropped
+        let v = repair_json(r#"{"a": "half"#);
+        assert_eq!(v, serde_json::json!({"a": "half"}));
+    }
+
+    #[test]
+    fn trailing_comma_inside_a_cut_value_string_survives() {
+        // the comma belongs to the string being written, not to the object
+        let v = repair_json(r#"{"note": "a, b,"#);
+        assert_eq!(v, serde_json::json!({"note": "a, b,"}));
+    }
+
+    #[test]
+    fn truncated_bare_literals_complete() {
+        for (cut, want) in [
+            (r#"{"a": t"#, serde_json::json!(true)),
+            (r#"{"a": tru"#, serde_json::json!(true)),
+            (r#"{"a": f"#, serde_json::json!(false)),
+            (r#"{"a": fals"#, serde_json::json!(false)),
+            (r#"{"a": n"#, serde_json::Value::Null),
+            (r#"{"a": nul"#, serde_json::Value::Null),
+        ] {
+            assert_eq!(repair_json(cut)["a"], want, "{cut}");
+        }
+        // earlier pairs survive the completion
+        assert_eq!(
+            repair_json(r#"{"a": 1, "b": tru"#),
+            serde_json::json!({"a": 1, "b": true})
+        );
+        // inside an array too
+        assert_eq!(repair_json(r#"[1, fals"#), serde_json::json!([1, false]));
+        // a complete literal is not touched
+        assert_eq!(
+            repair_json(r#"{"a": true, "#),
+            serde_json::json!({"a": true})
+        );
+    }
+
+    #[test]
+    fn truncated_numbers_fall_back_to_the_valid_prefix() {
+        for (cut, want) in [
+            (r#"{"a": 1e"#, serde_json::json!(1)),
+            (r#"{"a": 1e-"#, serde_json::json!(1)),
+            (r#"{"a": 1e+"#, serde_json::json!(1)),
+            (r#"{"a": 1."#, serde_json::json!(1)),
+            (r#"{"a": 2.5e"#, serde_json::json!(2.5)),
+            (r#"{"a": 12"#, serde_json::json!(12)),
+        ] {
+            assert_eq!(repair_json(cut), serde_json::json!({"a": want}), "{cut}");
+        }
+        // a bare sign carries no value at all
+        assert_eq!(repair_json(r#"{"a": -"#), serde_json::json!({"a": null}));
+        assert_eq!(
+            repair_json(r#"{"a": 1, "b": 1e"#),
+            serde_json::json!({"a": 1, "b": 1})
+        );
+        assert_eq!(repair_json(r#"[1, 2."#), serde_json::json!([1, 2]));
+    }
+
+    #[test]
+    fn truncated_unicode_escapes_are_dropped() {
+        // a `\u` with fewer than four hex digits cannot stand
+        assert_eq!(repair_json(r#"{"a": "\u4e"#), serde_json::json!({"a": ""}));
+        assert_eq!(repair_json(r#"{"a": "x\u4"#), serde_json::json!({"a": "x"}));
+        assert_eq!(
+            repair_json(r#"{"a": "\uD83D"#),
+            serde_json::json!({"a": ""})
+        );
+        assert_eq!(repair_json(r#"{"a": "\u"#), serde_json::json!({"a": ""}));
+        // a high surrogate whose low half was the cut escape goes too
+        assert_eq!(
+            repair_json(r#"{"a": "\ud83d\ude0"#),
+            serde_json::json!({"a": ""})
+        );
+        // a complete pair survives untouched
+        assert_eq!(
+            repair_json(r#"{"a": "\ud83d\ude00"#),
+            serde_json::json!({"a": "😀"})
+        );
+        // an escaped backslash before a literal `u` is not an escape
+        assert_eq!(
+            repair_json(r#"{"a": "\\u12"#),
+            serde_json::json!({"a": "\\u12"})
+        );
     }
 
     // ---- hand-rolled property/fuzz tests (no new dependencies) ----

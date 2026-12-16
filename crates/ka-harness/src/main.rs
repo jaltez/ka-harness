@@ -2026,17 +2026,22 @@ fn load_catalog(overlays: &[PathBuf]) -> Result<Catalog, String> {
         .map(|path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display())))
         .collect::<Result<Vec<_>, _>>()?;
     let str_refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    // the runtime catalog a `ka models --update` refresh stored (fresh
+    // versions only — `load_runtime_catalog` ignores stale or malformed
+    // files) sits between the embedded rows and the user overlays
+    let runtime = ka_dialect::dialects::load_runtime_catalog(&ka_strand::data_dir());
     // bare texts cannot name their file inside the merge; list the
     // candidate overlays so a syntax error is traceable to a file
     let catalog =
-        ka_dialect::dialects::Catalog::merged_embedded_with_overlays(str_refs).map_err(|e| {
-            let files = overlays
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("catalog overlay failed ({files}): {e}")
-        })?;
+        ka_dialect::dialects::Catalog::merged_embedded_with_runtime(runtime.as_ref(), str_refs)
+            .map_err(|e| {
+                let files = overlays
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("catalog overlay failed ({files}): {e}")
+            })?;
     Ok(catalog)
 }
 
@@ -2287,14 +2292,24 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             update,
         }) => {
             if update {
-                let json = ka_dialect::dialects::fetch_models_dev()
+                // models.dev speaks provider → models; the runtime catalog
+                // wants `{version, dialects}` — convert before storing, so
+                // a refresh is exactly what `load_catalog` merges at startup
+                let raw = ka_dialect::dialects::fetch_models_dev()
                     .await
                     .map_err(|e| format!("models.dev fetch: {e}"))?;
+                let catalog = ka_dialect::dialects::convert_models_dev_json(&raw)
+                    .map_err(|e| format!("models.dev convert: {e}"))?;
+                let rows = catalog
+                    .get("dialects")
+                    .and_then(serde_json::Value::as_object)
+                    .map_or(0, |d| d.len());
                 let root = ka_strand::data_dir();
-                ka_dialect::dialects::store_runtime_catalog(&root, &json)
+                ka_dialect::dialects::store_runtime_catalog(&root, &catalog)
                     .map_err(|e| format!("store catalog: {e}"))?;
                 println!(
-                    "runtime catalog stored at {} (loads before embedded + user overlays)",
+                    "runtime catalog refreshed: {rows} models from models.dev stored at {} \
+                     (loads ahead of the embedded rows, behind --dialects overlays)",
                     root.join("catalog.json").display()
                 );
                 return Ok(ExitCode::SUCCESS);

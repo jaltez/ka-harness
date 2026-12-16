@@ -5,6 +5,7 @@
 
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use ka_protocol::ErrorClass;
 
 /// A wire-level failure with classification.
@@ -92,6 +93,21 @@ pub fn classify_status(status: reqwest::StatusCode, body: &str) -> WireError {
     }
 }
 
+/// Key rotation for one request: the header carrying the credential, its
+/// value prefix (`"Bearer "` / `""`), and the keys not yet tried after
+/// the one already on the header. A 401 or 429 moves to the next key at
+/// once — before any backoff — and the new key gets a fresh attempt
+/// budget. Empty (the common single-key case) changes nothing.
+#[derive(Debug, Default, Clone)]
+pub struct KeyRotation {
+    /// Header name the credential rides (`authorization`, `x-api-key`).
+    pub header: &'static str,
+    /// Value prefix in front of the key (`"Bearer "` or empty).
+    pub prefix: &'static str,
+    /// Keys still untried, primary first.
+    pub alternates: Vec<String>,
+}
+
 /// POST a JSON body and return the streaming response, retrying
 /// status-level failures with jittered exponential backoff (and
 /// `Retry-After` when present). `first_byte_timeout_ms` of 0 means
@@ -104,7 +120,31 @@ pub async fn post_sse(
     first_byte_timeout_ms: u64,
     attempts: u32,
 ) -> Result<reqwest::Response, WireError> {
-    let header_map = clone_headers(headers)?;
+    post_sse_with_keys(
+        client,
+        url,
+        headers,
+        body,
+        first_byte_timeout_ms,
+        attempts,
+        KeyRotation::default(),
+    )
+    .await
+}
+
+/// [`post_sse`] with credential rotation: on a 401 or 429 the next key
+/// in `keys` replaces the current one on its header and the request is
+/// sent again immediately (see [`KeyRotation`]).
+pub async fn post_sse_with_keys(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+    body: String,
+    first_byte_timeout_ms: u64,
+    attempts: u32,
+    mut keys: KeyRotation,
+) -> Result<reqwest::Response, WireError> {
+    let mut header_map = clone_headers(headers)?;
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -130,13 +170,18 @@ pub async fn post_sse(
             Attempt::Ok(resp) if resp.status().is_success() => return Ok(resp),
             Attempt::Ok(resp) => {
                 let status = resp.status();
-                let retry_after = resp
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.trim().parse::<u64>().ok());
+                let retry_after = retry_after_from(resp.headers(), std::time::SystemTime::now());
                 let body = read_error_body(resp).await;
                 let err = classify_status(status, &body);
+                if matches!(err.class, ErrorClass::Auth | ErrorClass::RateLimit)
+                    && let Some(next) = keys.alternates.first().cloned()
+                {
+                    // a rejected or throttled key: try the next one now
+                    set_key(&mut header_map, &keys, &next)?;
+                    keys.alternates.remove(0);
+                    attempt = 0;
+                    continue;
+                }
                 if !err.retryable || attempt >= attempts {
                     return Err(err);
                 }
@@ -239,9 +284,148 @@ fn unencodable_header(name: &str, value: &str, value_is_culprit: bool) -> WireEr
     }
 }
 
-fn retry_delay(attempt: u32, retry_after: Option<u64>) -> Duration {
-    if let Some(secs) = retry_after {
-        return Duration::from_secs(secs.min(60));
+/// The next stream chunk under the dialect's timeouts, so a stalled
+/// provider fails retryably instead of hanging the turn: the first byte
+/// is bounded by `first_byte_timeout_ms` (0 = unbounded — local prefill;
+/// then the idle bound applies to it as well), every later gap by
+/// `stream_idle_timeout_ms` (0 = unbounded). `Ok(None)` is a clean EOF.
+pub(crate) async fn next_chunk<S, B>(
+    stream: &mut S,
+    first_chunk: bool,
+    dialect: &crate::Dialect,
+) -> Result<Option<B>, WireError>
+where
+    S: futures_util::Stream<Item = Result<B, reqwest::Error>> + Unpin,
+{
+    let (ms, what) = if first_chunk && dialect.first_byte_timeout_ms > 0 {
+        (dialect.first_byte_timeout_ms, "no first byte")
+    } else if dialect.stream_idle_timeout_ms > 0 {
+        (dialect.stream_idle_timeout_ms, "idle timeout")
+    } else {
+        return stream
+            .next()
+            .await
+            .transpose()
+            .map_err(|e| WireError::network(error_chain(&e)));
+    };
+    match tokio::time::timeout(Duration::from_millis(ms), stream.next()).await {
+        Ok(item) => item
+            .map(|r| r.map_err(|e| WireError::network(error_chain(&e))))
+            .transpose(),
+        // the HTTP layer's first-byte timeout resolves at headers; the
+        // wire must separately bound time-to-first-STREAM-chunk so a
+        // stalled prefill behind 200 OK still fails fast and retryably
+        Err(_) if what == "no first byte" => Err(WireError::network(format!(
+            "{what} within {ms}ms (headers arrived, stream stalled)"
+        ))),
+        Err(_) => Err(WireError::network(format!(
+            "{what}: {ms}ms without a stream chunk"
+        ))),
+    }
+}
+
+/// Put `key` on the rotation's header (`prefix` + key). A key a header
+/// cannot carry fails loudly like any other unencodable header value.
+fn set_key(
+    header_map: &mut reqwest::header::HeaderMap,
+    keys: &KeyRotation,
+    key: &str,
+) -> Result<(), WireError> {
+    let name = match reqwest::header::HeaderName::try_from(keys.header) {
+        Ok(n) => n,
+        Err(_) => return Err(unencodable_header(keys.header, key, false)),
+    };
+    let value = match reqwest::header::HeaderValue::from_str(&format!("{}{}", keys.prefix, key)) {
+        Ok(v) => v,
+        Err(_) => return Err(unencodable_header(keys.header, key, true)),
+    };
+    header_map.insert(name, value);
+    Ok(())
+}
+
+/// The longest a server-asked `Retry-After` may hold a retry.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// The delay a 429/503 response asks for: `retry-after-ms` (milliseconds,
+/// Anthropic's) when present, else `Retry-After` (seconds, or an RFC 7231
+/// HTTP-date). `None` when neither carries a usable value.
+fn retry_after_from(
+    headers: &reqwest::header::HeaderMap,
+    now: std::time::SystemTime,
+) -> Option<Duration> {
+    if let Some(ms) = headers
+        .get("retry-after-ms")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return Some(Duration::from_millis(
+            ms.min(MAX_RETRY_AFTER.as_millis() as u64),
+        ));
+    }
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_retry_after(v.trim(), now))
+}
+
+/// One `Retry-After` value as a delay from `now`: delay-seconds (an
+/// integer) or an HTTP-date (IMF-fixdate: `Sun, 06 Nov 1994 08:49:37
+/// GMT`) less `now`, clamped at zero. Anything else is `None`.
+pub fn parse_retry_after(value: &str, now: std::time::SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let then = parse_http_date(value)?;
+    let now = now.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(then.saturating_sub(now))
+}
+
+/// Seconds since the epoch of an IMF-fixdate HTTP-date.
+fn parse_http_date(value: &str) -> Option<Duration> {
+    let mut parts = value.split_whitespace();
+    let first = parts.next()?;
+    // `Wdy,` is optional in the wild; a leading weekday ends with a comma
+    let day = if first.ends_with(',') {
+        parts.next()?
+    } else {
+        first
+    };
+    let day: u64 = day.parse().ok()?;
+    let month_name = parts.next()?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| *m == month_name)?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut time = parts.next()?.split(':');
+    let hour: u64 = time.next()?.parse().ok()?;
+    let minute: u64 = time.next()?.parse().ok()?;
+    let second: u64 = time.next()?.parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month as u32 + 1, day as u32);
+    let secs = days * 86_400 + (hour * 3_600 + minute * 60 + second) as i64;
+    u64::try_from(secs).ok().map(Duration::from_secs)
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian civil date (Howard
+/// Hinnant's `days_from_civil`; no chrono in the graph).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
+    if let Some(asked) = retry_after {
+        return asked.min(MAX_RETRY_AFTER);
     }
     let base_ms = 500u64.saturating_mul(1 << (attempt - 1).min(5));
     let jitter = pseudo_jitter_ms(250);
@@ -338,6 +522,159 @@ mod tests {
         );
     }
 
+    #[test]
+    fn retry_after_parses_seconds_and_http_dates() {
+        let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(784_111_777);
+        // the RFC 7231 example date is exactly now: a past date never waits
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:49:47 GMT", now),
+            Some(Duration::from_secs(10))
+        );
+        // year boundary and a leap day
+        let xmas = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_766_620_800);
+        assert_eq!(
+            parse_retry_after("Thu, 25 Dec 2025 00:00:00 GMT", xmas),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_retry_after("Fri, 26 Dec 2025 00:00:00 GMT", xmas),
+            Some(Duration::from_secs(86_400))
+        );
+        let feb28 = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_709_078_400);
+        assert_eq!(
+            parse_retry_after("Thu, 29 Feb 2024 00:00:00 GMT", feb28),
+            Some(Duration::from_secs(86_400))
+        );
+        // delay-seconds
+        assert_eq!(parse_retry_after("3", now), Some(Duration::from_secs(3)));
+        assert_eq!(parse_retry_after(" 7 ", now), Some(Duration::from_secs(7)));
+        // garbage, negatives and malformed dates ask for nothing
+        for junk in [
+            "",
+            "soon",
+            "-1",
+            "1.5",
+            "Sun, 99 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994",
+            "Sun, 06 Xxx 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 25:00:00 GMT",
+        ] {
+            assert_eq!(parse_retry_after(junk, now), None, "{junk:?}");
+        }
+        // header precedence: retry-after-ms (milliseconds) wins over Retry-After
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after-ms", "250".parse().unwrap());
+        headers.insert(reqwest::header::RETRY_AFTER, "9".parse().unwrap());
+        assert_eq!(
+            retry_after_from(&headers, now),
+            Some(Duration::from_millis(250))
+        );
+        headers.remove("retry-after-ms");
+        assert_eq!(
+            retry_after_from(&headers, now),
+            Some(Duration::from_secs(9))
+        );
+        headers.remove(reqwest::header::RETRY_AFTER);
+        assert_eq!(retry_after_from(&headers, now), None);
+        // an absurd ask is capped, never obeyed
+        assert_eq!(
+            retry_delay(1, parse_retry_after("99999999", now)),
+            MAX_RETRY_AFTER
+        );
+    }
+
+    /// A 401 or 429 on the first key moves to the next one at once (no
+    /// backoff, a fresh attempt budget), and the rotated key is the one
+    /// the server sees on the retry.
+    #[tokio::test]
+    async fn key_rotation_fails_over_on_401_and_429() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for (status, body) in [
+                ("401 Unauthorized", "bad key"),
+                ("429 Too Many Requests", "slow down"),
+                ("200 OK", "ok"),
+            ] {
+                let (mut sock, req) = accept_request(&listener, "POST /x").await;
+                let auth = String::from_utf8_lossy(&req)
+                    .lines()
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .map(|l| l.to_string());
+                seen.push(auth);
+                let http = format!(
+                    "HTTP/1.1 {status}\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(http.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        let client = reqwest::Client::new();
+        let resp = post_sse_with_keys(
+            &client,
+            &format!("http://{addr}/x"),
+            &[("authorization".to_string(), "Bearer k-first".to_string())],
+            "{}".to_string(),
+            5_000,
+            3,
+            KeyRotation {
+                header: "authorization",
+                prefix: "Bearer ",
+                alternates: vec!["k-second".to_string(), "k-third".to_string()],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp.status().is_success());
+        let seen = server.await.unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                Some("authorization: Bearer k-first".to_string()),
+                Some("authorization: Bearer k-second".to_string()),
+                Some("authorization: Bearer k-third".to_string()),
+            ]
+        );
+    }
+
+    /// Without spare keys the 401 keeps its plain meaning: a
+    /// non-retryable auth failure after a single request.
+    #[tokio::test]
+    async fn key_rotation_without_alternates_keeps_the_auth_failure() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = accept_request(&listener, "POST /x").await;
+            sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::new();
+        let err = post_sse_with_keys(
+            &client,
+            &format!("http://{addr}/x"),
+            &[("authorization".to_string(), "Bearer k-only".to_string())],
+            "{}".to_string(),
+            5_000,
+            3,
+            KeyRotation {
+                header: "authorization",
+                prefix: "Bearer ",
+                alternates: Vec::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.class, ErrorClass::Auth);
+        assert!(!err.retryable);
+        server.await.unwrap();
+    }
     #[test]
     fn overflow_bodies_classify_as_overflow() {
         // the phrasings that joined the overflow set

@@ -299,6 +299,8 @@ impl Dialect {
             cache: crate::dialects::Cache::Off,
             ratio: 4.0,
             first_byte_timeout_ms: 0,
+            stream_idle_timeout_ms: 300_000,
+            cache_ttl: None,
             effort_budgets: Default::default(),
             price: Default::default(),
             priced: false,

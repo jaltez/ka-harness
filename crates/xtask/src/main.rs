@@ -1082,10 +1082,14 @@ fn live_smoke() -> i32 {
     0
 }
 
-/// Regenerate `crates/ka-dialect/models-dev.toml` from https://models.dev.
-/// Keeps curated `dialects.toml` selectors untouched (their flags and effort
-/// budgets win); adds every tool-capable model on a static OpenAI-compatible
-/// or Anthropic-compatible endpoint, with real pricing when published.
+/// Regenerate `crates/ka-dialect/models-dev.toml` from https://models.dev:
+/// the same rows `ka models --update` converts for the runtime catalog
+/// (`ka_dialect::dialects::convert_models_dev_json_at` — one selection
+/// policy, one row shape for both), rendered as TOML. Curated
+/// `dialects.toml` selectors are never emitted (the converter skips them:
+/// their flags and effort budgets win); every tool-capable model on a
+/// static endpoint lands with vision, cache mode, effort levels, reasoning
+/// replay, tool schema and every published price tier.
 fn models_sync() -> i32 {
     let url = "https://models.dev/api.json";
     eprintln!("models-sync: fetching {url}");
@@ -1111,150 +1115,32 @@ fn models_sync() -> i32 {
         }
     };
 
-    // curated selectors stay authoritative
-    let dialects_path = repo_root().join("crates/ka-dialect/dialects.toml");
-    let curated = fs::read_to_string(&dialects_path).unwrap_or_default();
-    let mut curated_ids: Vec<String> = Vec::new();
-    for line in curated.lines() {
-        if let Some(rest) = line.strip_prefix("[dialects.\"") {
-            if let Some(id) = rest.strip_suffix("\"]") {
-                curated_ids.push(id.to_string());
-            }
+    // the embedded file carries no version; the runtime converter wants
+    // one, so hand it a marker that reads as "embedded"
+    let catalog = match ka_dialect::dialects::convert_models_dev_json_at(&root, "embedded") {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("models-sync: {e}");
+            return 1;
         }
-    }
-
-    let mut toml = String::new();
-    toml.push_str("# ka dialect catalog — generated from https://models.dev (api.json).\n");
-    toml.push_str("# Regenerate with: cargo xtask models-sync\n");
-    toml.push_str("# Curated rows in dialects.toml win for the same selector; this file only\n");
-    toml.push_str("# adds providers and models (real pricing where published, subscription\n");
-    toml.push_str("# plans carry priced = false so costs are never fabricated).\n\n");
-
-    let empty = serde_json::Map::new();
-    let mut providers_written = 0usize;
-    let mut rows_written = 0usize;
-    let Some(providers) = root.as_object() else {
-        eprintln!("models-sync: unexpected root shape");
+    };
+    let Some(dialects) = catalog.get("dialects").and_then(|d| d.as_object()) else {
+        eprintln!("models-sync: converter returned no dialects");
         return 1;
     };
-    let mut pids: Vec<&String> = providers.keys().collect();
-    pids.sort();
-    for pid in pids {
-        let p = providers[pid].as_object().unwrap_or(&empty);
-        let api = p.get("api").and_then(|v| v.as_str()).unwrap_or("");
-        let env = p
-            .get("env")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if api.is_empty() || env.is_empty() {
-            continue; // needs dynamic config (vertex etc.) or keyless
-        }
-        let wire = if api.contains("/anthropic") {
-            "anthropic_messages"
-        } else {
-            "openai_chat"
-        };
-        let Some(models) = p.get("models").and_then(|m| m.as_object()) else {
-            continue;
-        };
-        // marketplaces with hundreds of models drown the picker; keep
-        // first-party vendors, subscription plans, and small specialists.
-        // Giant aggregators stay reachable through custom selectors.
-        // policy: OFFICIAL vendor APIs and subscription plans only, plus a
-        // few established routers. Western first-parties (openai, anthropic,
-        // google, ...) publish no static endpoint here and live in the
-        // curated dialects.toml instead. Everything else stays reachable
-        // through custom `--dialects` overlays.
-        const FIRST_PARTY: &[&str] = &[
-            "deepseek",
-            "zai",
-            "zhipuai",
-            "alibaba",
-            "meta",
-            "minimax",
-            "modelscope",
-            "opencode-go",
-        ];
-        const ROUTERS: &[&str] = &["openrouter", "huggingface", "nvidia"];
-        let is_plan = pid.contains("plan");
-        let is_first_party = FIRST_PARTY.contains(&pid.as_str());
-        let is_router = ROUTERS.contains(&pid.as_str());
-        if !is_plan && !is_first_party && !is_router {
-            continue;
-        }
-        let mut mids: Vec<&String> = models.keys().collect();
-        mids.sort();
-        let mut wrote_for_provider = false;
-        for mid in mids {
-            let m = models[mid].as_object().unwrap_or(&empty);
-            if !m
-                .get("tool_call")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            if is_router
-                && !m
-                    .get("reasoning")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-            {
-                continue;
-            }
-            let selector = format!("{pid}/{mid}");
-            if curated_ids.contains(&selector) {
-                continue;
-            }
-            let limit = m.get("limit").and_then(|v| v.as_object()).unwrap_or(&empty);
-            let context = limit
-                .get("context")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .min(u32::MAX as u64) as u32;
-            let max_output = limit
-                .get("output")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .min(u32::MAX as u64) as u32;
-            let cost = m.get("cost").and_then(|v| v.as_object()).unwrap_or(&empty);
-            let pin = cost.get("input").and_then(|v| v.as_f64());
-            let pout = cost.get("output").and_then(|v| v.as_f64());
-            // subscription plans publish 0/0 token costs — that is not
-            // per-token pricing, keep them unpriced and badge them as plans
-            let priced = pin.is_some()
-                && pout.is_some()
-                && (pin.unwrap_or(0.0) > 0.0 || pout.unwrap_or(0.0) > 0.0);
-            toml.push_str(&format!("[dialects.\"{selector}\"]\n"));
-            toml.push_str(&format!("wire = \"{wire}\"\n"));
-            toml.push_str(&format!("base_url = \"{api}\"\n"));
-            toml.push_str(&format!("api_key_env = \"{env}\"\n"));
-            if let Some(doc) = p.get("doc").and_then(|v| v.as_str()) {
-                toml.push_str(&format!("doc_url = \"{doc}\"\n"));
-            };
-            toml.push_str(&format!("context = {context}\n"));
-            if max_output > 0 {
-                toml.push_str(&format!("max_output = {max_output}\n"));
-            }
-            toml.push_str(&format!("priced = {priced}\n"));
-            if priced {
-                toml.push_str(&format!(
-                    "[dialects.\"{selector}\".price]\ninput_per_mtok = {}\noutput_per_mtok = {}\n",
-                    pin.unwrap_or_default(),
-                    pout.unwrap_or_default()
-                ));
-            }
-            toml.push('\n');
-            rows_written += 1;
-            wrote_for_provider = true;
-        }
-        if wrote_for_provider {
-            providers_written += 1;
-        }
+    let toml = render_models_dev(dialects);
+    // the embedded reader is strict: prove the output parses before it
+    // replaces the old file
+    if let Err(e) = ka_dialect::dialects::Catalog::parse(&toml) {
+        eprintln!("models-sync: rendered catalog does not parse: {e}");
+        return 1;
     }
-
+    let rows_written = dialects.len();
+    let providers_written = dialects
+        .keys()
+        .filter_map(|k| k.split_once('/').map(|(p, _)| p.to_string()))
+        .collect::<std::collections::BTreeSet<String>>()
+        .len();
     let out_path = repo_root().join("crates/ka-dialect/models-dev.toml");
     if let Err(e) = fs::write(&out_path, &toml) {
         eprintln!("models-sync: write failed: {e}");
@@ -1270,8 +1156,206 @@ fn models_sync() -> i32 {
     0
 }
 
+/// Render converted catalog rows (the `dialects` object of
+/// `convert_models_dev_json`) as `models-dev.toml`, one `[dialects."…"]`
+/// block per selector in sorted order and a canonical key order inside
+/// each block, so regenerating only ever moves data.
+fn render_models_dev(dialects: &serde_json::Map<String, serde_json::Value>) -> String {
+    let mut toml = String::new();
+    toml.push_str("# ka dialect catalog — generated from https://models.dev (api.json).\n");
+    toml.push_str("# Regenerate with: cargo xtask models-sync\n");
+    toml.push_str("# Curated rows in dialects.toml win for the same selector; this file only\n");
+    toml.push_str("# adds providers and models (real pricing where published, subscription\n");
+    toml.push_str("# plans carry priced = false so costs are never fabricated). Each row also\n");
+    toml.push_str("# carries the vendor facts models.dev publishes: vision (`input`), prompt\n");
+    toml.push_str("# caching (`cache`), effort levels, reasoning replay, the edit-tool schema\n");
+    toml.push_str("# and the cache-read / cache-write price tiers.\n\n");
+    for (selector, row) in dialects {
+        toml.push_str(&format!("[dialects.\"{}\"]\n", toml_string(selector)));
+        for key in ["wire", "base_url", "api_key_env", "doc_url"] {
+            if let Some(v) = row.get(key).and_then(serde_json::Value::as_str) {
+                toml.push_str(&format!("{key} = \"{}\"\n", toml_string(v)));
+            }
+        }
+        if let Some(v) = row.get("context").and_then(serde_json::Value::as_u64) {
+            toml.push_str(&format!("context = {v}\n"));
+        }
+        if let Some(v) = row.get("max_output").and_then(serde_json::Value::as_u64) {
+            toml.push_str(&format!("max_output = {v}\n"));
+        }
+        if let Some(input) = row.get("input").and_then(serde_json::Value::as_array) {
+            let mods: Vec<String> = input
+                .iter()
+                .filter_map(|m| m.as_str().map(|m| format!("\"{}\"", toml_string(m))))
+                .collect();
+            toml.push_str(&format!("input = [{}]\n", mods.join(", ")));
+        }
+        // `off` is the default: leave it out, the way the catalog reads it
+        if let Some(cache) = row.get("cache").and_then(serde_json::Value::as_str)
+            && cache != "off"
+        {
+            toml.push_str(&format!("cache = \"{cache}\"\n"));
+        }
+        if let Some(efforts) = row.get("efforts").and_then(serde_json::Value::as_array)
+            && !efforts.is_empty()
+        {
+            let list: Vec<String> = efforts
+                .iter()
+                .filter_map(|e| e.as_str().map(|e| format!("\"{}\"", toml_string(e))))
+                .collect();
+            toml.push_str(&format!("efforts = [{}]\n", list.join(", ")));
+        }
+        if let Some(priced) = row.get("priced").and_then(serde_json::Value::as_bool) {
+            toml.push_str(&format!("priced = {priced}\n"));
+        }
+        if let Some(price) = row.get("price").and_then(serde_json::Value::as_object) {
+            toml.push_str(&format!("[dialects.\"{}\".price]\n", toml_string(selector)));
+            for key in [
+                "input_per_mtok",
+                "output_per_mtok",
+                "cache_read_per_mtok",
+                "cache_write_per_mtok",
+            ] {
+                if let Some(v) = price.get(key).and_then(serde_json::Value::as_f64) {
+                    toml.push_str(&format!("{key} = {}\n", toml_float(v)));
+                }
+            }
+        }
+        if let Some(flags) = row.get("flags").and_then(serde_json::Value::as_object)
+            && !flags.is_empty()
+        {
+            toml.push_str(&format!("[dialects.\"{}\".flags]\n", toml_string(selector)));
+            if let Some(v) = flags
+                .get("reasoning_field")
+                .and_then(serde_json::Value::as_str)
+            {
+                toml.push_str(&format!("reasoning_field = \"{}\"\n", toml_string(v)));
+            }
+            if flags
+                .get("replay_reasoning")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                toml.push_str("replay_reasoning = true\n");
+            }
+            if let Some(v) = flags
+                .get("tool_dialect")
+                .and_then(serde_json::Value::as_str)
+                && v != "native"
+            {
+                toml.push_str(&format!("tool_dialect = \"{v}\"\n"));
+            }
+            // defaults inside a `[flags]` table: `structured` on, `tools` off
+            if flags.get("structured").and_then(serde_json::Value::as_bool) == Some(false) {
+                toml.push_str("structured = false\n");
+            }
+            if flags.get("tools").and_then(serde_json::Value::as_bool) == Some(true) {
+                toml.push_str("tools = true\n");
+            }
+        }
+        toml.push('\n');
+    }
+    toml
+}
+
+/// A TOML basic string's escaped body.
+fn toml_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// A price as TOML: whole-dollar rates keep a decimal point so they read
+/// as floats (`3.0`), everything else in Rust's shortest form.
+fn toml_float(v: f64) -> String {
+    if v.fract() == 0.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::{render_models_dev, toml_float};
+
+    /// models.dev rows → runtime catalog → TOML → typed catalog: the
+    /// embedded file and a refresh carry the same facts.
+    #[test]
+    fn models_dev_render_roundtrips_through_the_strict_catalog() {
+        let root = serde_json::json!({
+            "deepseek": { "id": "deepseek", "api": "https://api.deepseek.com",
+                "env": ["DEEPSEEK_API_KEY"], "doc": "https://doc.example/x",
+                "models": {
+                    "deepseek-v4-pro": { "id": "deepseek-v4-pro", "tool_call": true, "reasoning": true,
+                        "reasoning_options": [{"type": "effort", "values": ["low", "max"]}],
+                        "modalities": {"input": ["text"]},
+                        "limit": {"context": 1048576, "output": 393216},
+                        "cost": {"input": 0.66, "output": 1.98, "cache_read": 0.022, "cache_write": 0} },
+                    "deepseek-flash": { "id": "deepseek-flash", "tool_call": true }
+                } },
+            "openrouter": { "id": "openrouter", "api": "https://openrouter.ai/api/v1",
+                "env": ["OPENROUTER_API_KEY"],
+                "models": {
+                    "anthropic/claude-sonnet-4.6": { "id": "anthropic/claude-sonnet-4.6", "tool_call": true,
+                        "reasoning": true, "structured_output": false,
+                        "reasoning_options": [{"type": "effort", "values": ["none", "high"]}],
+                        "modalities": {"input": ["text", "image"]},
+                        "cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75} }
+                } },
+            "acme-plan": { "id": "acme-plan", "api": "https://acme.example/plan/v1", "env": ["ACME_API_KEY"],
+                "models": { "m": { "id": "m", "tool_call": true, "cost": {"input": 0, "output": 0} } } }
+        });
+        let catalog = ka_dialect::dialects::convert_models_dev_json_at(&root, "embedded").unwrap();
+        let dialects = catalog["dialects"].as_object().unwrap();
+        // the curated `deepseek/deepseek-flash` row is never re-emitted
+        assert!(!dialects.contains_key("deepseek/deepseek-flash"));
+        let text = render_models_dev(dialects);
+        assert!(text.contains("[dialects.\"deepseek/deepseek-v4-pro\"]\nwire = \"openai_chat\"\n"));
+        assert!(text.contains(
+            "input = [\"text\"]\ncache = \"key\"\nefforts = [\"low\", \"max\"]\npriced = true\n"
+        ));
+        assert!(text.contains("cache_read_per_mtok = 0.022\n"));
+        assert!(text.contains(
+            "reasoning_field = \"reasoning_effort\"\nreplay_reasoning = true\ntools = true\n"
+        ));
+        assert!(text.contains(
+            "input = [\"text\", \"image\"]\ncache = \"control\"\nefforts = [\"high\"]\n"
+        ));
+        assert!(text.contains("input_per_mtok = 3.0\noutput_per_mtok = 15.0\ncache_read_per_mtok = 0.3\ncache_write_per_mtok = 3.75\n"));
+        assert!(text.contains(
+            "reasoning_field = \"reasoning\"\nreplay_reasoning = true\ntool_dialect = \
+             \"claude_edit\"\nstructured = false\ntools = true\n"
+        ));
+        assert!(text.contains("[dialects.\"acme-plan/m\"]\nwire = \"openai_chat\"\nbase_url = \"https://acme.example/plan/v1\"\napi_key_env = \"ACME_API_KEY\"\ncontext = 0\ninput = [\"text\"]\npriced = false\n[dialects.\"acme-plan/m\".flags]\ntools = true\n"));
+        // strict parse back: every row typed, every enrichment field intact
+        let parsed = ka_dialect::dialects::Catalog::parse(&text).unwrap();
+        let pro = parsed.get("deepseek/deepseek-v4-pro").unwrap();
+        assert_eq!(pro.cache, ka_dialect::dialects::Cache::Key);
+        assert_eq!(pro.efforts, vec!["low".to_string(), "max".to_string()]);
+        assert_eq!(pro.price.cache_read_per_mtok, Some(0.022));
+        assert!(pro.flags.replay_reasoning && pro.flags.tools);
+        assert_eq!(
+            pro.flags.reasoning_field.as_deref(),
+            Some("reasoning_effort")
+        );
+        let claude = parsed
+            .get("openrouter/anthropic/claude-sonnet-4.6")
+            .unwrap();
+        assert_eq!(claude.cache, ka_dialect::dialects::Cache::Control);
+        assert_eq!(claude.price.cache_write_per_mtok, Some(3.75));
+        assert_eq!(
+            claude.flags.tool_dialect,
+            ka_dialect::dialects::ToolDialect::ClaudeEdit
+        );
+        assert!(!claude.flags.structured);
+        let plan = parsed.get("acme-plan/m").unwrap();
+        assert!(!plan.priced);
+        assert_eq!(plan.cache, ka_dialect::dialects::Cache::Off);
+        // whole rates keep a float marker, the rest print shortest
+        assert_eq!(toml_float(3.0), "3.0");
+        assert_eq!(toml_float(0.075), "0.075");
+    }
+
     #[test]
     fn tolerance_gates_upward_drift_only() {
         use super::within_tolerance;

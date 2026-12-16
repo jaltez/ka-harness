@@ -1706,6 +1706,17 @@ pub const VERIFY_RUN_NS: &str = "x.ka.verify_run";
 /// Engine-reserved `x.ka.*` prefix.
 pub const AUX_CALL_NS: &str = "x.ka.aux_call";
 
+/// Namespace of prompt cache-break diagnostics (`x.ka.cache_break`): the
+/// voice appends one whenever a request's system prompt or tool catalog
+/// changed since the previous request on a caching dialect.
+pub const CACHE_BREAK_NS: &str = "x.ka.cache_break";
+
+/// Namespace of the replay companion of an assistant `Record::Message`
+/// (`x.ka.reasoning`): the provider reasoning blocks (signed thinking,
+/// encrypted reasoning items) the next request must send back verbatim.
+/// Always follows the message it belongs to.
+pub const REASONING_NS: &str = "x.ka.reasoning";
+
 /// Append one engine-namespaced custom record to the strand at `path`.
 /// Shared by the session-flag appenders below; validation matches
 /// [`retitle`] (a real file carrying a strand header).

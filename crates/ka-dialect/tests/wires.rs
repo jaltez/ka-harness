@@ -132,13 +132,58 @@ data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text
 /// fresh loopback listener with bare `GET /` requests — are answered
 /// `404` and skipped.
 async fn serve_sse(response: &'static str) -> (std::net::SocketAddr, Arc<Mutex<Option<String>>>) {
-    serve_sse_waiting(response, std::time::Duration::from_secs(10)).await
+    serve_sse_waiting(Arc::from(response), std::time::Duration::from_secs(10)).await
+}
+
+/// [`serve_sse`] for a response built at runtime.
+async fn serve_sse_owned(response: String) -> (std::net::SocketAddr, Arc<Mutex<Option<String>>>) {
+    serve_sse_waiting(Arc::from(response), std::time::Duration::from_secs(10)).await
+}
+
+/// Serve raw HTTP responses — status line included — one per accepted
+/// `POST`, in order; connections past the list are closed.
+async fn serve_raw(responses: Vec<&'static str>) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for response in responses {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                let read =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), sock.read(&mut tmp))
+                        .await;
+                let Ok(Ok(n)) = read else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if request_complete(&buf) {
+                    break;
+                }
+            }
+            if buf.starts_with(b"POST ") {
+                let _ = sock.write_all(response.as_bytes()).await;
+            } else {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+            let _ = sock.shutdown().await;
+        }
+    });
+    addr
 }
 
 /// [`serve_sse`] with an explicit read timeout: a connection that never
 /// speaks is dropped once it expires instead of blocking the listener.
 async fn serve_sse_waiting(
-    response: &'static str,
+    response: Arc<str>,
     read_timeout: std::time::Duration,
 ) -> (std::net::SocketAddr, Arc<Mutex<Option<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -228,10 +273,12 @@ fn request(dialect: Dialect, system: &str) -> SpeakRequest {
             calls: Vec::new(),
             results: Vec::new(),
             thinking: None,
+            reasoning_blocks: Vec::new(),
             images: Vec::new(),
         }],
         tools: Vec::new(),
         token: Some("k-test-token".to_string()),
+        alt_tokens: Vec::new(),
         cache_key: None,
         session_id: None,
         schema: None,
@@ -256,8 +303,11 @@ async fn collect(speaker: &dyn Speaker, req: SpeakRequest) -> Vec<StreamEvent> {
 /// same stream the plain fixture serves.
 #[tokio::test]
 async fn fixture_stray_connections_never_consume_the_response() {
-    let (addr, captured) =
-        serve_sse_waiting(OPENAI_BASIC, std::time::Duration::from_millis(50)).await;
+    let (addr, captured) = serve_sse_waiting(
+        Arc::from(OPENAI_BASIC),
+        std::time::Duration::from_millis(50),
+    )
+    .await;
     // a port prober's probe
     let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
     probe
@@ -507,6 +557,7 @@ async fn anthropic_tool_results_then_ster_merge_into_one_user_message() {
             role: TurnRole::User,
             content: "go".into(),
             thinking: None,
+            reasoning_blocks: Vec::new(),
             calls: Vec::new(),
             results: Vec::new(),
             images: Vec::new(),
@@ -515,6 +566,7 @@ async fn anthropic_tool_results_then_ster_merge_into_one_user_message() {
             role: TurnRole::Assistant,
             content: String::new(),
             thinking: None,
+            reasoning_blocks: Vec::new(),
             calls: vec![ToolCall {
                 id: "c1".into(),
                 tool: "bash".into(),
@@ -527,6 +579,7 @@ async fn anthropic_tool_results_then_ster_merge_into_one_user_message() {
             role: TurnRole::Tool,
             content: String::new(),
             thinking: None,
+            reasoning_blocks: Vec::new(),
             calls: Vec::new(),
             results: vec![ToolResult {
                 call_id: "c1".into(),
@@ -540,6 +593,7 @@ async fn anthropic_tool_results_then_ster_merge_into_one_user_message() {
             role: TurnRole::User,
             content: "[operator, while you were working]\nuse metric units".into(),
             thinking: None,
+            reasoning_blocks: Vec::new(),
             calls: Vec::new(),
             results: Vec::new(),
             images: Vec::new(),
@@ -1423,6 +1477,7 @@ async fn openai_replays_reasoning_when_flag_set() {
         role: TurnRole::Assistant,
         content: "did the thing".into(),
         thinking: Some("step-by-step plan".into()),
+        reasoning_blocks: Vec::new(),
         calls: vec![ToolCall {
             id: "c1".into(),
             tool: "bash".into(),
@@ -2573,6 +2628,1489 @@ async fn structured_output_schema_is_strict_normalized() {
             "{wire}: optional prop nullable"
         );
     }
+}
+
+// ------------------------------------------ WP-05 · caching, replay, rotation
+
+/// The JSON body of a captured request.
+fn body_of(raw: &str) -> serde_json::Value {
+    let body = raw.split("\r\n\r\n").nth(1).unwrap();
+    serde_json::from_str(body.trim_end()).unwrap()
+}
+
+/// Header lines of a captured request, lowercased, without the request line.
+fn header_lines(raw: &str) -> Vec<String> {
+    raw.split("\r\n\r\n")
+        .next()
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(|l| l.trim().to_ascii_lowercase())
+        .collect()
+}
+
+/// Every `cache_control` marker a request body carries, in document order.
+fn cache_controls(v: &serde_json::Value) -> Vec<serde_json::Value> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                if let Some(control) = map.get("cache_control") {
+                    out.push(control.clone());
+                }
+                for v in map.values() {
+                    walk(v, out);
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, &mut out);
+    out
+}
+
+fn spec(name: &str) -> ka_dialect::speaker::ToolSpec {
+    ka_dialect::speaker::ToolSpec {
+        name: name.into(),
+        description: format!("{name} tool"),
+        parameters: serde_json::json!({ "type": "object", "properties": {} }),
+    }
+}
+
+fn plain_msg(role: TurnRole, content: &str) -> TurnMessage {
+    TurnMessage {
+        role,
+        content: content.into(),
+        thinking: None,
+        reasoning_blocks: Vec::new(),
+        calls: Vec::new(),
+        results: Vec::new(),
+        images: Vec::new(),
+    }
+}
+
+fn call_msg(content: &str, id: &str, tool: &str, arguments: serde_json::Value) -> TurnMessage {
+    let mut m = plain_msg(TurnRole::Assistant, content);
+    m.calls.push(ka_dialect::speaker::ToolCall {
+        id: id.into(),
+        tool: tool.into(),
+        arguments,
+    });
+    m
+}
+
+fn result_msg(call_id: &str, content: &str) -> TurnMessage {
+    let mut m = plain_msg(TurnRole::Tool, "");
+    m.results.push(ka_dialect::speaker::ToolResult {
+        call_id: call_id.into(),
+        content: content.into(),
+        is_error: false,
+        images: Vec::new(),
+    });
+    m
+}
+
+/// Serve a stream that writes 200 headers, then each `(delay, chunk)`
+/// after the previous one, then closes — the stream-stall shapes.
+async fn serve_chunks(chunks: Vec<(std::time::Duration, &'static str)>) -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                let read =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), sock.read(&mut tmp))
+                        .await;
+                let Ok(Ok(n)) = read else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if request_complete(&buf) {
+                    break;
+                }
+            }
+            if !buf.starts_with(b"POST ") {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+                continue;
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                .await;
+            for (delay, chunk) in chunks {
+                tokio::time::sleep(delay).await;
+                if sock.write_all(chunk.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            let _ = sock.shutdown().await;
+            return;
+        }
+    });
+    addr
+}
+
+// ── Anthropic: multi-breakpoint prompt caching ─────────────────────────
+
+/// Breakpoints sit on the system block, the LAST tool definition, the
+/// latest message and the message before the current user prompt — the
+/// four Anthropic allows, never more.
+#[tokio::test]
+async fn anthropic_cache_control_marks_system_tools_and_two_conversation_breakpoints() {
+    let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+    let dialect = dialect_for("anthropic_messages", addr, "cache = \"control\"\n");
+    let mut req = request(dialect, "stable system");
+    req.tools = vec![spec("read"), spec("bash")];
+    req.messages = vec![
+        plain_msg(TurnRole::User, "one"),
+        plain_msg(TurnRole::Assistant, "two"),
+        plain_msg(TurnRole::User, "three"),
+    ];
+    let _ = collect(&AnthropicMessages::new(), req).await;
+
+    let raw = captured.lock().clone().unwrap();
+    let body = body_of(&raw);
+    let controls = cache_controls(&body);
+    assert_eq!(
+        controls.len(),
+        4,
+        "system + tools + two conversation breakpoints: {body}"
+    );
+    assert!(
+        controls
+            .iter()
+            .all(|c| c == &serde_json::json!({"type": "ephemeral"})),
+        "{controls:?}"
+    );
+    // breakpoint 1: the system prompt
+    assert_eq!(body["system"][0]["text"], "stable system");
+    assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+    // breakpoint 2: the last tool definition caches the whole catalog
+    assert_eq!(body["tools"][1]["name"], "bash");
+    assert_eq!(body["tools"][1]["cache_control"]["type"], "ephemeral");
+    assert!(
+        body["tools"][0].get("cache_control").is_none(),
+        "only the LAST tool definition carries the breakpoint: {}",
+        body["tools"][0]
+    );
+    // breakpoint 3: the latest message (a string body becomes a text block)
+    assert_eq!(
+        body["messages"][2]["content"],
+        serde_json::json!([
+            { "type": "text", "text": "three", "cache_control": { "type": "ephemeral" } }
+        ])
+    );
+    // breakpoint 4: the message before the current user prompt — the
+    // previous turn's end
+    assert_eq!(
+        body["messages"][1]["content"],
+        serde_json::json!([
+            { "type": "text", "text": "two", "cache_control": { "type": "ephemeral" } }
+        ])
+    );
+    assert_eq!(body["messages"][0]["content"], "one");
+}
+
+/// In a tool loop the latest tool-result message carries the rolling
+/// breakpoint; once a previous turn exists, its closing message carries
+/// the second one. A request with nothing to cache marks nothing.
+#[tokio::test]
+async fn anthropic_conversation_breakpoints_roll_with_the_tool_loop() {
+    // turn 1: the first user prompt has no message before it
+    let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+    let dialect = dialect_for("anthropic_messages", addr, "cache = \"control\"\n");
+    let mut req = request(dialect, "");
+    req.tools = vec![spec("bash")];
+    req.messages = vec![
+        plain_msg(TurnRole::User, "one"),
+        call_msg("", "c1", "bash", serde_json::json!({"command": "make"})),
+        result_msg("c1", "built"),
+    ];
+    let _ = collect(&AnthropicMessages::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert_eq!(
+        cache_controls(&body).len(),
+        2,
+        "tools + the latest tool-result message: {body}"
+    );
+    assert_eq!(body["messages"][0]["content"], "one");
+    assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
+    assert!(
+        body["messages"][1]["content"][0]
+            .get("cache_control")
+            .is_none(),
+        "an assistant message right after the first prompt is not a turn end"
+    );
+    assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
+    assert_eq!(
+        body["messages"][2]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+
+    // turn 2: the turn-1 closing message and the latest tool result
+    let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+    let dialect = dialect_for("anthropic_messages", addr, "cache = \"control\"\n");
+    let mut req = request(dialect, "");
+    req.messages = vec![
+        plain_msg(TurnRole::User, "one"),
+        plain_msg(TurnRole::Assistant, "two"),
+        plain_msg(TurnRole::User, "three"),
+        call_msg("", "c2", "bash", serde_json::json!({"command": "test"})),
+        result_msg("c2", "ok"),
+    ];
+    let _ = collect(&AnthropicMessages::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert_eq!(cache_controls(&body).len(), 2, "{body}");
+    assert_eq!(body["messages"][1]["content"][0]["text"], "two");
+    assert_eq!(
+        body["messages"][1]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+    assert!(
+        body["messages"][2]["content"]
+            .get("cache_control")
+            .is_none()
+    );
+    assert!(
+        body["messages"][3]["content"][0]
+            .get("cache_control")
+            .is_none()
+    );
+    assert_eq!(
+        body["messages"][4]["content"][0]["cache_control"]["type"],
+        "ephemeral"
+    );
+
+    // a dialect without breakpoint caching marks nothing
+    let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+    let dialect = dialect_for("anthropic_messages", addr, "");
+    let mut req = request(dialect, "sys");
+    req.tools = vec![spec("bash")];
+    let _ = collect(&AnthropicMessages::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert!(cache_controls(&body).is_empty(), "{body}");
+    assert_eq!(body["system"], "sys");
+}
+
+/// `cache_ttl` rides every breakpoint as `ttl` and unlocks the extended
+/// TTL beta; a passport row joins it with the OAuth beta in the one
+/// `anthropic-beta` header.
+#[tokio::test]
+async fn anthropic_cache_ttl_rides_every_breakpoint_and_the_extended_ttl_beta() {
+    let extra = "cache = \"control\"\ncache_ttl = \"1h\"\n";
+    let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+    let dialect = dialect_for("anthropic_messages", addr, extra);
+    let mut req = request(dialect, "sys");
+    req.tools = vec![spec("bash")];
+    req.messages = vec![
+        plain_msg(TurnRole::User, "one"),
+        plain_msg(TurnRole::Assistant, "two"),
+        plain_msg(TurnRole::User, "three"),
+    ];
+    let _ = collect(&AnthropicMessages::new(), req).await;
+    let raw = captured.lock().clone().unwrap();
+    let body = body_of(&raw);
+    let controls = cache_controls(&body);
+    assert_eq!(controls.len(), 4);
+    assert!(
+        controls
+            .iter()
+            .all(|c| c == &serde_json::json!({"type": "ephemeral", "ttl": "1h"})),
+        "{controls:?}"
+    );
+    assert!(
+        header_lines(&raw).contains(&"anthropic-beta: extended-cache-ttl-2025-04-11".to_string()),
+        "{raw}"
+    );
+
+    // passport row: both betas in one comma-joined header
+    let (addr, captured) = serve_sse(ANTHROPIC_ANY_SSE).await;
+    let dialect = dialect_for(
+        "anthropic_messages",
+        addr,
+        "auth = \"passport\"\ncache = \"control\"\ncache_ttl = \"1h\"\n",
+    );
+    let _ = collect(&AnthropicMessages::new(), request(dialect, "sys")).await;
+    let raw = captured.lock().clone().unwrap();
+    let headers = header_lines(&raw);
+    assert!(
+        headers.contains(
+            &"anthropic-beta: oauth-2025-04-20,extended-cache-ttl-2025-04-11".to_string()
+        ),
+        "{raw}"
+    );
+    assert_eq!(
+        headers
+            .iter()
+            .filter(|h| h.starts_with("anthropic-beta:"))
+            .count(),
+        1,
+        "one joined header, never two"
+    );
+
+    // the default TTL: no beta header on an env-key row, no `ttl` key
+    let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+    let dialect = dialect_for("anthropic_messages", addr, "cache = \"control\"\n");
+    let _ = collect(&AnthropicMessages::new(), request(dialect, "sys")).await;
+    let raw = captured.lock().clone().unwrap();
+    assert!(
+        !header_lines(&raw)
+            .iter()
+            .any(|h| h.starts_with("anthropic-beta:")),
+        "{raw}"
+    );
+    assert_eq!(
+        body_of(&raw)["system"][0]["cache_control"],
+        serde_json::json!({"type": "ephemeral"})
+    );
+}
+
+// ── Anthropic: signed thinking replay ──────────────────────────────────
+
+// A redacted block, a signed thinking block, text and a tool call: the
+// shape a Claude 5 tool-use turn has.
+const ANTHROPIC_SIGNED_THINKING: &str = r#"
+data: {"type":"message_start","message":{"usage":{"input_tokens":40}}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"EqQBCgIYAhIMredacted"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}
+
+data: {"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"pondering"}}
+
+data: {"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"EqQBCgIYAhIM1gbcDa9GJw"}}
+
+data: {"type":"content_block_stop","index":1}
+
+data: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}
+
+data: {"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"running"}}
+
+data: {"type":"content_block_stop","index":2}
+
+data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_9","name":"bash","input":{}}}
+
+data: {"type":"content_block_delta","index":3,"delta":{"type":"input_json_delta","partial_json":"{\"command\": \"make\"}"}}
+
+data: {"type":"content_block_stop","index":3}
+
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":30}}
+
+data: {"type":"message_stop"}
+
+"#;
+
+/// `signature_delta` and `redacted_thinking` blocks are captured in
+/// arrival order and replayed — signed blocks first, exactly as the model
+/// produced them — ahead of the text and `tool_use` blocks. Without the
+/// replay flag nothing is captured or replayed.
+#[tokio::test]
+async fn anthropic_signed_thinking_and_redacted_blocks_replay_in_order() {
+    let (addr, _cap) = serve_sse(ANTHROPIC_SIGNED_THINKING).await;
+    let dialect = dialect_for(
+        "anthropic_messages",
+        addr,
+        "[dialects.\"test/m\".flags]\nreplay_reasoning = true\n",
+    );
+    let events = collect(&AnthropicMessages::new(), request(dialect, "")).await;
+    let blocks: Vec<serde_json::Value> = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::ReasoningBlock(b) => Some(b.clone()),
+            _ => None,
+        })
+        .collect();
+    let signed = serde_json::json!({
+        "type": "thinking",
+        "thinking": "pondering",
+        "signature": "EqQBCgIYAhIM1gbcDa9GJw",
+    });
+    let redacted = serde_json::json!({
+        "type": "redacted_thinking",
+        "data": "EqQBCgIYAhIMredacted",
+    });
+    assert_eq!(blocks, vec![redacted.clone(), signed.clone()]);
+    // the reasoning text still streams to the surface
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Thought(t) if t == "pondering"))
+    );
+    let call = events
+        .iter()
+        .find_map(|e| match e {
+            StreamEvent::Call(c) => Some(c.clone()),
+            _ => None,
+        })
+        .expect("tool call");
+    assert_eq!(call.tool, "bash");
+    assert_eq!(call.arguments, serde_json::json!({"command": "make"}));
+
+    // the follow-up request replays the blocks BEFORE text and tool_use
+    let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+    let dialect = dialect_for(
+        "anthropic_messages",
+        addr,
+        "[dialects.\"test/m\".flags]\nreplay_reasoning = true\n",
+    );
+    let mut assistant = call_msg(
+        "running",
+        "toolu_9",
+        "bash",
+        serde_json::json!({"command": "make"}),
+    );
+    assistant.thinking = Some("pondering".into());
+    assistant.reasoning_blocks = blocks.clone();
+    let mut req = request(dialect, "");
+    req.messages = vec![
+        plain_msg(TurnRole::User, "build it"),
+        assistant,
+        result_msg("toolu_9", "built"),
+    ];
+    let _ = collect(&AnthropicMessages::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert_eq!(
+        body["messages"][1]["content"],
+        serde_json::json!([
+            redacted,
+            signed,
+            { "type": "text", "text": "running" },
+            { "type": "tool_use", "id": "toolu_9", "name": "bash", "input": {"command": "make"} },
+        ]),
+        "blocks replay in arrival order ahead of text and tool_use"
+    );
+
+    // replay off: no capture ...
+    let (addr, _cap) = serve_sse(ANTHROPIC_SIGNED_THINKING).await;
+    let dialect = dialect_for("anthropic_messages", addr, "");
+    let events = collect(&AnthropicMessages::new(), request(dialect, "")).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ReasoningBlock(_))),
+        "flag off must not capture: {events:?}"
+    );
+    // ... and no replay, even when history carries blocks
+    let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+    let dialect = dialect_for("anthropic_messages", addr, "");
+    let mut assistant = call_msg(
+        "running",
+        "toolu_9",
+        "bash",
+        serde_json::json!({"command": "make"}),
+    );
+    assistant.reasoning_blocks = blocks;
+    let mut req = request(dialect, "");
+    req.messages = vec![plain_msg(TurnRole::User, "build it"), assistant];
+    let _ = collect(&AnthropicMessages::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert_eq!(
+        body["messages"][1]["content"],
+        serde_json::json!([
+            { "type": "text", "text": "running" },
+            { "type": "tool_use", "id": "toolu_9", "name": "bash", "input": {"command": "make"} },
+        ])
+    );
+    // a block that is not a signed thinking / redacted block never rides
+    // the wire (a corrupted record), and an unsigned one is skipped
+    let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+    let dialect = dialect_for(
+        "anthropic_messages",
+        addr,
+        "[dialects.\"test/m\".flags]\nreplay_reasoning = true\n",
+    );
+    let mut assistant = call_msg("running", "toolu_9", "bash", serde_json::json!({}));
+    assistant.reasoning_blocks = vec![
+        serde_json::json!({ "type": "thinking", "thinking": "unsigned" }),
+        serde_json::json!({ "type": "text", "text": "not a reasoning block" }),
+        serde_json::json!({ "type": "redacted_thinking" }),
+    ];
+    let mut req = request(dialect, "");
+    req.messages = vec![plain_msg(TurnRole::User, "build it"), assistant];
+    let _ = collect(&AnthropicMessages::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert_eq!(body["messages"][1]["content"][0]["type"], "text", "{body}");
+    assert_eq!(body["messages"][1]["content"].as_array().unwrap().len(), 2);
+}
+
+/// Malformed replay frames never panic or fabricate a block: a signature
+/// for an unknown block, a redacted block without data, a thinking block
+/// that never gets signed.
+#[tokio::test]
+async fn anthropic_malformed_replay_frames_are_ignored() {
+    let body = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":7,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"orphan\"}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"unsigned\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let (addr, _cap) = serve_sse(body).await;
+    let dialect = dialect_for(
+        "anthropic_messages",
+        addr,
+        "[dialects.\"test/m\".flags]\nreplay_reasoning = true\n",
+    );
+    let events = collect(&AnthropicMessages::new(), request(dialect, "")).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ReasoningBlock(_))),
+        "{events:?}"
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Finished { .. })));
+}
+
+/// Adaptive thinking rows send `thinking: {type: adaptive, display:
+/// summarized}` plus `output_config.effort` — never a token budget, which
+/// Claude 4.7+ rejects. "off" sends nothing; manual rows keep the budget.
+#[tokio::test]
+async fn anthropic_adaptive_thinking_steers_with_effort_levels() {
+    let adaptive = "efforts = [\"low\", \"medium\", \"high\"]\n[dialects.\"test/m\".flags]\nadaptive_thinking = true\n";
+    let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+    let dialect = dialect_for("anthropic_messages", addr, adaptive);
+    let mut req = request(dialect, "");
+    req.effort = Some("high".into());
+    let _ = collect(&AnthropicMessages::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert_eq!(
+        body["thinking"],
+        serde_json::json!({ "type": "adaptive", "display": "summarized" })
+    );
+    assert_eq!(
+        body["output_config"],
+        serde_json::json!({ "effort": "high" })
+    );
+    assert!(!body.to_string().contains("budget_tokens"), "{body}");
+
+    // an unlisted level resolves to the highest published one
+    let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+    let dialect = dialect_for("anthropic_messages", addr, adaptive);
+    let mut req = request(dialect, "");
+    req.effort = Some("max".into());
+    let _ = collect(&AnthropicMessages::new(), req).await;
+    assert_eq!(
+        body_of(&captured.lock().clone().unwrap())["output_config"]["effort"],
+        "high"
+    );
+
+    // "off" and unset: the model's own default, no thinking fields at all
+    for effort in [Some("off".to_string()), None] {
+        let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+        let dialect = dialect_for("anthropic_messages", addr, adaptive);
+        let mut req = request(dialect, "");
+        req.effort = effort.clone();
+        let _ = collect(&AnthropicMessages::new(), req).await;
+        let body = body_of(&captured.lock().clone().unwrap());
+        assert!(body.get("thinking").is_none(), "{effort:?}: {body}");
+        assert!(body.get("output_config").is_none(), "{effort:?}: {body}");
+    }
+
+    // a manual row keeps the legacy budget
+    let (addr, captured) = serve_sse(ANTHROPIC_BASIC).await;
+    let dialect = dialect_for(
+        "anthropic_messages",
+        addr,
+        "[dialects.\"test/m\".effort_budgets]\nlow = 2048\nhigh = 8192\n",
+    );
+    let mut req = request(dialect, "");
+    req.effort = Some("low".into());
+    let _ = collect(&AnthropicMessages::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert_eq!(
+        body["thinking"],
+        serde_json::json!({ "type": "enabled", "budget_tokens": 2048 })
+    );
+    assert!(body.get("output_config").is_none());
+}
+
+/// Structured output's forced tool is a tool definition too: the catalog
+/// breakpoint lands on it, after every hand.
+#[tokio::test]
+async fn anthropic_structured_output_tool_takes_the_tool_breakpoint() {
+    let (addr, captured) = serve_sse(ANTHROPIC_STRUCTURED).await;
+    let dialect = dialect_for("anthropic_messages", addr, "cache = \"control\"\n");
+    let mut req = request_with_schema(request(dialect, "sys"), answer_schema());
+    req.tools = vec![spec("bash")];
+    let _ = collect(&AnthropicMessages::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(tools.last().unwrap()["name"], "structured_output");
+    assert_eq!(tools.last().unwrap()["cache_control"]["type"], "ephemeral");
+    assert!(tools[0].get("cache_control").is_none());
+    assert_eq!(
+        cache_controls(&body).len(),
+        3,
+        "system + tools + the latest message"
+    );
+}
+
+// ── stream idle timeout ────────────────────────────────────────────────
+
+/// The idle bound between stream chunks is a dialect knob (default
+/// 300 000 ms, 0 = unbounded) instead of a hard-coded 300 s.
+#[tokio::test]
+async fn stream_idle_timeout_is_a_dialect_knob() {
+    let first = "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\n";
+    let rest =
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    assert_eq!(
+        dialect_for("openai_chat", "127.0.0.1:1".parse().unwrap(), "").stream_idle_timeout_ms,
+        300_000
+    );
+
+    // 200 ms bound against a 600 ms gap: retryable network failure naming it
+    let addr = serve_chunks(vec![
+        (std::time::Duration::ZERO, first),
+        (std::time::Duration::from_millis(600), rest),
+    ])
+    .await;
+    let dialect = dialect_for("openai_chat", addr, "stream_idle_timeout_ms = 200\n");
+    let events = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        collect(&OpenaiChat::new(), request(dialect, "")),
+    )
+    .await
+    .expect("the idle bound must fire");
+    match events.last() {
+        Some(StreamEvent::Failed {
+            class: ka_protocol::ErrorClass::Network,
+            retryable: true,
+            message,
+        }) => assert!(message.contains("idle timeout: 200ms"), "{message}"),
+        other => panic!("expected the idle timeout, got {other:?}"),
+    }
+
+    // 0 = unbounded: the same gap completes the stream
+    let addr = serve_chunks(vec![
+        (std::time::Duration::ZERO, first),
+        (std::time::Duration::from_millis(600), rest),
+    ])
+    .await;
+    let dialect = dialect_for("openai_chat", addr, "stream_idle_timeout_ms = 0\n");
+    let events = collect(&OpenaiChat::new(), request(dialect, "")).await;
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Finished { .. })),
+        "{events:?}"
+    );
+
+    // the other wires read the same knob
+    for wire in ["anthropic_messages", "openai_responses"] {
+        let addr = serve_chunks(vec![
+            (std::time::Duration::ZERO, ANY_SSE),
+            (std::time::Duration::from_secs(5), ""),
+        ])
+        .await;
+        let dialect = dialect_for(wire, addr, "stream_idle_timeout_ms = 200\n");
+        let events = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            match wire {
+                "anthropic_messages" => {
+                    collect(&AnthropicMessages::new(), request(dialect, "")).await
+                }
+                _ => collect(&OpenaiResponses::new(), request(dialect, "")).await,
+            }
+        })
+        .await
+        .expect("the idle bound must fire");
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Failed { class: ka_protocol::ErrorClass::Network, retryable: true, message }) if message.contains("idle timeout: 200ms")),
+            "{wire}: {events:?}"
+        );
+    }
+}
+
+// ── OpenAI: prompt_cache_key, reasoning field, OpenRouter, key rings ───
+
+/// Key-cached dialects carry a stable per-strand `prompt_cache_key` and
+/// the optional `prompt_cache_retention`; other cache modes carry neither.
+#[tokio::test]
+async fn openai_prompt_cache_key_and_retention_follow_the_cache_mode() {
+    let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+    let dialect = dialect_for(
+        "openai_chat",
+        addr,
+        "cache = \"key\"\ncache_ttl = \"24h\"\n",
+    );
+    let mut req = request(dialect, "");
+    req.cache_key = Some("ka-strand-42".into());
+    let _ = collect(&OpenaiChat::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert_eq!(body["prompt_cache_key"], "ka-strand-42");
+    assert_eq!(body["prompt_cache_retention"], "24h");
+
+    // no key supplied: the retention hint still rides, the key does not
+    let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+    let dialect = dialect_for(
+        "openai_chat",
+        addr,
+        "cache = \"key\"\ncache_ttl = \"24h\"\n",
+    );
+    let _ = collect(&OpenaiChat::new(), request(dialect, "")).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert!(body.get("prompt_cache_key").is_none(), "{body}");
+    assert_eq!(body["prompt_cache_retention"], "24h");
+
+    // breakpoint caching and no caching: nothing, even with a key at hand
+    for extra in ["", "cache = \"control\"\ncache_ttl = \"1h\"\n"] {
+        let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+        let dialect = dialect_for("openai_chat", addr, extra);
+        let mut req = request(dialect, "");
+        req.cache_key = Some("ka-strand-42".into());
+        let _ = collect(&OpenaiChat::new(), req).await;
+        let body = body_of(&captured.lock().clone().unwrap());
+        assert!(body.get("prompt_cache_key").is_none(), "{body}");
+        assert!(body.get("prompt_cache_retention").is_none(), "{body}");
+    }
+}
+
+/// `flags.reasoning_field` names the wire field(s): a scalar level
+/// (`reasoning_effort`), OpenRouter's `reasoning: {effort}`, a thinking
+/// toggle (`thinking`, `enable_thinking`), or several at once.
+#[tokio::test]
+async fn openai_reasoning_field_shapes_follow_the_dialect() {
+    let cases: [(&str, serde_json::Value, Vec<&str>); 6] = [
+        (
+            "reasoning_effort",
+            serde_json::json!({ "reasoning_effort": "high" }),
+            vec![],
+        ),
+        ("effort", serde_json::json!({ "effort": "high" }), vec![]),
+        (
+            "reasoning",
+            serde_json::json!({ "reasoning": { "effort": "high" } }),
+            vec!["reasoning_effort"],
+        ),
+        (
+            "thinking",
+            serde_json::json!({ "thinking": { "type": "enabled" } }),
+            vec!["reasoning_effort"],
+        ),
+        (
+            "enable_thinking",
+            serde_json::json!({ "enable_thinking": true }),
+            vec!["reasoning_effort"],
+        ),
+        (
+            "thinking, reasoning_effort",
+            serde_json::json!({ "thinking": { "type": "enabled" }, "reasoning_effort": "high" }),
+            vec![],
+        ),
+    ];
+    for (field, want, absent) in cases {
+        let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+        let dialect = dialect_for(
+            "openai_chat",
+            addr,
+            &format!(
+                "efforts = [\"low\", \"high\"]\n[dialects.\"test/m\".flags]\nreasoning_field = \"{field}\"\n"
+            ),
+        );
+        let mut req = request(dialect, "");
+        req.effort = Some("high".into());
+        let _ = collect(&OpenaiChat::new(), req).await;
+        let body = body_of(&captured.lock().clone().unwrap());
+        for (key, value) in want.as_object().unwrap() {
+            assert_eq!(&body[key], value, "{field}: {body}");
+        }
+        for key in &absent {
+            assert!(body.get(*key).is_none(), "{field}: {body}");
+        }
+        // "off" sends nothing at all
+        let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+        let dialect = dialect_for(
+            "openai_chat",
+            addr,
+            &format!(
+                "efforts = [\"low\", \"high\"]\n[dialects.\"test/m\".flags]\nreasoning_field = \"{field}\"\n"
+            ),
+        );
+        let mut req = request(dialect, "");
+        req.effort = Some("off".into());
+        let _ = collect(&OpenaiChat::new(), req).await;
+        let body = body_of(&captured.lock().clone().unwrap());
+        for key in [
+            "reasoning",
+            "reasoning_effort",
+            "thinking",
+            "enable_thinking",
+            "effort",
+        ] {
+            assert!(body.get(key).is_none(), "{field} off: {body}");
+        }
+    }
+    // a dialect without a reasoning field never sends one
+    let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+    let dialect = dialect_for("openai_chat", addr, "efforts = [\"low\", \"high\"]\n");
+    let mut req = request(dialect, "");
+    req.effort = Some("high".into());
+    let _ = collect(&OpenaiChat::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert!(body.get("reasoning_effort").is_none(), "{body}");
+}
+
+/// OpenRouter rows identify the app (`HTTP-Referer`, `X-Title`) and carry
+/// the effort level in the gateway's `reasoning` object; Claude models
+/// behind it get the Anthropic `cache_control` passthrough on the system
+/// prompt, and a billed `usage.cost` is kept.
+#[tokio::test]
+async fn openrouter_rows_send_attribution_reasoning_object_and_cache_control() {
+    let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+    let dialect = dialect_for(
+        "openai_chat",
+        addr,
+        "efforts = [\"low\", \"high\", \"max\"]\n[dialects.\"test/m\".flags]\nreasoning_field = \"reasoning\"\n",
+    );
+    let mut req = request(dialect, "sys");
+    req.model_id = "openrouter/z-ai/glm-5.4".into();
+    req.effort = Some("high".into());
+    let _ = collect(&OpenaiChat::new(), req).await;
+    let raw = captured.lock().clone().unwrap();
+    let headers = header_lines(&raw);
+    assert!(
+        headers.contains(&"http-referer: https://github.com/jaltez/ka-harness".to_string()),
+        "{raw}"
+    );
+    assert!(headers.contains(&"x-title: ka".to_string()), "{raw}");
+    let body = body_of(&raw);
+    assert_eq!(body["reasoning"], serde_json::json!({ "effort": "high" }));
+    assert_eq!(body["model"], "z-ai/glm-5.4");
+    assert!(body.get("reasoning_effort").is_none(), "{body}");
+
+    // any other vendor: no attribution headers
+    let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+    let _ = collect(
+        &OpenaiChat::new(),
+        request(dialect_for("openai_chat", addr, ""), ""),
+    )
+    .await;
+    let headers = header_lines(&captured.lock().clone().unwrap());
+    assert!(!headers.iter().any(|h| h.starts_with("http-referer:")));
+    assert!(!headers.iter().any(|h| h.starts_with("x-title:")));
+
+    // Claude behind the gateway: cache_control rides the system prompt
+    let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+    let dialect = dialect_for("openai_chat", addr, "cache = \"control\"\n");
+    let mut req = request(dialect, "sys");
+    req.model_id = "openrouter/anthropic/claude-sonnet-4.6".into();
+    let _ = collect(&OpenaiChat::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert_eq!(
+        body["messages"][0],
+        serde_json::json!({
+            "role": "system",
+            "content": [{ "type": "text", "text": "sys", "cache_control": { "type": "ephemeral" } }],
+        })
+    );
+    // a plain dialect keeps the string system prompt
+    let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+    let _ = collect(
+        &OpenaiChat::new(),
+        request(dialect_for("openai_chat", addr, ""), "sys"),
+    )
+    .await;
+    assert_eq!(
+        body_of(&captured.lock().clone().unwrap())["messages"][0]["content"],
+        "sys"
+    );
+}
+
+/// OpenRouter bills the request itself: a finite, non-negative
+/// `usage.cost` (or `total_cost`) is kept for the engine to prefer over
+/// its own estimate; anything else stays 0.
+#[tokio::test]
+async fn openrouter_reported_usage_cost_is_kept() {
+    let body = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"cost\":0.001234}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (addr, _cap) = serve_sse(body).await;
+    let dialect = dialect_for("openai_chat", addr, "");
+    let events = collect(&OpenaiChat::new(), request(dialect, "")).await;
+    match events.last() {
+        Some(StreamEvent::Finished { usage, .. }) => {
+            assert!((usage.cost - 0.001234).abs() < 1e-12);
+            assert_eq!((usage.input, usage.output), (10, 2));
+        }
+        other => panic!("expected Finished, got {other:?}"),
+    }
+    // `total_cost` is the legacy alias
+    let body = body.replace("\"cost\":0.001234", "\"total_cost\":0.5");
+    let (addr, _cap) = serve_sse_owned(body).await;
+    let events = collect(
+        &OpenaiChat::new(),
+        request(dialect_for("openai_chat", addr, ""), ""),
+    )
+    .await;
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Finished { usage, .. }) if usage.cost == 0.5)
+    );
+    // malformed costs never become money
+    for junk in ["\"cost\":\"cheap\"", "\"cost\":-1", "\"cost\":null"] {
+        let body = format!(
+            "data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":1,\"completion_tokens\":1,{junk}}}}}\n\ndata: [DONE]\n\n"
+        );
+        let (addr, _cap) = serve_sse_owned(body).await;
+        let events = collect(
+            &OpenaiChat::new(),
+            request(dialect_for("openai_chat", addr, ""), ""),
+        )
+        .await;
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Finished { usage, .. }) if usage.cost == 0.0),
+            "{junk}"
+        );
+    }
+}
+
+/// A comma-separated key ring fails over: a 401 on the first key moves
+/// the wire to the next one at once, and the provider sees it.
+#[tokio::test]
+async fn key_ring_fails_over_on_401_without_spares_failing() {
+    // the fixture answers 401 unless the bearer is the second key
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if request_complete(&buf) {
+                    break;
+                }
+            }
+            if !buf.starts_with(b"POST ") {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+            seen_srv.lock().push(
+                raw.lines()
+                    .find(|l| l.starts_with("authorization:"))
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            let good = raw.contains("authorization: bearer k-second");
+            let response = if good {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            } else {
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            let _ = sock.write_all(response.as_bytes()).await;
+            if good {
+                let _ = sock.write_all(OPENAI_BASIC.as_bytes()).await;
+                let _ = sock.shutdown().await;
+                return;
+            }
+            let _ = sock.shutdown().await;
+        }
+    });
+    let dialect = dialect_for("openai_chat", addr, "");
+    let mut req = request(dialect, "");
+    req.token = Some("k-first".into());
+    req.alt_tokens = vec!["k-second".into()];
+    let events = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        collect(&OpenaiChat::new(), req),
+    )
+    .await
+    .expect("failover must not back off");
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Finished { .. })),
+        "{events:?}"
+    );
+    assert_eq!(
+        *seen.lock(),
+        vec![
+            "authorization: bearer k-first".to_string(),
+            "authorization: bearer k-second".to_string(),
+        ]
+    );
+
+    // no spare key: the 401 keeps its plain meaning — a non-retryable
+    // auth failure after a single request
+    let addr = serve_raw(vec![
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ])
+    .await;
+    let mut req = request(dialect_for("openai_chat", addr, ""), "");
+    req.token = Some("k-only".into());
+    let events = collect(&OpenaiChat::new(), req).await;
+    match events.last() {
+        Some(StreamEvent::Failed {
+            class: ka_protocol::ErrorClass::Auth,
+            retryable,
+            ..
+        }) => assert!(!retryable),
+        other => panic!("expected an auth failure, got {other:?}"),
+    }
+}
+
+// ── OpenAI Responses: encrypted reasoning replay ───────────────────────
+
+const RESPONSES_ENCRYPTED_REASONING: &str = r#"
+data: {"type":"response.created","response":{"id":"resp_1"}}
+
+data: {"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_1"}}
+
+data: {"type":"response.reasoning_summary_text.delta","delta":"pondering"}
+
+data: {"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"pondering"}],"encrypted_content":"gAAAAABk9pM3","status":"completed"}}
+
+data: {"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_9","name":"read","arguments":""}}
+
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"path\": \"src/x.rs\"}"}
+
+data: {"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_9","name":"read","arguments":"{\"path\": \"src/x.rs\"}"}}
+
+data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":40,"output_tokens":18}}}
+
+"#;
+
+/// With `store: false` the wire asks for `reasoning.encrypted_content`
+/// whenever reasoning is on, keeps each reasoning item as it closes and
+/// replays the items ahead of the message and `function_call` items.
+#[tokio::test]
+async fn responses_encrypted_reasoning_items_are_captured_and_replayed() {
+    let extra =
+        "efforts = [\"low\", \"medium\"]\n[dialects.\"test/m\".flags]\nreplay_reasoning = true\n";
+    let (addr, captured) = serve_sse(RESPONSES_ENCRYPTED_REASONING).await;
+    let dialect = dialect_for("openai_responses", addr, extra);
+    let mut req = request(dialect, "");
+    req.effort = Some("medium".into());
+    let events = collect(&OpenaiResponses::new(), req).await;
+    let raw = captured.lock().clone().unwrap();
+    let body = body_of(&raw);
+    assert_eq!(body["store"], false);
+    assert_eq!(
+        body["include"],
+        serde_json::json!(["reasoning.encrypted_content"])
+    );
+    assert_eq!(body["reasoning"], serde_json::json!({ "effort": "medium" }));
+    let blocks: Vec<serde_json::Value> = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::ReasoningBlock(b) => Some(b.clone()),
+            _ => None,
+        })
+        .collect();
+    let item = serde_json::json!({
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [{ "type": "summary_text", "text": "pondering" }],
+        "encrypted_content": "gAAAAABk9pM3",
+    });
+    assert_eq!(
+        blocks,
+        vec![item.clone()],
+        "status is per-stream and stays out"
+    );
+    // the block arrives before the call it precedes
+    let first_block = events
+        .iter()
+        .position(|e| matches!(e, StreamEvent::ReasoningBlock(_)))
+        .unwrap();
+    let first_call = events
+        .iter()
+        .position(|e| matches!(e, StreamEvent::Call(_)))
+        .unwrap();
+    assert!(first_block < first_call, "{events:?}");
+
+    // the follow-up request replays the item ahead of the call
+    let (addr, captured) = serve_sse(RESPONSES_BASIC).await;
+    let dialect = dialect_for("openai_responses", addr, extra);
+    let mut assistant = call_msg(
+        "",
+        "call_9",
+        "read",
+        serde_json::json!({"path": "src/x.rs"}),
+    );
+    assistant.reasoning_blocks = blocks.clone();
+    let mut req = request(dialect, "");
+    req.effort = Some("medium".into());
+    req.messages = vec![
+        plain_msg(TurnRole::User, "look"),
+        assistant,
+        result_msg("call_9", "contents"),
+    ];
+    let _ = collect(&OpenaiResponses::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input[0]["type"], "message");
+    assert_eq!(input[1], item, "the reasoning item replays verbatim");
+    assert_eq!(input[2]["type"], "function_call");
+    assert_eq!(input[3]["type"], "function_call_output");
+    assert_eq!(input.len(), 4);
+
+    // replay off: the include still rides (reasoning is on) but nothing
+    // is captured, and history blocks never reach the wire
+    let (addr, captured) = serve_sse(RESPONSES_ENCRYPTED_REASONING).await;
+    let dialect = dialect_for(
+        "openai_responses",
+        addr,
+        "efforts = [\"low\", \"medium\"]\n",
+    );
+    let mut req = request(dialect, "");
+    req.effort = Some("medium".into());
+    let events = collect(&OpenaiResponses::new(), req).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ReasoningBlock(_)))
+    );
+    assert_eq!(
+        body_of(&captured.lock().clone().unwrap())["include"],
+        serde_json::json!(["reasoning.encrypted_content"])
+    );
+    let (addr, captured) = serve_sse(RESPONSES_BASIC).await;
+    let dialect = dialect_for(
+        "openai_responses",
+        addr,
+        "efforts = [\"low\", \"medium\"]\n",
+    );
+    let mut assistant = call_msg(
+        "",
+        "call_9",
+        "read",
+        serde_json::json!({"path": "src/x.rs"}),
+    );
+    assistant.reasoning_blocks = blocks;
+    let mut req = request(dialect, "");
+    req.messages = vec![plain_msg(TurnRole::User, "look"), assistant];
+    let _ = collect(&OpenaiResponses::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert!(
+        !body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["type"] == "reasoning"),
+        "{body}"
+    );
+
+    // no effort (reasoning off): no include, nothing to preserve
+    let (addr, captured) = serve_sse(RESPONSES_BASIC).await;
+    let dialect = dialect_for(
+        "openai_responses",
+        addr,
+        "efforts = [\"low\", \"medium\"]\n",
+    );
+    let _ = collect(&OpenaiResponses::new(), request(dialect, "")).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert!(body.get("include").is_none(), "{body}");
+    assert!(body.get("reasoning").is_none(), "{body}");
+}
+
+/// A reasoning item without `encrypted_content` (a proxy that dropped
+/// it, or a stream cut before the item closed) is never kept — replaying
+/// a bare id would be rejected.
+#[tokio::test]
+async fn responses_malformed_reasoning_items_are_not_kept() {
+    let body = concat!(
+        "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_bare\",\"summary\":[]}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"rs_empty\",\"encrypted_content\":\"\",\"status\":\"completed\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+    );
+    let (addr, _cap) = serve_sse(body).await;
+    let dialect = dialect_for(
+        "openai_responses",
+        addr,
+        "[dialects.\"test/m\".flags]\nreplay_reasoning = true\n",
+    );
+    let events = collect(&OpenaiResponses::new(), request(dialect, "")).await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::ReasoningBlock(_))),
+        "{events:?}"
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Finished { .. })));
+}
+
+/// The Responses wire carries the same `prompt_cache_key` /
+/// `prompt_cache_retention` pair for key-cached dialects.
+#[tokio::test]
+async fn responses_prompt_cache_key_and_retention_follow_the_cache_mode() {
+    let (addr, captured) = serve_sse(RESPONSES_BASIC).await;
+    let dialect = dialect_for(
+        "openai_responses",
+        addr,
+        "cache = \"key\"\ncache_ttl = \"24h\"\n",
+    );
+    let mut req = request(dialect, "");
+    req.cache_key = Some("ka-strand-7".into());
+    let _ = collect(&OpenaiResponses::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert_eq!(body["prompt_cache_key"], "ka-strand-7");
+    assert_eq!(body["prompt_cache_retention"], "24h");
+
+    let (addr, captured) = serve_sse(RESPONSES_BASIC).await;
+    let dialect = dialect_for("openai_responses", addr, "");
+    let mut req = request(dialect, "");
+    req.cache_key = Some("ka-strand-7".into());
+    let _ = collect(&OpenaiResponses::new(), req).await;
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert!(body.get("prompt_cache_key").is_none(), "{body}");
+    assert!(body.get("prompt_cache_retention").is_none(), "{body}");
+}
+
+// ── json_repair: streams cut mid-token ─────────────────────────────────
+
+/// Tool arguments cut inside a key, a bare literal, a number or a `\u`
+/// escape salvage every complete pair — never `{}` — on every wire.
+#[tokio::test]
+async fn truncated_tool_arguments_salvage_every_complete_pair() {
+    let cuts: [(&str, serde_json::Value); 6] = [
+        (
+            r#"{"path": "src/x.rs", "old"#,
+            serde_json::json!({"path": "src/x.rs"}),
+        ),
+        (
+            r#"{"path": "src/x.rs", "overwrite": tru"#,
+            serde_json::json!({"path": "src/x.rs", "overwrite": true}),
+        ),
+        (
+            r#"{"path": "src/x.rs", "limit": 1e"#,
+            serde_json::json!({"path": "src/x.rs", "limit": 1}),
+        ),
+        (
+            r#"{"path": "src/x.rs", "note": "caf\u00e"#,
+            serde_json::json!({"path": "src/x.rs", "note": "caf"}),
+        ),
+        (
+            r#"{"path": "src/x.rs", "limit": -"#,
+            serde_json::json!({"path": "src/x.rs", "limit": null}),
+        ),
+        (
+            r#"{"path": "src/x.rs", "deep": {"a": 1, "b"#,
+            serde_json::json!({"path": "src/x.rs", "deep": {"a": 1}}),
+        ),
+    ];
+    for (cut, want) in cuts {
+        // chat completions
+        let args = serde_json::to_string(cut).unwrap();
+        let body = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_1\",\"function\":{{\"name\":\"edit\",\"arguments\":\"\"}}}}]}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":{args}}}}}]}}}}]}}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"
+        );
+        let (addr, _cap) = serve_sse_owned(body).await;
+        let events = collect(
+            &OpenaiChat::new(),
+            request(dialect_for("openai_chat", addr, ""), ""),
+        )
+        .await;
+        let call = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Call(c) => Some(c.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{cut}: {events:?}"));
+        assert_eq!(call.arguments, want, "chat: {cut}");
+
+        // anthropic messages
+        let partial = serde_json::to_string(cut).unwrap();
+        let body = format!(
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"edit\",\"input\":{{}}}}}}\n\ndata: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{partial}}}}}\n\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":3}}}}\n\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        );
+        let (addr, _cap) = serve_sse_owned(body).await;
+        let events = collect(
+            &AnthropicMessages::new(),
+            request(dialect_for("anthropic_messages", addr, ""), ""),
+        )
+        .await;
+        let call = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Call(c) => Some(c.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{cut}: {events:?}"));
+        assert_eq!(call.arguments, want, "anthropic: {cut}");
+
+        // responses
+        let body = format!(
+            "data: {{\"type\":\"response.output_item.added\",\"item\":{{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_9\",\"name\":\"edit\",\"arguments\":\"\"}}}}\n\ndata: {{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":{args}}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n"
+        );
+        let (addr, _cap) = serve_sse_owned(body).await;
+        let events = collect(
+            &OpenaiResponses::new(),
+            request(dialect_for("openai_responses", addr, ""), ""),
+        )
+        .await;
+        let call = events
+            .iter()
+            .find_map(|e| match e {
+                StreamEvent::Call(c) => Some(c.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{cut}: {events:?}"));
+        assert_eq!(call.arguments, want, "responses: {cut}");
+    }
+}
+
+// ── runtime catalog refresh round-trip ─────────────────────────────────
+
+/// models.dev JSON → catalog document → `<data>/catalog.json` → loaded
+/// and merged ahead of the embedded rows, behind user overlays, never
+/// over curated selectors.
+#[test]
+fn models_dev_refresh_roundtrips_through_the_runtime_catalog() {
+    use ka_dialect::dialects::{
+        Cache, Catalog, ToolDialect, convert_models_dev_json_at, load_runtime_catalog,
+        store_runtime_catalog,
+    };
+    let root =
+        std::env::temp_dir().join(format!("ka-wires-runtime-catalog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let raw = serde_json::json!({
+        "deepseek": { "id": "deepseek", "api": "https://api.deepseek.com", "env": ["DEEPSEEK_API_KEY"],
+            "models": {
+                "deepseek-v4-pro": { "id": "deepseek-v4-pro", "tool_call": true, "reasoning": true,
+                    "reasoning_options": [{"type": "effort", "values": ["low", "max"]}],
+                    "modalities": {"input": ["text"]}, "limit": {"context": 1048576, "output": 393216},
+                    "cost": {"input": 0.66, "output": 1.98, "cache_read": 0.022} },
+                "deepseek-flash": { "id": "deepseek-flash", "tool_call": true }
+            } },
+        "openrouter": { "id": "openrouter", "api": "https://openrouter.ai/api/v1", "env": ["OPENROUTER_API_KEY"],
+            "models": {
+                "anthropic/claude-sonnet-4.6": { "id": "anthropic/claude-sonnet-4.6", "tool_call": true,
+                    "reasoning": true, "modalities": {"input": ["text", "image"]},
+                    "cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75} }
+            } }
+    });
+    let doc = convert_models_dev_json_at(&raw, "2026.12.16").unwrap();
+    store_runtime_catalog(&root, &doc).unwrap();
+    assert!(root.join("catalog.json").exists());
+    let runtime = load_runtime_catalog(&root);
+    assert!(runtime.is_some(), "the stored refresh loads");
+    let overlay = "[dialects.\"deepseek/deepseek-v4-pro\"]\ncontext = 1\n";
+    let merged = Catalog::merged_embedded_with_runtime(runtime.as_ref(), [overlay]).unwrap();
+    // ahead of the embedded rows: refreshed models exist, fully typed
+    let pro = merged
+        .get("deepseek/deepseek-v4-pro")
+        .expect("refreshed row merged");
+    assert_eq!(pro.context, 1, "the user overlay still wins");
+    assert_eq!(pro.cache, Cache::Key);
+    assert_eq!(pro.max_output, 393_216);
+    assert_eq!(pro.price.cache_read_per_mtok, Some(0.022));
+    let claude = merged
+        .get("openrouter/anthropic/claude-sonnet-4.6")
+        .unwrap();
+    assert_eq!(claude.cache, Cache::Control);
+    assert_eq!(claude.price.cache_write_rate(Cache::Control), 3.75);
+    assert_eq!(claude.flags.tool_dialect, ToolDialect::ClaudeEdit);
+    // curated selectors are never refreshed over
+    let flash = merged.get("deepseek/deepseek-flash").unwrap();
+    assert_eq!(flash.price.input_per_mtok, 0.30);
+    // a stale document is ignored: the embedded catalog stands alone
+    store_runtime_catalog(
+        &root,
+        &serde_json::json!({ "version": "0.0.1", "dialects": {} }),
+    )
+    .unwrap();
+    assert!(load_runtime_catalog(&root).is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+// ── tiered cache pricing ───────────────────────────────────────────────
+
+/// Every wire reports cache reads and writes as their own usage buckets
+/// (input stays cache-exclusive), and a row's tiers default from its
+/// cache mode — so a cache read bills at 0.1× input, never 1.0×.
+#[tokio::test]
+async fn usage_buckets_and_price_tiers_feed_tiered_cache_pricing() {
+    use ka_dialect::dialects::{Cache, Price};
+    let (addr, _cap) = serve_sse(ANTHROPIC_BASIC).await;
+    let events = collect(
+        &AnthropicMessages::new(),
+        request(dialect_for("anthropic_messages", addr, ""), ""),
+    )
+    .await;
+    let StreamEvent::Finished {
+        usage: anthropic, ..
+    } = events.last().unwrap()
+    else {
+        panic!("{events:?}")
+    };
+    // 25 uncached, 10 read, 5 written: three buckets, never one sum
+    assert_eq!(
+        (anthropic.input, anthropic.cache_read, anthropic.cache_write),
+        (25, 10, 5)
+    );
+    let (addr, _cap) = serve_sse(OPENAI_BASIC).await;
+    let events = collect(
+        &OpenaiChat::new(),
+        request(dialect_for("openai_chat", addr, ""), ""),
+    )
+    .await;
+    let StreamEvent::Finished { usage: chat, .. } = events.last().unwrap() else {
+        panic!("{events:?}")
+    };
+    assert_eq!(
+        (chat.input, chat.cache_read),
+        (8, 4),
+        "cached tokens leave the input bucket"
+    );
+    let (addr, _cap) = serve_sse(RESPONSES_BASIC).await;
+    let events = collect(
+        &OpenaiResponses::new(),
+        request(dialect_for("openai_responses", addr, ""), ""),
+    )
+    .await;
+    let StreamEvent::Finished {
+        usage: responses, ..
+    } = events.last().unwrap()
+    else {
+        panic!("{events:?}")
+    };
+    assert_eq!((responses.input, responses.cache_read), (8, 4));
+
+    // tier defaults: Anthropic's 0.1× read / 1.25× write, key caching's
+    // 0.1× read / 1.0× write; a published tier always wins
+    let base = Price {
+        input_per_mtok: 2.0,
+        output_per_mtok: 10.0,
+        ..Price::default()
+    };
+    assert!((base.cache_read_rate() - 0.2).abs() < 1e-12);
+    assert!((base.cache_write_rate(Cache::Control) - 2.5).abs() < 1e-12);
+    assert!((base.cache_write_rate(Cache::Key) - 2.0).abs() < 1e-12);
+    let sonnet = Catalog::embedded()
+        .get("anthropic/claude-sonnet-5")
+        .unwrap()
+        .price;
+    assert_eq!(sonnet.cache_read_per_mtok, Some(0.2));
+    assert_eq!(sonnet.cache_read_rate(), 0.2);
+    assert_eq!(sonnet.cache_write_rate(Cache::Control), 2.5);
 }
 
 /// Structured output: an unnormalizable schema ($ref) rides with

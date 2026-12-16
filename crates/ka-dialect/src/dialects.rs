@@ -99,6 +99,277 @@ pub async fn fetch_models_dev() -> Result<serde_json::Value, String> {
         .map_err(|e| format!("models.dev response is not JSON: {e}"))
 }
 
+/// Providers whose rows a catalog refresh keeps: the one allowlist for
+/// the runtime catalog ([`convert_models_dev_json`]) and the embedded
+/// `models-dev.toml` (`cargo xtask models-sync` renders this converter's
+/// output). Marketplaces with hundreds of models drown the picker;
+/// everything else stays reachable through custom selectors.
+const REFRESH_FIRST_PARTY: &[&str] = &[
+    "deepseek",
+    "zai",
+    "zhipuai",
+    "alibaba",
+    "meta",
+    "minimax",
+    "modelscope",
+    "opencode-go",
+];
+/// Routers kept by a refresh (reasoning models only — the ones an agent
+/// harness wants).
+const REFRESH_ROUTERS: &[&str] = &["openrouter", "huggingface", "nvidia"];
+
+/// Vendors that want a reasoning model's chain of thought back on the
+/// assistant message inside a tool-use turn (DeepSeek answers 400
+/// without it); their rows carry `flags.replay_reasoning`.
+const REFRESH_REPLAY_VENDORS: &[&str] = &["deepseek", "moonshot", "qwen"];
+
+/// Convert raw `models.dev/api.json` (providers → models) into the
+/// runtime catalog document [`load_runtime_catalog`] accepts — the one
+/// conversion step `ka models --update` runs before
+/// [`store_runtime_catalog`], and the row source `cargo xtask
+/// models-sync` renders into the embedded `models-dev.toml`. The
+/// document carries a date-stamped `version` (UTC refresh day,
+/// `YYYY.M.D`; numeric component compare, so every refresh is newer than
+/// any embedded `0.x` build and a later day beats an earlier one) and
+/// one row per tool-capable model on a static endpoint for the refresh
+/// vendors ([`REFRESH_FIRST_PARTY`], [`REFRESH_ROUTERS`] and subscription
+/// plans). Selectors already curated in [`EMBEDDED`] are skipped:
+/// curated rows win for the same selector, so a refresh adds models
+/// instead of re-pricing hand-verified ones.
+pub fn convert_models_dev_json(root: &serde_json::Value) -> Result<serde_json::Value, String> {
+    convert_models_dev_json_at(root, &refresh_version())
+}
+
+/// [`convert_models_dev_json`] with an explicit catalog `version` (the
+/// testable core; the refresh day supplies it in production).
+pub fn convert_models_dev_json_at(
+    root: &serde_json::Value,
+    version: &str,
+) -> Result<serde_json::Value, String> {
+    let empty = serde_json::Map::new();
+    let Some(providers) = root.as_object() else {
+        return Err("models.dev: expected a provider object at the root".to_string());
+    };
+    // curated rows win for the same selector: a refresh never re-prices them
+    let curated: std::collections::BTreeSet<String> = Catalog::parse(EMBEDDED)
+        .map(|c| c.dialects.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut dialects = serde_json::Map::new();
+    let mut pids: Vec<&String> = providers.keys().collect();
+    pids.sort();
+    for pid in pids {
+        let p = providers[pid].as_object().unwrap_or(&empty);
+        let api = p.get("api").and_then(|v| v.as_str()).unwrap_or("");
+        let env = p
+            .get("env")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        // needs dynamic config (vertex etc.) or is keyless: no static row
+        if api.is_empty() || env.is_empty() {
+            continue;
+        }
+        let is_plan = pid.contains("plan");
+        let is_router = REFRESH_ROUTERS.contains(&pid.as_str());
+        if !is_plan && !is_router && !REFRESH_FIRST_PARTY.contains(&pid.as_str()) {
+            continue;
+        }
+        let Some(models) = p.get("models").and_then(|m| m.as_object()) else {
+            continue;
+        };
+        let mut mids: Vec<&String> = models.keys().collect();
+        mids.sort();
+        for mid in mids {
+            let m = models[mid].as_object().unwrap_or(&empty);
+            let tool_call = m
+                .get("tool_call")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let reasoning = m
+                .get("reasoning")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !tool_call || (is_router && !reasoning) {
+                continue;
+            }
+            let selector = format!("{pid}/{mid}");
+            if curated.contains(&selector) {
+                continue;
+            }
+            dialects.insert(selector, catalog_row(p, m, api, env, pid));
+        }
+    }
+    if dialects.is_empty() {
+        return Err("models.dev: no tool-capable models on a static endpoint".to_string());
+    }
+    Ok(serde_json::json!({ "version": version, "dialects": dialects }))
+}
+
+/// One models.dev model as a catalog row — the runtime-catalog schema,
+/// field for field what a `[dialects."vendor/model"]` TOML table carries.
+fn catalog_row(
+    provider: &serde_json::Map<String, serde_json::Value>,
+    model: &serde_json::Map<String, serde_json::Value>,
+    api: &str,
+    env: &str,
+    pid: &str,
+) -> serde_json::Value {
+    let empty = serde_json::Map::new();
+    let mid = model.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let anthropic_wire = api.contains("/anthropic");
+    let anthropic_model = anthropic_wire || mid.starts_with("anthropic/");
+    let vendor = mid.split('/').next().unwrap_or(mid);
+    let limit = model
+        .get("limit")
+        .and_then(|v| v.as_object())
+        .unwrap_or(&empty);
+    let clamp = |v: Option<u64>| v.unwrap_or(0).min(u32::MAX as u64);
+    let mut row = serde_json::json!({
+        "wire": if anthropic_wire { "anthropic_messages" } else { "openai_chat" },
+        "base_url": api,
+        "api_key_env": env,
+        "context": clamp(limit.get("context").and_then(|v| v.as_u64())),
+    });
+    if let Some(doc) = provider.get("doc").and_then(|v| v.as_str()) {
+        row["doc_url"] = serde_json::json!(doc);
+    }
+    let max_output = clamp(limit.get("output").and_then(|v| v.as_u64()));
+    if max_output > 0 {
+        row["max_output"] = serde_json::json!(max_output);
+    }
+    // vision: the `input` claim is load-bearing (every wire hard-errors on
+    // image-bearing turns without it), so only a published image modality
+    // ever sets it
+    let vision = model
+        .get("modalities")
+        .and_then(|v| v.get("input"))
+        .and_then(|v| v.as_array())
+        .is_some_and(|mods| mods.iter().any(|m| m == "image"));
+    row["input"] = if vision {
+        serde_json::json!(["text", "image"])
+    } else {
+        serde_json::json!(["text"])
+    };
+    let cost = model
+        .get("cost")
+        .and_then(|v| v.as_object())
+        .unwrap_or(&empty);
+    let cost_of = |key: &str| {
+        cost.get(key)
+            .and_then(|v| v.as_f64())
+            .filter(|c| c.is_finite() && *c > 0.0)
+    };
+    // Anthropic models take explicit `cache_control` breakpoints; every
+    // other provider publishing a cache-read rate caches implicitly
+    row["cache"] = if anthropic_model {
+        serde_json::json!("control")
+    } else if cost_of("cache_read").is_some() {
+        serde_json::json!("key")
+    } else {
+        serde_json::json!("off")
+    };
+    // reasoning levels ka can select: the vendor's `effort` option minus
+    // `none` (ka's own "off" simply omits the field)
+    let efforts: Vec<&str> = model
+        .get("reasoning_options")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|o| o.get("type").and_then(|t| t.as_str()) == Some("effort"))
+        .filter_map(|o| o.get("values").and_then(|v| v.as_array()))
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .filter(|e| *e != "none")
+        .collect();
+    if !efforts.is_empty() {
+        row["efforts"] = serde_json::json!(efforts);
+    }
+    let pin = cost.get("input").and_then(|v| v.as_f64());
+    let pout = cost.get("output").and_then(|v| v.as_f64());
+    // subscription plans publish 0/0 token costs — not per-token pricing
+    let priced =
+        pin.is_some() && pout.is_some() && (pin.unwrap_or(0.0) > 0.0 || pout.unwrap_or(0.0) > 0.0);
+    row["priced"] = serde_json::json!(priced);
+    if priced {
+        let mut price = serde_json::json!({
+            "input_per_mtok": pin.unwrap_or(0.0),
+            "output_per_mtok": pout.unwrap_or(0.0),
+        });
+        for key in ["cache_read", "cache_write"] {
+            if let Some(c) = cost_of(key) {
+                price[format!("{key}_per_mtok")] = serde_json::json!(c);
+            }
+        }
+        row["price"] = price;
+    }
+    let mut flags = serde_json::Map::new();
+    let reasoning_field = if anthropic_wire {
+        Some("thinking")
+    } else if pid == "openrouter" {
+        Some("reasoning")
+    } else if efforts.is_empty() {
+        None
+    } else {
+        Some("reasoning_effort")
+    };
+    if let Some(field) = reasoning_field {
+        flags.insert("reasoning_field".into(), serde_json::json!(field));
+    }
+    let reasoning = model
+        .get("reasoning")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if anthropic_wire
+        || (reasoning
+            && (pid == "openrouter"
+                || vendor == "moonshotai"
+                || REFRESH_REPLAY_VENDORS.contains(&pid)))
+    {
+        flags.insert("replay_reasoning".into(), serde_json::json!(true));
+    }
+    // Claude models (first-party or behind a router) take the Claude edit
+    // schema; OpenAI's GPT-5 family behind a router the Codex patch one
+    if anthropic_model {
+        flags.insert("tool_dialect".into(), serde_json::json!("claude_edit"));
+    } else if pid == "openrouter" && vendor == "openai" && mid.contains("gpt-5") {
+        flags.insert("tool_dialect".into(), serde_json::json!("codex_patch"));
+    }
+    // rows only exist for `tool_call` models; a flags table defaults
+    // `structured` to true, so an explicit vendor "no" has to ride along
+    if model.get("structured_output").and_then(|v| v.as_bool()) == Some(false) {
+        flags.insert("structured".into(), serde_json::json!(false));
+    }
+    flags.insert("tools".into(), serde_json::json!(true));
+    row["flags"] = serde_json::Value::Object(flags);
+    row
+}
+
+/// The refresh-day catalog version: UTC `YYYY.M.D`.
+fn refresh_version() -> String {
+    let days = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y}.{m}.{d}")
+}
+
+/// Proleptic Gregorian civil date of a day count since 1970-01-01
+/// (Howard Hinnant's `civil_from_days`; no chrono in the graph).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
 /// Which wire protocol a model speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -155,6 +426,36 @@ pub struct Price {
     /// USD per million output tokens.
     #[serde(default)]
     pub output_per_mtok: f64,
+    /// USD per million prompt-cache READ tokens. `None` falls back to a
+    /// tenth of the input rate (the Anthropic and OpenAI cache-hit floor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_mtok: Option<f64>,
+    /// USD per million prompt-cache WRITE tokens. `None` falls back to
+    /// the write premium of the dialect's cache mode: 1.25× input on
+    /// `cache = "control"` (Anthropic's 5-minute write), 1.0× (no
+    /// surcharge) everywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_per_mtok: Option<f64>,
+}
+
+impl Price {
+    /// USD per million prompt-cache read tokens: the row's own tier when
+    /// it publishes one, else a tenth of the input rate.
+    pub fn cache_read_rate(&self) -> f64 {
+        self.cache_read_per_mtok
+            .unwrap_or(self.input_per_mtok * 0.10)
+    }
+
+    /// USD per million prompt-cache write tokens for a dialect caching
+    /// in `cache` mode: the row's own tier when it publishes one, else
+    /// 1.25× input for explicit `cache_control` breakpoints (Anthropic)
+    /// and 1.0× for key/implicit caching.
+    pub fn cache_write_rate(&self, cache: Cache) -> f64 {
+        self.cache_write_per_mtok.unwrap_or(match cache {
+            Cache::Control => self.input_per_mtok * 1.25,
+            _ => self.input_per_mtok,
+        })
+    }
 }
 
 /// Preferred tool-call schema dialect for the `edit` hand.
@@ -208,6 +509,13 @@ pub struct Flags {
     /// Opt-in constrained tool decoding (`"strict": true` on wires that support it).
     #[serde(default)]
     pub strict_tools: bool,
+    /// Anthropic adaptive thinking (`anthropic_messages` wire): the
+    /// request sends `thinking: {type: "adaptive", display:
+    /// "summarized"}` and steers depth with `output_config.effort`.
+    /// `false` keeps the manual budget (`effort_budgets` →
+    /// `budget_tokens`), which Claude 4.7+ models reject with a 400.
+    #[serde(default)]
+    pub adaptive_thinking: bool,
 }
 
 /// One model's wire profile.
@@ -259,6 +567,17 @@ pub struct Dialect {
     /// First-byte timeout in ms (0 = unbounded, for local prefill).
     #[serde(default = "default_first_byte_timeout_ms")]
     pub first_byte_timeout_ms: u64,
+    /// Longest gap allowed between stream chunks once the first arrived
+    /// (ms; 0 = unbounded). A stalled provider fails retryably instead
+    /// of hanging the turn.
+    #[serde(default = "default_stream_idle_timeout_ms")]
+    pub stream_idle_timeout_ms: u64,
+    /// Prompt-cache entry lifetime hint, passed through as the vendor's
+    /// TTL knob: `"1h"` → Anthropic `cache_control.ttl` (+ the
+    /// extended-TTL beta header), `"24h"` → OpenAI
+    /// `prompt_cache_retention`. `None` = the vendor default (5m / 24h).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<String>,
     /// Effort → thinking budget (tokens), for wires that take budgets.
     #[serde(default)]
     pub effort_budgets: BTreeMap<String, u32>,
@@ -287,6 +606,9 @@ fn default_ratio() -> f32 {
 fn default_first_byte_timeout_ms() -> u64 {
     120_000
 }
+fn default_stream_idle_timeout_ms() -> u64 {
+    300_000
+}
 
 /// The full catalog: model id (`vendor/model`) → dialect.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -300,7 +622,7 @@ pub struct Catalog {
 /// the curated `dialects.toml`, packed into one deflated blob that is
 /// inflated once per process. Layout, all little-endian: a 24-byte header
 /// of six u32 counts (rows, strings, pool bytes, effort ids, input mods,
-/// budgets), then the rows (64 bytes each), the string pool, one u32
+/// budgets), then the rows (96 bytes each), the string pool, one u32
 /// end-offset per string (the pool starts at 0), the effort ids (u16), the
 /// input mods (u8) and the effort budgets (u16 string id + u32).
 mod embedded_data {
@@ -310,7 +632,7 @@ mod embedded_data {
     /// String-pool id of an absent optional string.
     pub const NONE_STR: u16 = u16::MAX;
 
-    const ROW_BYTES: usize = 64;
+    const ROW_BYTES: usize = 96;
 
     static PACKED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embedded_catalog.deflate"));
     // `build.rs` proves the embedded stream round-trips, so inflating
@@ -390,6 +712,7 @@ mod embedded_data {
         pub wire_model: u16,
         pub reasoning_field: u16,
         pub max_tokens_field: u16,
+        pub cache_ttl: u16,
         pub efforts_start: u16,
         pub efforts_len: u8,
         pub input_start: u16,
@@ -398,7 +721,7 @@ mod embedded_data {
         pub budgets_len: u8,
         /// wire, cache, discovery, priced, replay_reasoning, structured,
         /// tools, server_search, tool_dialect and strict_tools, packed
-        /// two bits each
+        /// two bits or one; bit 14 is adaptive_thinking
         pub bits: u16,
         pub context: u32,
         pub max_output: u32,
@@ -406,6 +729,10 @@ mod embedded_data {
         pub first_byte_timeout_ms: u64,
         pub input_mtok_bits: u64,
         pub output_mtok_bits: u64,
+        /// `f64::NAN` bits stand for an unset optional price tier
+        pub cache_read_mtok_bits: u64,
+        pub cache_write_mtok_bits: u64,
+        pub stream_idle_timeout_ms: u64,
     }
 
     pub fn row_count() -> usize {
@@ -425,19 +752,23 @@ mod embedded_data {
             wire_model: u16_at(blob, at + 10),
             reasoning_field: u16_at(blob, at + 12),
             max_tokens_field: u16_at(blob, at + 14),
-            efforts_start: u16_at(blob, at + 16),
-            input_start: u16_at(blob, at + 18),
-            budgets_start: u16_at(blob, at + 20),
-            efforts_len: u8_at(blob, at + 22),
-            input_len: u8_at(blob, at + 23),
-            budgets_len: u8_at(blob, at + 24),
-            bits: u16_at(blob, at + 26),
-            context: u32_at(blob, at + 28),
-            max_output: u32_at(blob, at + 32),
-            ratio_bits: u32_at(blob, at + 36),
-            first_byte_timeout_ms: u64_at(blob, at + 40),
-            input_mtok_bits: u64_at(blob, at + 48),
-            output_mtok_bits: u64_at(blob, at + 56),
+            cache_ttl: u16_at(blob, at + 16),
+            efforts_start: u16_at(blob, at + 18),
+            input_start: u16_at(blob, at + 20),
+            budgets_start: u16_at(blob, at + 22),
+            efforts_len: u8_at(blob, at + 24),
+            input_len: u8_at(blob, at + 25),
+            budgets_len: u8_at(blob, at + 26),
+            bits: u16_at(blob, at + 28),
+            context: u32_at(blob, at + 32),
+            max_output: u32_at(blob, at + 36),
+            ratio_bits: u32_at(blob, at + 40),
+            first_byte_timeout_ms: u64_at(blob, at + 48),
+            input_mtok_bits: u64_at(blob, at + 56),
+            output_mtok_bits: u64_at(blob, at + 64),
+            cache_read_mtok_bits: u64_at(blob, at + 72),
+            cache_write_mtok_bits: u64_at(blob, at + 80),
+            stream_idle_timeout_ms: u64_at(blob, at + 88),
         }
     }
 
@@ -508,6 +839,7 @@ mod embedded_data {
                 _ => super::ToolDialect::Native,
             };
             let strict_tools = (row.bits & (1 << 13)) != 0;
+            let adaptive_thinking = (row.bits & (1 << 14)) != 0;
 
             let es = row.efforts_start as usize;
             let efforts: Vec<String> = (0..row.efforts_len as usize)
@@ -547,9 +879,13 @@ mod embedded_data {
                     ratio: f32::from_bits(row.ratio_bits),
                     first_byte_timeout_ms: row.first_byte_timeout_ms,
                     effort_budgets,
+                    stream_idle_timeout_ms: row.stream_idle_timeout_ms,
+                    cache_ttl: opt_str_at(row.cache_ttl),
                     price: super::Price {
                         input_per_mtok: f64::from_bits(row.input_mtok_bits),
                         output_per_mtok: f64::from_bits(row.output_mtok_bits),
+                        cache_read_per_mtok: opt_price_tier(row.cache_read_mtok_bits),
+                        cache_write_per_mtok: opt_price_tier(row.cache_write_mtok_bits),
                     },
                     priced,
                     flags: super::Flags {
@@ -561,11 +897,18 @@ mod embedded_data {
                         server_search,
                         tool_dialect,
                         strict_tools,
+                        adaptive_thinking,
                     },
                 },
             );
         }
         super::Catalog { dialects }
+    }
+
+    /// An optional price tier from its packed bits (`NAN` = unset).
+    fn opt_price_tier(bits: u64) -> Option<f64> {
+        let v = f64::from_bits(bits);
+        (!v.is_nan()).then_some(v)
     }
 }
 
@@ -967,6 +1310,280 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    // ── WP-05 · models.dev converter (runtime catalog + models-sync) ──
+
+    /// A slice of models.dev `api.json` exercising every branch of the
+    /// converter: static and dynamic providers, plans, routers, curated
+    /// selectors, non-tool models, every flag and price tier.
+    fn models_dev_fixture() -> serde_json::Value {
+        serde_json::json!({
+            "anthropic": { "id": "anthropic", "api": null, "env": ["ANTHROPIC_API_KEY"],
+                "models": { "claude-sonnet-5": { "id": "claude-sonnet-5", "tool_call": true } } },
+            "deepseek": { "id": "deepseek", "api": "https://api.deepseek.com",
+                "env": ["DEEPSEEK_API_KEY"], "doc": "https://api-docs.deepseek.com/quick_start/pricing",
+                "models": {
+                    "deepseek-v4-pro": { "id": "deepseek-v4-pro", "tool_call": true, "reasoning": true,
+                        "structured_output": true,
+                        "reasoning_options": [{"type": "toggle"}, {"type": "effort", "values": ["low", "high", "max"]}],
+                        "modalities": {"input": ["text"]},
+                        "limit": {"context": 1048576, "output": 393216},
+                        "cost": {"input": 0.66, "output": 1.98, "cache_read": 0.022, "cache_write": 0} },
+                    "deepseek-chat": { "id": "deepseek-chat", "tool_call": false },
+                    "deepseek-flash": { "id": "deepseek-flash", "tool_call": true,
+                        "modalities": {"input": ["text", "image"]} }
+                } },
+            "openrouter": { "id": "openrouter", "api": "https://openrouter.ai/api/v1",
+                "env": ["OPENROUTER_API_KEY"],
+                "models": {
+                    "anthropic/claude-sonnet-4.6": { "id": "anthropic/claude-sonnet-4.6", "tool_call": true,
+                        "reasoning": true,
+                        "reasoning_options": [{"type": "effort", "values": ["none", "low", "max"]}],
+                        "modalities": {"input": ["text", "image", "pdf"]},
+                        "cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75} },
+                    "openai/gpt-5.2": { "id": "openai/gpt-5.2", "tool_call": true, "reasoning": true,
+                        "reasoning_options": [{"type": "effort", "values": ["none", "low", "xhigh"]}],
+                        "structured_output": false,
+                        "cost": {"input": 1.75, "output": 14, "cache_read": 0.175} },
+                    "plain/model": { "id": "plain/model", "tool_call": true, "reasoning": false }
+                } },
+            "acme": { "id": "acme", "api": "https://acme.example/v1", "env": ["ACME_API_KEY"],
+                "models": { "m": { "id": "m", "tool_call": true } } },
+            "acme-plan": { "id": "acme-plan", "api": "https://acme.example/plan/v1", "env": ["ACME_API_KEY"],
+                "models": { "m": { "id": "m", "tool_call": true, "cost": {"input": 0, "output": 0} } } },
+            "vertex": { "id": "vertex", "api": null, "env": [], "models": {} }
+        })
+    }
+
+    #[test]
+    fn models_dev_conversion_selects_refresh_rows_and_skips_the_rest() {
+        let doc = convert_models_dev_json_at(&models_dev_fixture(), "2026.12.16").unwrap();
+        assert_eq!(doc["version"], "2026.12.16");
+        let rows = doc["dialects"].as_object().unwrap();
+        let mut selectors: Vec<&str> = rows.keys().map(String::as_str).collect();
+        selectors.sort();
+        assert_eq!(
+            selectors,
+            [
+                "acme-plan/m",
+                "deepseek/deepseek-v4-pro",
+                "openrouter/anthropic/claude-sonnet-4.6",
+                "openrouter/openai/gpt-5.2",
+            ],
+            "kept: static first-party endpoints, plans, router reasoning models"
+        );
+        // dropped: a vendor without a static endpoint (anthropic), a model
+        // without tool calling, a curated selector, a router's non-reasoning
+        // model, and a vendor outside the refresh allowlist
+        for absent in [
+            "anthropic/claude-sonnet-5",
+            "deepseek/deepseek-chat",
+            "deepseek/deepseek-flash",
+            "openrouter/plain/model",
+            "acme/m",
+        ] {
+            assert!(rows.get(absent).is_none(), "{absent} must not be emitted");
+        }
+    }
+
+    #[test]
+    fn models_dev_conversion_emits_the_full_catalog_row() {
+        let doc = convert_models_dev_json_at(&models_dev_fixture(), "2026.12.16").unwrap();
+        let pro = &doc["dialects"]["deepseek/deepseek-v4-pro"];
+        assert_eq!(
+            pro,
+            &serde_json::json!({
+                "wire": "openai_chat",
+                "base_url": "https://api.deepseek.com",
+                "api_key_env": "DEEPSEEK_API_KEY",
+                "doc_url": "https://api-docs.deepseek.com/quick_start/pricing",
+                "context": 1048576,
+                "max_output": 393216,
+                "input": ["text"],
+                "cache": "key",
+                "efforts": ["low", "high", "max"],
+                "priced": true,
+                "price": {
+                    "input_per_mtok": 0.66,
+                    "output_per_mtok": 1.98,
+                    "cache_read_per_mtok": 0.022
+                },
+                "flags": {
+                    "reasoning_field": "reasoning_effort",
+                    "replay_reasoning": true,
+                    "tools": true
+                }
+            })
+        );
+        // an Anthropic model behind a router: explicit breakpoints, the
+        // Claude tool schema, OpenRouter's reasoning object, every tier
+        let claude = &doc["dialects"]["openrouter/anthropic/claude-sonnet-4.6"];
+        assert_eq!(claude["wire"], "openai_chat");
+        assert_eq!(claude["cache"], "control");
+        assert_eq!(claude["input"], serde_json::json!(["text", "image"]));
+        assert_eq!(claude["efforts"], serde_json::json!(["low", "max"]));
+        assert_eq!(
+            claude["price"],
+            serde_json::json!({
+                "input_per_mtok": 3.0,
+                "output_per_mtok": 15.0,
+                "cache_read_per_mtok": 0.3,
+                "cache_write_per_mtok": 3.75
+            })
+        );
+        assert_eq!(
+            claude["flags"],
+            serde_json::json!({
+                "reasoning_field": "reasoning",
+                "replay_reasoning": true,
+                "tool_dialect": "claude_edit",
+                "tools": true
+            })
+        );
+        // an OpenAI reasoning model behind a router: codex patch schema,
+        // an explicit vendor "no" for structured output rides along
+        let gpt = &doc["dialects"]["openrouter/openai/gpt-5.2"];
+        assert_eq!(gpt["flags"]["tool_dialect"], "codex_patch");
+        assert_eq!(gpt["flags"]["structured"], false);
+        assert_eq!(gpt["efforts"], serde_json::json!(["low", "xhigh"]));
+        assert_eq!(gpt["input"], serde_json::json!(["text"]));
+        // a subscription plan publishes 0/0: unpriced, no price table
+        let plan = &doc["dialects"]["acme-plan/m"];
+        assert_eq!(plan["priced"], false);
+        assert!(plan.get("price").is_none());
+        assert_eq!(plan["cache"], "off");
+        assert_eq!(plan["flags"], serde_json::json!({ "tools": true }));
+        assert!(plan.get("max_output").is_none());
+    }
+
+    #[test]
+    fn models_dev_conversion_rejects_unusable_documents() {
+        assert!(convert_models_dev_json_at(&serde_json::json!([]), "1.0.0").is_err());
+        assert!(convert_models_dev_json_at(&serde_json::json!({}), "1.0.0").is_err());
+        let only_dynamic =
+            serde_json::json!({ "anthropic": { "api": null, "env": ["X"], "models": {} } });
+        assert!(convert_models_dev_json_at(&only_dynamic, "1.0.0").is_err());
+    }
+
+    #[test]
+    fn models_dev_document_roundtrips_through_the_runtime_catalog() {
+        // the shape `ka models --update` stores is the shape startup loads
+        let doc = convert_models_dev_json_at(&models_dev_fixture(), "2026.12.16").unwrap();
+        assert!(
+            catalog_version_is_newer("2026.12.16"),
+            "a date version beats every 0.x build"
+        );
+        let root = temp_data_root("models-dev");
+        store_runtime_catalog(&root, &doc).unwrap();
+        let runtime = load_runtime_catalog(&root);
+        assert!(runtime.is_some(), "converted document loads");
+        let merged = Catalog::merged_embedded_with_runtime(runtime.as_ref(), []).unwrap();
+        // a refreshed row lands typed, every field intact
+        let pro = merged
+            .get("deepseek/deepseek-v4-pro")
+            .expect("refreshed row merged");
+        assert_eq!(pro.wire, Wire::OpenaiChat);
+        assert_eq!(pro.context, 1_048_576);
+        assert_eq!(pro.max_output, 393_216);
+        assert_eq!(pro.cache, Cache::Key);
+        assert_eq!(
+            pro.efforts,
+            vec!["low".to_string(), "high".to_string(), "max".to_string()]
+        );
+        assert!(pro.priced);
+        assert_eq!(pro.price.input_per_mtok, 0.66);
+        assert_eq!(pro.price.cache_read_per_mtok, Some(0.022));
+        assert_eq!(pro.price.cache_write_per_mtok, None);
+        assert!(pro.flags.replay_reasoning);
+        assert_eq!(
+            pro.flags.reasoning_field.as_deref(),
+            Some("reasoning_effort")
+        );
+        assert!(pro.flags.tools);
+        assert!(pro.flags.structured, "a flags table defaults structured on");
+        let claude = merged
+            .get("openrouter/anthropic/claude-sonnet-4.6")
+            .unwrap();
+        assert_eq!(claude.flags.tool_dialect, ToolDialect::ClaudeEdit);
+        assert_eq!(claude.price.cache_write_rate(Cache::Control), 3.75);
+        // the curated row was never re-priced by the refresh
+        let flash = merged.get("deepseek/deepseek-flash").unwrap();
+        assert_eq!(flash.price.input_per_mtok, 0.30);
+        assert_eq!(flash.flags.tool_dialect, ToolDialect::ClaudeEdit);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refresh_version_is_the_utc_day() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(20_803), (2026, 12, 16));
+        // never behind the embedded build, and later days sort later
+        let today = refresh_version();
+        assert!(catalog_version_is_newer(&today), "{today}");
+    }
+
+    #[test]
+    fn price_tiers_default_from_the_cache_mode() {
+        let base = Price {
+            input_per_mtok: 2.0,
+            output_per_mtok: 10.0,
+            ..Price::default()
+        };
+        // Anthropic-style breakpoints: reads at a tenth, writes at 1.25×
+        assert_eq!(base.cache_read_rate(), 0.2);
+        assert_eq!(base.cache_write_rate(Cache::Control), 2.5);
+        // key / implicit caching carries no write surcharge
+        assert_eq!(base.cache_write_rate(Cache::Key), 2.0);
+        assert_eq!(base.cache_write_rate(Cache::Off), 2.0);
+        // a published tier always wins
+        let tiered = Price {
+            input_per_mtok: 2.0,
+            output_per_mtok: 10.0,
+            cache_read_per_mtok: Some(0.1),
+            cache_write_per_mtok: Some(4.0),
+        };
+        assert_eq!(tiered.cache_read_rate(), 0.1);
+        assert_eq!(tiered.cache_write_rate(Cache::Key), 4.0);
+        // optional tiers are absent from TOML round-trips unless set
+        let text = toml::to_string(&tiered).unwrap();
+        assert!(text.contains("cache_read_per_mtok = 0.1"));
+        assert!(!toml::to_string(&base).unwrap().contains("cache_"));
+        let parsed: Price = toml::from_str(
+            "input_per_mtok = 3.0\noutput_per_mtok = 15.0\ncache_read_per_mtok = 0.3\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.cache_read_per_mtok, Some(0.3));
+        assert_eq!(parsed.cache_write_per_mtok, None);
+    }
+
+    #[test]
+    fn dialect_row_accepts_the_new_knob_strictly() {
+        let d = Catalog::parse(concat!(
+            "[dialects.\"x/y\"]\nwire = \"anthropic_messages\"\n",
+            "cache = \"control\"\ncache_ttl = \"1h\"\nstream_idle_timeout_ms = 1500\n",
+            "[dialects.\"x/y\".flags]\nadaptive_thinking = true\nreplay_reasoning = true\n",
+            "[dialects.\"x/y\".price]\ninput_per_mtok = 1.0\noutput_per_mtok = 5.0\n",
+            "cache_read_per_mtok = 0.1\ncache_write_per_mtok = 1.25\n",
+        ))
+        .unwrap();
+        let d = d.get("x/y").unwrap();
+        assert_eq!(d.cache_ttl.as_deref(), Some("1h"));
+        assert_eq!(d.stream_idle_timeout_ms, 1_500);
+        assert!(d.flags.adaptive_thinking);
+        assert_eq!(d.price.cache_write_per_mtok, Some(1.25));
+        // defaults: the 300s idle bound, no TTL, manual thinking
+        let plain = Catalog::parse("[dialects.\"x/z\"]\nwire = \"openai_chat\"\n").unwrap();
+        let plain = plain.get("x/z").unwrap();
+        assert_eq!(plain.stream_idle_timeout_ms, 300_000);
+        assert_eq!(plain.cache_ttl, None);
+        assert!(!plain.flags.adaptive_thinking);
+        // a typo'd knob names itself
+        let err = Catalog::parse("[dialects.\"x/t\"]\nwire = \"openai_chat\"\ncache_tt = \"1h\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cache_tt"), "{err}");
+    }
+
     #[test]
     fn embedded_catalog_carries_the_claude_plan_rows() {
         let c = Catalog::embedded();
@@ -1062,10 +1679,17 @@ mod tests {
         );
         assert_eq!(k.api_key_env.as_deref(), Some("OPENCODE_API_KEY"));
         assert_eq!(k.context, 1_048_576);
-        assert_eq!(k.max_output, 131_072);
+        // the vendor raised the output limit to the full window (2026-12)
+        assert_eq!(k.max_output, 1_048_576);
         assert!(k.priced, "OpenCode Go publishes real per-token pricing");
         assert_eq!(k.price.input_per_mtok, 3.0);
         assert_eq!(k.price.output_per_mtok, 15.0);
+        // the enriched row carries every published tier and the cache mode
+        assert_eq!(k.cache, Cache::Key);
+        assert_eq!(k.price.cache_read_per_mtok, Some(0.3));
+        assert_eq!(k.price.cache_write_per_mtok, Some(3.0));
+        assert_eq!(k.input, vec![Modality::Text, Modality::Image]);
+        assert!(k.flags.tools);
         // free preview rows carry 0/0 costs — not per-token pricing
         let free = c
             .get("opencode-go/cat-jam-free")
@@ -1094,12 +1718,15 @@ mod tests {
         assert_eq!(d.base_url.as_deref(), Some("https://api.anthropic.com"));
         assert_eq!(d.api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
         assert_eq!(d.flags.reasoning_field.as_deref(), Some("thinking"));
-        assert_eq!(d.effort_budgets.get("high"), Some(&16_384));
+        // Sonnet 5 steers with effort levels: a token budget would 400
+        assert!(d.flags.adaptive_thinking);
+        assert!(d.effort_budgets.is_empty());
+        let haiku = c.get("anthropic/claude-haiku-4.5").unwrap();
+        assert!(!haiku.flags.adaptive_thinking);
+        assert_eq!(haiku.effort_budgets.get("high"), Some(&16_384));
         let o = c.get("openai/gpt-5.1").unwrap();
-        assert_eq!(
-            o.flags.max_tokens_field.as_deref(),
-            Some("max_completion_tokens")
-        );
+        assert_eq!(o.wire, Wire::OpenaiResponses);
+        assert_eq!(o.flags.tool_dialect, ToolDialect::CodexPatch);
         let q = c.get("ollama/qwen3-32b").unwrap();
         assert_eq!(q.first_byte_timeout_ms, 0);
         assert!(q.flags.replay_reasoning);
@@ -1276,16 +1903,252 @@ strict_tool = true
         let c = Catalog::embedded();
         for id in [
             "anthropic/claude-sonnet-5",
+            "anthropic/claude-opus-4.6",
+            "anthropic/claude-sonnet-4.6",
+            "anthropic/claude-haiku-4.5",
             "claude-plan/claude-sonnet-5",
             "claude-plan/claude-opus-4",
             "deepseek/deepseek-flash",
+            "deepseek/deepseek-v4",
         ] {
             let d = c.get(id).unwrap_or_else(|| panic!("missing {id}"));
             assert_eq!(d.flags.tool_dialect, ToolDialect::ClaudeEdit, "{id}");
             assert!(!d.flags.strict_tools, "{id}: strict_tools is opt-in");
         }
-        let oai = c.get("openai/gpt-5.1").unwrap();
-        assert_eq!(oai.flags.tool_dialect, ToolDialect::Native);
-        assert!(!oai.flags.strict_tools);
+        for id in ["openai/gpt-5.1", "openai/gpt-5.2", "openai/gpt-5.4"] {
+            let d = c.get(id).unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(d.flags.tool_dialect, ToolDialect::CodexPatch, "{id}");
+            assert!(!d.flags.strict_tools, "{id}");
+        }
+        let native = c.get("ollama/qwen3-32b").unwrap();
+        assert_eq!(native.flags.tool_dialect, ToolDialect::Native);
+    }
+
+    /// The late-2026 first-party rows: vendor-accurate wire, cache mode,
+    /// vision, effort levels, tool schema, reasoning replay and list
+    /// prices (with cache tiers) — the facts the wires key off.
+    #[test]
+    fn curated_late_2026_rows_carry_their_vendor_facts() {
+        let c = Catalog::embedded();
+        let claude =
+            |id: &str, wire_model: Option<&str>, input: f64, output: f64, read: f64, write: f64| {
+                let d = c.get(id).unwrap_or_else(|| panic!("{id} missing"));
+                assert_eq!(d.wire, Wire::AnthropicMessages, "{id}");
+                assert_eq!(d.wire_model.as_deref(), wire_model, "{id}");
+                assert_eq!(d.cache, Cache::Control, "{id}");
+                assert_eq!(d.input, vec![Modality::Text, Modality::Image], "{id}");
+                assert_eq!(d.flags.tool_dialect, ToolDialect::ClaudeEdit, "{id}");
+                assert!(d.flags.replay_reasoning, "{id}");
+                assert!(d.priced, "{id}");
+                assert_eq!(d.price.input_per_mtok, input, "{id}");
+                assert_eq!(d.price.output_per_mtok, output, "{id}");
+                assert_eq!(d.price.cache_read_per_mtok, Some(read), "{id}");
+                assert_eq!(d.price.cache_write_per_mtok, Some(write), "{id}");
+                d
+            };
+        // Claude 5 and 4.6: adaptive thinking, no token budget
+        let sonnet5 = claude("anthropic/claude-sonnet-5", None, 2.0, 10.0, 0.2, 2.5);
+        assert!(sonnet5.flags.adaptive_thinking);
+        assert_eq!(sonnet5.context, 1_000_000);
+        assert_eq!(sonnet5.efforts, vec!["low", "medium", "high", "max"]);
+        let opus = claude(
+            "anthropic/claude-opus-4.6",
+            Some("claude-opus-4-6"),
+            5.0,
+            25.0,
+            0.5,
+            6.25,
+        );
+        assert!(opus.flags.adaptive_thinking && opus.effort_budgets.is_empty());
+        assert_eq!(opus.context, 1_000_000);
+        assert_eq!(opus.max_output, 128_000);
+        let sonnet46 = claude(
+            "anthropic/claude-sonnet-4.6",
+            Some("claude-sonnet-4-6"),
+            3.0,
+            15.0,
+            0.3,
+            3.75,
+        );
+        assert!(sonnet46.flags.adaptive_thinking);
+        // Haiku 4.5 rejects adaptive thinking: the manual budget stays
+        let haiku = claude(
+            "anthropic/claude-haiku-4.5",
+            Some("claude-haiku-4-5"),
+            1.0,
+            5.0,
+            0.1,
+            1.25,
+        );
+        assert!(!haiku.flags.adaptive_thinking);
+        assert_eq!(haiku.context, 200_000);
+        assert_eq!(haiku.effort_budgets.get("medium"), Some(&8_192));
+        // the plan tier mirrors the first-party Sonnet 5 row
+        let plan = c.get("claude-plan/claude-sonnet-5").unwrap();
+        assert!(plan.flags.adaptive_thinking && plan.flags.replay_reasoning);
+        assert!(plan.effort_budgets.is_empty());
+        assert_eq!(plan.context, 1_000_000);
+
+        // OpenAI GPT-5 on the Responses API: implicit caching keyed per
+        // strand, the Codex patch schema, encrypted reasoning replay
+        for (id, context, input, output, read, efforts) in [
+            (
+                "openai/gpt-5.1",
+                400_000u32,
+                1.25,
+                10.0,
+                0.125,
+                vec!["low", "medium", "high"],
+            ),
+            (
+                "openai/gpt-5.2",
+                400_000,
+                1.75,
+                14.0,
+                0.175,
+                vec!["low", "medium", "high", "xhigh"],
+            ),
+            (
+                "openai/gpt-5.4",
+                1_050_000,
+                2.5,
+                15.0,
+                0.25,
+                vec!["low", "medium", "high", "xhigh"],
+            ),
+        ] {
+            let d = c.get(id).unwrap_or_else(|| panic!("{id} missing"));
+            assert_eq!(d.wire, Wire::OpenaiResponses, "{id}");
+            assert_eq!(
+                d.base_url.as_deref(),
+                Some("https://api.openai.com/v1"),
+                "{id}"
+            );
+            assert_eq!(d.cache, Cache::Key, "{id}");
+            assert_eq!(d.context, context, "{id}");
+            assert_eq!(d.max_output, 128_000, "{id}");
+            assert_eq!(d.input, vec![Modality::Text, Modality::Image], "{id}");
+            assert_eq!(
+                efforts.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
+                d.efforts,
+                "{id}"
+            );
+            assert_eq!(d.flags.tool_dialect, ToolDialect::CodexPatch, "{id}");
+            assert!(d.flags.replay_reasoning, "{id}");
+            assert!(d.priced, "{id}");
+            assert_eq!(d.price.input_per_mtok, input, "{id}");
+            assert_eq!(d.price.output_per_mtok, output, "{id}");
+            assert_eq!(d.price.cache_read_per_mtok, Some(read), "{id}");
+        }
+
+        // Google over the OpenAI-compatible bridge (WP-09 swaps the wire)
+        for (id, wire_model, input, output, read) in [
+            ("google/gemini-2.5-pro", None, 0.75, 3.75, 0.075),
+            ("google/gemini-2.5-flash", None, 0.3, 2.5, 0.03),
+            (
+                "google/gemini-3-pro",
+                Some("gemini-3.1-pro-preview"),
+                2.0,
+                12.0,
+                0.2,
+            ),
+        ] {
+            let d = c.get(id).unwrap_or_else(|| panic!("{id} missing"));
+            assert_eq!(d.wire, Wire::OpenaiChat, "{id}");
+            assert_eq!(d.wire_model.as_deref(), wire_model, "{id}");
+            assert_eq!(
+                d.base_url.as_deref(),
+                Some("https://generativelanguage.googleapis.com/v1beta/openai"),
+                "{id}"
+            );
+            assert_eq!(d.api_key_env.as_deref(), Some("GEMINI_API_KEY"), "{id}");
+            assert_eq!(d.cache, Cache::Key, "{id}");
+            assert_eq!(d.context, 1_048_576, "{id}");
+            assert_eq!(d.input, vec![Modality::Text, Modality::Image], "{id}");
+            assert_eq!(
+                d.flags.reasoning_field.as_deref(),
+                Some("reasoning_effort"),
+                "{id}"
+            );
+            assert!(d.priced, "{id}");
+            assert_eq!(d.price.input_per_mtok, input, "{id}");
+            assert_eq!(d.price.output_per_mtok, output, "{id}");
+            assert_eq!(d.price.cache_read_per_mtok, Some(read), "{id}");
+        }
+
+        // GLM-5.4 on all three tiers: always-on thinking replayed in tool
+        // loops; OpenRouter carries the level in its `reasoning` object
+        for (id, priced, endpoint, field) in [
+            (
+                "zai/glm-5.4",
+                true,
+                "https://api.z.ai/api/paas/v4",
+                "reasoning_effort",
+            ),
+            (
+                "zai-coding-plan/glm-5.4",
+                false,
+                "https://api.z.ai/api/coding/paas/v4",
+                "reasoning_effort",
+            ),
+            (
+                "openrouter/z-ai/glm-5.4",
+                true,
+                "https://openrouter.ai/api/v1",
+                "reasoning",
+            ),
+        ] {
+            let d = c.get(id).unwrap_or_else(|| panic!("{id} missing"));
+            assert_eq!(d.wire, Wire::OpenaiChat, "{id}");
+            assert_eq!(d.base_url.as_deref(), Some(endpoint), "{id}");
+            assert_eq!(d.cache, Cache::Key, "{id}");
+            assert!(d.context >= 1_000_000, "{id}: {}", d.context);
+            assert_eq!(d.efforts, vec!["low", "high", "max"], "{id}");
+            assert_eq!(d.input, vec![Modality::Text, Modality::Image], "{id}");
+            assert!(d.flags.replay_reasoning, "{id}");
+            assert_eq!(d.flags.reasoning_field.as_deref(), Some(field), "{id}");
+            assert_eq!(d.priced, priced, "{id}");
+        }
+        assert_eq!(
+            c.get("openrouter/z-ai/glm-5.3")
+                .unwrap()
+                .flags
+                .reasoning_field
+                .as_deref(),
+            Some("reasoning")
+        );
+
+        // DeepSeek: `reasoning_content` must ride back inside tool loops;
+        // V4 is served as deepseek-v4-pro at peak list price
+        let v4 = c.get("deepseek/deepseek-v4").unwrap();
+        assert_eq!(v4.wire_model.as_deref(), Some("deepseek-v4-pro"));
+        assert!(v4.flags.replay_reasoning);
+        assert_eq!(
+            v4.flags.reasoning_field.as_deref(),
+            Some("reasoning_effort")
+        );
+        assert_eq!(v4.price.input_per_mtok, 1.32);
+        assert_eq!(v4.price.cache_read_per_mtok, Some(0.044));
+        assert!(
+            c.get("deepseek/deepseek-flash")
+                .unwrap()
+                .flags
+                .replay_reasoning
+        );
+
+        // Kimi K2.5 and Qwen3 Coder: first-party endpoints, unpriced until
+        // the vendors' numbers are verified
+        for (id, vision, context) in [
+            ("moonshot/kimi-k2.5", true, 262_144u32),
+            ("qwen/qwen3-coder", false, 262_144),
+        ] {
+            let d = c.get(id).unwrap_or_else(|| panic!("{id} missing"));
+            assert_eq!(d.wire, Wire::OpenaiChat, "{id}");
+            assert_eq!(d.cache, Cache::Key, "{id}");
+            assert_eq!(d.context, context, "{id}");
+            assert_eq!(d.input.contains(&Modality::Image), vision, "{id}");
+            assert!(d.flags.replay_reasoning, "{id}");
+            assert!(!d.priced, "{id}");
+        }
     }
 }

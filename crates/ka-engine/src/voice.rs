@@ -118,23 +118,92 @@ pub(crate) const SHAKE_ARG_CAP: usize = 240;
 /// prompt (SES-03).
 const BRANCH_SIDE_CAP: usize = 1_200;
 
-/// Resolve the request token for one dialect (MODEL-01): `auth =
+/// The credentials one request goes out with: the key the wire sends and
+/// the rest of the key ring it fails over to on 401/429.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RequestKeys {
+    /// Primary key (`None` = keyless / unresolved).
+    pub primary: Option<String>,
+    /// Further keys, in failover order.
+    pub alternates: Vec<String>,
+}
+
+/// Resolve the request credentials for one dialect (MODEL-01): `auth =
 /// "passport"` rows consult the registered `TokenSource` for the
-/// selector's vendor (ka-passport; no env var ever serves these rows);
-/// every other row walks the standard env/dotenv/registry/keyring
-/// ladder over `api_key_env`.
-pub(crate) fn resolve_request_token(
-    dialect: &ka_dialect::Dialect,
-    model_id: &str,
-) -> Option<String> {
+/// selector's vendor (ka-passport; no env var ever serves these rows) and
+/// carry no ring; every other row walks the standard
+/// env/dotenv/registry/keyring ladder over `api_key_env`, where a
+/// comma-separated `*_API_KEY` / `*_API_KEYS` ring rotates round-robin
+/// per request (the first key becomes the primary) and the wire retries
+/// 401/429 on each remaining key.
+pub(crate) fn resolve_request_tokens(dialect: &ka_dialect::Dialect, model_id: &str) -> RequestKeys {
     if dialect.auth.as_deref() == Some("passport") {
         let vendor = model_id.split('/').next().unwrap_or(model_id);
-        return ka_dialect::auth::resolve_passport_token(vendor);
+        return RequestKeys {
+            primary: ka_dialect::auth::resolve_passport_token(vendor),
+            alternates: Vec::new(),
+        };
     }
-    dialect
+    let mut ring: Vec<String> = dialect
         .api_key_env
         .as_deref()
-        .and_then(ka_dialect::auth::resolve_token)
+        .map(ka_dialect::auth::resolve_token_ring)
+        .unwrap_or_default();
+    let primary = if ring.is_empty() {
+        None
+    } else {
+        Some(ring.remove(0))
+    };
+    RequestKeys {
+        primary,
+        alternates: ring,
+    }
+}
+
+/// The `prompt_cache_key` a request carries for a key-cached dialect:
+/// stable per strand (`ka-<strand id>`), so one conversation's requests
+/// route to one provider cache; `None` for dialects that cache by
+/// breakpoint (or not at all) and for voices without a strand.
+fn request_cache_key(session_id: Option<&str>, dialect: &ka_dialect::Dialect) -> Option<String> {
+    (dialect.cache == ka_dialect::dialects::Cache::Key)
+        .then(|| session_id.map(|sid| format!("ka-{sid}")))
+        .flatten()
+}
+
+/// The hashed halves of a request's cacheable prefix, for cache-break
+/// diagnostics: a change to either rewrites the provider's cached prefix
+/// on the next request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CachePrefix {
+    model: String,
+    system: String,
+    tools: String,
+}
+
+/// 16-hex-char SHA-256 prefix of `data` (the engine's own SHA-256).
+fn prefix_hash(data: &[u8]) -> String {
+    crate::mcp_oauth::sha256(data)
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The tool catalog as one byte string: names, descriptions and
+/// parameter schemas in offer order.
+fn tools_fingerprint(tools: &[ka_dialect::speaker::ToolSpec]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for t in tools {
+        out.extend_from_slice(t.name.as_bytes());
+        out.push(0);
+        out.extend_from_slice(t.description.as_bytes());
+        out.push(0);
+        if let Ok(parameters) = serde_json::to_vec(&t.parameters) {
+            out.extend_from_slice(&parameters);
+        }
+        out.push(0);
+    }
+    out
 }
 
 /// Human-readable byte size (`12.3 kB`, `1.2 MB`) for notes and hints.
@@ -590,6 +659,10 @@ pub struct Voice {
     cached_tokens: u64,
     /// Last active model's input price ($/1M tok) for cache-bust estimates.
     last_input_price_per_m: Option<f64>,
+    /// The stable prefix (system prompt + tool catalog) of the previous
+    /// request on a caching dialect, hashed — what the provider cache was
+    /// last written against. `None` until the first such request.
+    cache_prefix: Option<CachePrefix>,
     /// Ephemeral trailing workspace state (git branch / dirty files) appended
     /// on the wire ONLY when `snap.summary()` diverges from the frozen
     /// Turn-1 summary pinned in `system`, keeping `system` byte-identical
@@ -779,6 +852,7 @@ impl Voice {
             cached_through: None,
             cached_tokens: 0,
             last_input_price_per_m: None,
+            cache_prefix: None,
             ephemeral_turn_state: None,
             frozen_workspace_summary: None,
             code_ask_tx,
@@ -1152,6 +1226,7 @@ impl Voice {
             cached_through: None,
             cached_tokens: 0,
             last_input_price_per_m: None,
+            cache_prefix: None,
             ephemeral_turn_state: None,
             frozen_workspace_summary: None,
             code_ask_tx,
@@ -1367,6 +1442,67 @@ impl Voice {
     /// Set the fallback model chain ([fallback] models; engine bootstrap).
     pub fn set_fallbacks(&mut self, models: Vec<String>) {
         self.fallbacks = models;
+    }
+
+    /// Cache-break diagnostics for caching dialects: hash the request's
+    /// stable prefix (system prompt + tool catalog) and, when either half
+    /// changed since this voice's previous request on the same model,
+    /// record an `x.ka.cache_break` strand record naming the half (or
+    /// halves) and note it — the provider rewrites its cached prefix on
+    /// this request. A dialect without caching tracks nothing.
+    async fn note_cache_break(
+        &mut self,
+        model_id: &str,
+        system: &str,
+        tools: &[ka_dialect::speaker::ToolSpec],
+        dialect: &ka_dialect::Dialect,
+        events: &mpsc::Sender<Event>,
+    ) {
+        if dialect.cache == ka_dialect::dialects::Cache::Off {
+            self.cache_prefix = None;
+            return;
+        }
+        let prefix = CachePrefix {
+            model: model_id.to_string(),
+            system: prefix_hash(system.as_bytes()),
+            tools: prefix_hash(&tools_fingerprint(tools)),
+        };
+        let Some(previous) = self.cache_prefix.replace(prefix.clone()) else {
+            return; // first request on a caching dialect: the baseline
+        };
+        let changed: Vec<&str> = [
+            ("system", previous.system != prefix.system),
+            ("tools", previous.tools != prefix.tools),
+        ]
+        .into_iter()
+        .filter_map(|(half, moved)| moved.then_some(half))
+        .collect();
+        if changed.is_empty() || previous.model != prefix.model {
+            return; // same prefix, or a fresh baseline for another model
+        }
+        if let Some(wal) = self.intent_wal.clone() {
+            let _ = wal.lock().append(ka_strand::Record::Custom {
+                id: ka_strand::new_record_id(),
+                ns: ka_strand::CACHE_BREAK_NS.to_string(),
+                data: serde_json::json!({
+                    "model": prefix.model,
+                    "changed": changed,
+                    "from": { "system": previous.system, "tools": previous.tools },
+                    "to": { "system": prefix.system, "tools": prefix.tools },
+                    "ts_ms": now_ms(),
+                }),
+            });
+        }
+        events
+            .send(Event::Note {
+                message: format!(
+                    "prompt cache break: {} changed since the previous request — the provider \
+                     rewrites the cached prefix",
+                    changed.join(" + ")
+                ),
+            })
+            .await
+            .ok();
     }
 
     /// EXT-11: install the `[virtual_models]` router table (engine
@@ -1599,7 +1735,10 @@ impl Voice {
     pub fn strip_history_thinking(&mut self) -> usize {
         let mut removed = 0usize;
         for msg in &mut self.history {
-            if msg.thinking.take().is_some() {
+            // the replay blocks go with the text: a provider rejecting
+            // reasoning blocks rejects the signed ones just the same
+            if msg.thinking.take().is_some() || !msg.reasoning_blocks.is_empty() {
+                msg.reasoning_blocks.clear();
                 removed += 1;
             }
         }
@@ -1937,7 +2076,7 @@ impl Voice {
         let Some(dialect) = self.catalog.get(&model_id).cloned() else {
             return false;
         };
-        let token = resolve_request_token(&dialect, &model_id);
+        let keys = resolve_request_tokens(&dialect, &model_id);
         let system = DIGEST_SYSTEM.to_string();
         let mut messages = Vec::new();
         if let Some(d) = &self.digest {
@@ -1966,7 +2105,7 @@ impl Voice {
                 speaker,
                 model_id.clone(),
                 dialect,
-                token,
+                keys,
                 session_id,
                 system,
                 messages,
@@ -2859,9 +2998,18 @@ impl Voice {
         let mut msgs = 0;
         let mut bytes = 0u64;
         for m in self.history[..last_user].iter_mut() {
+            // replayed blocks weigh bytes too, and a block without its
+            // text is no use once the text is gone
+            bytes += m
+                .reasoning_blocks
+                .iter()
+                .map(|b| b.to_string().len() as u64)
+                .sum::<u64>();
+            let had_blocks = !m.reasoning_blocks.is_empty();
+            m.reasoning_blocks.clear();
             if let Some(thinking) = m.thinking.take() {
                 let n = thinking.len() as u64;
-                if n > 0 {
+                if n > 0 || had_blocks {
                     bytes += n;
                     msgs += 1;
                 }
@@ -3058,6 +3206,8 @@ impl Voice {
             role: m.role,
             content: cap(&m.content),
             thinking: None,
+            // the digester needs words, not replay credentials
+            reasoning_blocks: Vec::new(),
             calls: m
                 .calls
                 .iter()
@@ -3098,7 +3248,7 @@ impl Voice {
     ) -> Option<String> {
         let model_id = self.model_selector.clone()?;
         let dialect = self.catalog.get(&model_id).cloned()?;
-        let token = resolve_request_token(&dialect, &model_id);
+        let keys = resolve_request_tokens(&dialect, &model_id);
         let ratio = if dialect.ratio > 0.0 {
             dialect.ratio as f64
         } else {
@@ -3131,7 +3281,7 @@ impl Voice {
             speaker,
             model_id,
             dialect,
-            token,
+            keys,
             session_id,
             system,
             messages,
@@ -3149,13 +3299,14 @@ impl Voice {
         speaker: std::sync::Arc<dyn Speaker>,
         model_id: String,
         dialect: ka_dialect::Dialect,
-        token: Option<String>,
+        keys: RequestKeys,
         session_id: Option<String>,
         system: String,
         messages: Vec<TurnMessage>,
         window_deadline: std::time::Duration,
         aux_recorder: AuxCallRecorder,
     ) -> Option<String> {
+        let cache_key = request_cache_key(session_id.as_deref(), &dialect);
         let req = SpeakRequest {
             model_id: model_id.clone(),
             dialect: dialect.clone(),
@@ -3163,8 +3314,9 @@ impl Voice {
             system,
             messages,
             tools: Vec::new(),
-            token,
-            cache_key: None,
+            token: keys.primary,
+            alt_tokens: keys.alternates,
+            cache_key,
             session_id,
             schema: None,
             native_search: false,
@@ -3310,8 +3462,9 @@ impl Voice {
         }
         // the touch is a max_tokens=1 request: one token out, the whole
         // prefix re-read (cache-hit) provider-side
-        let token = resolve_request_token(&dialect, &model_id);
+        let keys = resolve_request_tokens(&dialect, &model_id);
         let billing_dialect = dialect.clone();
+        let cache_key = request_cache_key(self.session_id.as_deref(), &billing_dialect);
         dialect.max_output = 1;
         let speaker = self.speaker(dialect.wire);
         let req = SpeakRequest {
@@ -3321,8 +3474,9 @@ impl Voice {
             system,
             messages: self.speak_messages(),
             tools: Vec::new(),
-            token,
-            cache_key: None,
+            token: keys.primary,
+            alt_tokens: keys.alternates,
+            cache_key,
             session_id: self.session_id.clone(),
             schema: None,
             native_search: false,
@@ -3974,12 +4128,13 @@ impl Voice {
             .await;
         }
         let mut price = dialect.price;
+        let mut cache_mode = dialect.cache;
         let mut ratio = if dialect.ratio > 0.0 {
             dialect.ratio
         } else {
             4.0
         };
-        let mut token = resolve_request_token(&dialect, &model_id);
+        let mut keys = resolve_request_tokens(&dialect, &model_id);
         let mut window = self.effective_window_for(dialect.context);
         if self.model_meter && self.last_context > 0 {
             let line = format_model_meter(&MeterReading {
@@ -4382,6 +4537,8 @@ impl Voice {
         // theirs to the step push, but the final push used to drop it —
         // the "thoughts vanish after resume" bug
         let mut closing_thinking = String::new();
+        // the closing round's replay blocks, same rule
+        let mut closing_reasoning: Vec<serde_json::Value> = Vec::new();
         let mut final_stop = Stop::Done;
         let mut steps = 0u32;
         let mut overflow_retried = false;
@@ -4400,6 +4557,10 @@ impl Voice {
         'outer: loop {
             // one failure's decision never leaks into the next
             rolled_back_for_heal = false;
+            let tools = self.specs(dialect.flags.tool_dialect);
+            self.note_cache_break(&model_id, &system, &tools, &dialect, events)
+                .await;
+            let cache_key = request_cache_key(self.session_id.as_deref(), &dialect);
             let req = SpeakRequest {
                 effort: parsed
                     .effort
@@ -4410,9 +4571,10 @@ impl Voice {
                 dialect: dialect.clone(),
                 system: system.clone(),
                 messages: self.speak_messages(),
-                tools: self.specs(dialect.flags.tool_dialect),
-                token: token.clone(),
-                cache_key: None,
+                tools,
+                token: keys.primary.clone(),
+                alt_tokens: keys.alternates.clone(),
+                cache_key,
                 session_id: self.session_id.clone(),
                 schema: schema.clone(),
                 native_search,
@@ -4430,6 +4592,8 @@ impl Voice {
             let mut step_calls: Vec<ToolCall> = Vec::new();
             let mut step_text = String::new();
             let mut step_thought = String::new();
+            // signed / encrypted reasoning blocks of this step, arrival order
+            let mut step_reasoning: Vec<serde_json::Value> = Vec::new();
             let mut step_failed: Option<(ErrorClass, String, bool)> = None;
             let mut step_finished = false;
 
@@ -4503,6 +4667,11 @@ impl Voice {
                                 step_thought.push_str(&t);
                                 events.send(Event::Delta { kind: ka_protocol::DeltaKind::Thought(t) }).await.ok();
                             }
+                            StreamEvent::ReasoningBlock(block) => {
+                                // never shown: kept beside the text so the
+                                // wire can replay it byte-exact
+                                step_reasoning.push(block);
+                            }
                             StreamEvent::Call(call) => {
                                 events.send(Event::CallStarted {
                                     tool: call.tool.clone(),
@@ -4521,6 +4690,10 @@ impl Voice {
                                 usage_total.output += usage.output;
                                 usage_total.cache_read += usage.cache_read;
                                 usage_total.cache_write += usage.cache_write;
+                                // a provider that bills the request itself
+                                // (OpenRouter `usage.cost`) outranks ka's
+                                // per-token estimate
+                                usage_total.cost += usage.cost;
                                 let cached_now = usage.cache_read.saturating_add(usage.cache_write);
                                 if cached_now > 0 && !self.history.is_empty() {
                                     self.cached_through = Some(self.history.len() - 1);
@@ -4575,7 +4748,7 @@ impl Voice {
                                     if let Some(cap) = guards.spend_usd {
                                         let running = guards.session_spend
                                             + if dialect.priced {
-                                                cost_of(&usage_total, price)
+                                                cost_of(&usage_total, price, cache_mode)
                                             } else {
                                                 0.0
                                             };
@@ -4705,7 +4878,8 @@ impl Voice {
                                     } else {
                                         4.0
                                     };
-                                    token = resolve_request_token(&dialect, &target);
+                                    keys = resolve_request_tokens(&dialect, &target);
+                                    cache_mode = dialect.cache;
                                     window = self.effective_window_for(dialect.context);
                                     retry_attempt = 0;
                                     self.model_selector = Some(target);
@@ -4891,7 +5065,8 @@ impl Voice {
                         } else {
                             4.0
                         };
-                        token = resolve_request_token(&dialect, &sel);
+                        keys = resolve_request_tokens(&dialect, &sel);
+                        cache_mode = dialect.cache;
                         window = self.effective_window_for(dialect.context);
                         retry_attempt = 0;
                         self.model_selector = Some(sel);
@@ -4925,6 +5100,7 @@ impl Voice {
 
             if step_calls.is_empty() {
                 closing_thinking = std::mem::take(&mut step_thought);
+                closing_reasoning = std::mem::take(&mut step_reasoning);
                 break 'outer;
             }
             if steps >= self.max_steps {
@@ -4941,6 +5117,7 @@ impl Voice {
                         .ok();
                 }
                 closing_thinking = std::mem::take(&mut step_thought);
+                closing_reasoning = std::mem::take(&mut step_reasoning);
                 break 'outer;
             }
 
@@ -4959,6 +5136,7 @@ impl Voice {
                 role: TurnRole::Assistant,
                 content: step_text.clone(),
                 thinking: step_thinking,
+                reasoning_blocks: step_reasoning,
                 calls: step_calls.clone(),
                 results: Vec::new(),
                 images: Vec::new(),
@@ -5493,7 +5671,7 @@ impl Voice {
             if self.model_meter && !aborted {
                 let running_cost = dialect
                     .priced
-                    .then(|| guards.session_spend + cost_of(&usage_total, price));
+                    .then(|| guards.session_spend + cost_of(&usage_total, price, cache_mode));
                 let meter = format_model_meter(&MeterReading {
                     step: self.meter_steps,
                     used: self.last_context,
@@ -5579,9 +5757,12 @@ impl Voice {
         if usage_total.output == 0 {
             usage_total.output = (assistant_text.len() as f64 / ratio as f64).ceil() as u64;
         }
-        // placeholders must never surface as money
-        usage_total.cost = if dialect.priced {
-            cost_of(&usage_total, price)
+        // placeholders must never surface as money; a cost the provider
+        // billed and reported stands, otherwise the per-token tiers
+        usage_total.cost = if usage_total.cost > 0.0 {
+            usage_total.cost
+        } else if dialect.priced {
+            cost_of(&usage_total, price, cache_mode)
         } else {
             0.0
         };
@@ -5604,6 +5785,7 @@ impl Voice {
                     assistant_text.clone()
                 },
                 thinking,
+                reasoning_blocks: closing_reasoning,
                 calls: Vec::new(),
                 results: Vec::new(),
                 images: Vec::new(),
@@ -7844,7 +8026,7 @@ enum AskOutcome {
 pub(crate) struct AuxRole {
     model_id: String,
     dialect: ka_dialect::Dialect,
-    token: Option<String>,
+    keys: RequestKeys,
     session_id: Option<String>,
     speaker: std::sync::Arc<dyn ka_dialect::speaker::Speaker>,
     aux_recorder: AuxCallRecorder,
@@ -7887,11 +8069,11 @@ impl AuxRole {
         if dialect.max_output == 0 || dialect.max_output > max_output {
             dialect.max_output = max_output;
         }
-        let token = resolve_request_token(&dialect, &model_id);
+        let keys = resolve_request_tokens(&dialect, &model_id);
         Some(Self {
             model_id,
             dialect,
-            token,
+            keys,
             session_id,
             speaker,
             aux_recorder,
@@ -7925,8 +8107,9 @@ impl AuxRole {
             system: system.to_string(),
             messages: vec![TurnMessage::user(prompt)],
             tools: Vec::new(),
-            token: self.token.clone(),
-            cache_key: None,
+            token: self.keys.primary.clone(),
+            alt_tokens: self.keys.alternates.clone(),
+            cache_key: request_cache_key(self.session_id.as_deref(), &self.dialect),
             session_id: self.session_id.clone(),
             schema: None,
             native_search: false,
@@ -8742,18 +8925,31 @@ async fn finish_after_error(
     Usage::default()
 }
 
-/// USD cost from usage and per-mtok prices (cache reads billed at input
-/// rate — a conservative overestimate until per-tier pricing lands).
-fn cost_of(usage: &Usage, price: ka_dialect::dialects::Price) -> f64 {
-    let in_tokens = usage.input + usage.cache_read + usage.cache_write;
-    (in_tokens as f64 / 1_000_000.0) * price.input_per_mtok
-        + (usage.output as f64 / 1_000_000.0) * price.output_per_mtok
+/// USD cost from usage at the dialect's per-token tiers: uncached input,
+/// cache reads and cache writes each bill at their own rate (a row's
+/// published tiers, else the cache-mode defaults — a read at a tenth of
+/// input, a write at 1.25× on breakpoint caching, 1.0× on key caching),
+/// output at its rate.
+fn cost_of(
+    usage: &Usage,
+    price: ka_dialect::dialects::Price,
+    cache: ka_dialect::dialects::Cache,
+) -> f64 {
+    let per_mtok = |tokens: u64, rate: f64| (tokens as f64 / 1_000_000.0) * rate;
+    per_mtok(usage.input, price.input_per_mtok)
+        + per_mtok(usage.cache_read, price.cache_read_rate())
+        + per_mtok(usage.cache_write, price.cache_write_rate(cache))
+        + per_mtok(usage.output, price.output_per_mtok)
 }
 
-/// USD cost for one auxiliary model call (0.0 for unpriced/placeholder dialects).
+/// USD cost for one auxiliary model call: a cost the provider reported
+/// for the call stands; else the per-token tiers of a priced dialect; 0.0
+/// for unpriced/placeholder dialects.
 fn aux_cost(usage: &Usage, dialect: &ka_dialect::Dialect) -> f64 {
-    if dialect.priced {
-        cost_of(usage, dialect.price)
+    if usage.cost > 0.0 {
+        usage.cost
+    } else if dialect.priced {
+        cost_of(usage, dialect.price, dialect.cache)
     } else {
         0.0
     }
@@ -8772,7 +8968,7 @@ mod tests {
     use ka_protocol::{Command, Event, Stop, Usage};
 
     use super::{
-        Gate, GuardRuntime, Voice, call_detail, cost_of, glob_match, loop_signature,
+        Gate, GuardRuntime, Voice, aux_cost, call_detail, cost_of, glob_match, loop_signature,
         read_target_args,
     };
 
@@ -9423,8 +9619,59 @@ mod tests {
         let price = ka_dialect::dialects::Price {
             input_per_mtok: 3.0,
             output_per_mtok: 15.0,
+            ..Default::default()
         };
-        assert!((cost_of(&usage, price) - 18.0).abs() < 1e-9);
+        assert!((cost_of(&usage, price, ka_dialect::dialects::Cache::Off) - 18.0).abs() < 1e-9);
+    }
+
+    /// Tiered cache pricing: the same usage on Sonnet 5 bills cache reads
+    /// at 0.1× and writes at 1.25× of input — not 1.0× as the old flat
+    /// estimate did (a 10× overstatement on a cache-heavy turn).
+    #[test]
+    fn cost_of_bills_cache_tiers_at_their_own_rates() {
+        use ka_dialect::dialects::Cache;
+        let usage = Usage {
+            input: 1_000_000,
+            output: 1_000_000,
+            cache_read: 100_000_000,
+            cache_write: 4_000_000,
+            ..Default::default()
+        };
+        // Sonnet 5 list prices ($/MTok): 2 in, 10 out, 0.2 read, 2.5 write
+        let sonnet = ka_dialect::dialects::Price {
+            input_per_mtok: 2.0,
+            output_per_mtok: 10.0,
+            cache_read_per_mtok: Some(0.2),
+            cache_write_per_mtok: Some(2.5),
+        };
+        // 2 + 10 + 20 + 10 = $42
+        assert!((cost_of(&usage, sonnet, Cache::Control) - 42.0).abs() < 1e-9);
+        // the flat estimate billed every input-ish token at the input rate
+        let flat =
+            (usage.input + usage.cache_read + usage.cache_write) as f64 / 1_000_000.0 * 2.0 + 10.0;
+        assert!((flat - 220.0).abs() < 1e-9, "the old overstatement");
+        // defaults when a row publishes no tiers: Anthropic's 0.1× read /
+        // 1.25× write (2 + 10 + 20 + 10), key caching 0.1× read / 1.0×
+        // write (2 + 10 + 20 + 8)
+        let control = ka_dialect::dialects::Price {
+            input_per_mtok: 2.0,
+            output_per_mtok: 10.0,
+            ..Default::default()
+        };
+        assert!((cost_of(&usage, control, Cache::Control) - 42.0).abs() < 1e-9);
+        assert!((cost_of(&usage, control, Cache::Key) - 40.0).abs() < 1e-9);
+        // a cost the provider reported outranks the estimate
+        let reported = Usage {
+            cost: 0.0123,
+            ..usage
+        };
+        let dialect = ka_dialect::Dialect {
+            priced: true,
+            price: sonnet,
+            ..ka_dialect::Dialect::default_for_discovery()
+        };
+        assert!((aux_cost(&reported, &dialect) - 0.0123).abs() < 1e-12);
+        assert!((aux_cost(&usage, &dialect) - 42.0).abs() < 1e-9);
     }
 
     /// Fake speaker: first request → one `read` tool call; once a tool

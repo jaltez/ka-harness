@@ -17,6 +17,10 @@ serde_json = { workspace = true }
 ed25519-dalek = { workspace = true }
 # keygen's ed25519 seed (OS CSPRNG on every platform; already in the ka graph)
 getrandom = { workspace = true }
+# `models-sync` renders the runtime catalog converter's rows into the
+# embedded models-dev.toml — one selection policy and row shape for both.
+# Build-time only: xtask is not part of the ka binary graph (`xtask deps`).
+ka-dialect = { workspace = true }
 
 [lints]
 workspace = true

@@ -23,6 +23,14 @@ pub struct TurnMessage {
     /// Reasoning captured alongside assistant text. Display-only:
     /// persisted for session replay, never resent to the LLM.
     pub thinking: Option<String>,
+    /// Provider reasoning blocks the wire must replay byte-exact ahead of
+    /// the text and tool calls — Anthropic signed `thinking` /
+    /// `redacted_thinking` blocks, OpenAI Responses encrypted `reasoning`
+    /// items. Opaque to ka: captured from the stream in arrival order,
+    /// persisted beside the message, replayed in that order, never
+    /// shown. Empty when the provider gave none or the dialect does not
+    /// replay reasoning (`flags.replay_reasoning`).
+    pub reasoning_blocks: Vec<Value>,
     /// Tool calls issued with this assistant message.
     pub calls: Vec<ToolCall>,
     /// Tool results carried by a `Tool`-role message.
@@ -41,6 +49,7 @@ impl TurnMessage {
             role: TurnRole::User,
             content: content.into(),
             thinking: None,
+            reasoning_blocks: Vec::new(),
             calls: Vec::new(),
             results: Vec::new(),
             images: Vec::new(),
@@ -53,6 +62,7 @@ impl TurnMessage {
             role: TurnRole::User,
             content: content.into(),
             thinking: None,
+            reasoning_blocks: Vec::new(),
             calls: Vec::new(),
             results: Vec::new(),
             images,
@@ -65,6 +75,7 @@ impl TurnMessage {
             role: TurnRole::Assistant,
             content: content.into(),
             thinking: None,
+            reasoning_blocks: Vec::new(),
             calls: Vec::new(),
             results: Vec::new(),
             images: Vec::new(),
@@ -77,6 +88,7 @@ impl TurnMessage {
             role: TurnRole::Assistant,
             content: content.into(),
             thinking: None,
+            reasoning_blocks: Vec::new(),
             calls,
             results: Vec::new(),
             images: Vec::new(),
@@ -89,6 +101,7 @@ impl TurnMessage {
             role: TurnRole::Tool,
             content: String::new(),
             thinking: None,
+            reasoning_blocks: Vec::new(),
             calls: Vec::new(),
             results,
             images: Vec::new(),
@@ -172,6 +185,10 @@ pub struct SpeakRequest {
     pub tools: Vec<ToolSpec>,
     /// Bearer/API token, if the endpoint needs one.
     pub token: Option<String>,
+    /// Further keys to fail over to when the endpoint answers 401/429 to
+    /// `token` (a comma-separated `*_API_KEY` / `*_API_KEYS` ring, the
+    /// primary already rotated to the front by the engine).
+    pub alt_tokens: Vec<String>,
     /// Cache key for providers that take one.
     pub cache_key: Option<String>,
     /// Stable per-conversation id (the active strand) — the wire sends
@@ -199,6 +216,12 @@ pub enum StreamEvent {
     Text(String),
     /// Reasoning/thought delta.
     Thought(String),
+    /// A provider reasoning block to keep for byte-exact replay (never
+    /// shown): an Anthropic `thinking` block once its `signature`
+    /// arrived, a `redacted_thinking` block, or an OpenAI Responses
+    /// encrypted `reasoning` item. Emitted in arrival order; the engine
+    /// stores them on the assistant message.
+    ReasoningBlock(Value),
     /// A tool call was fully received (arguments parsed).
     Call(ToolCall),
     /// The stream finished.

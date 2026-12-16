@@ -302,6 +302,74 @@ pub fn session_header(vendor: &str) -> Option<&'static str> {
     }
 }
 
+/// OpenRouter app attribution (`HTTP-Referer` + `X-Title`): the gateway
+/// ranks apps by these headers, sent on every request to an
+/// `openrouter.ai` endpoint.
+pub const OPENROUTER_REFERER: &str = "https://github.com/jaltez/ka-harness";
+pub const OPENROUTER_TITLE: &str = "ka";
+
+/// Whether `base_url` targets OpenRouter (`openrouter.ai`, any scheme).
+pub fn is_openrouter(base_url: &str) -> bool {
+    base_url
+        .strip_prefix("https://")
+        .or_else(|| base_url.strip_prefix("http://"))
+        .is_some_and(|rest| {
+            rest.split(['/', '?', '#'])
+                .next()
+                .is_some_and(|host| host == "openrouter.ai" || host.ends_with(".openrouter.ai"))
+        })
+}
+
+/// The OpenRouter attribution headers for a request: sent when the
+/// dialect's endpoint targets `openrouter.ai` or the selector's vendor is
+/// ka's `openrouter` registry name (a row routed through a mirror keeps
+/// its attribution); empty for every other request.
+pub fn attribution_headers(base_url: &str, vendor: &str) -> Vec<(String, String)> {
+    if is_openrouter(base_url) || vendor == "openrouter" {
+        vec![
+            ("HTTP-Referer".to_string(), OPENROUTER_REFERER.to_string()),
+            ("X-Title".to_string(), OPENROUTER_TITLE.to_string()),
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Request headers a vendor's endpoint reads from the process
+/// environment, when set: (header name, env var). OpenAI routes and
+/// bills by organization / project when a key belongs to more than one.
+pub fn env_headers(vendor: &str) -> &'static [(&'static str, &'static str)] {
+    match vendor {
+        "openai" => &[
+            ("OpenAI-Organization", "OPENAI_ORG_ID"),
+            ("OpenAI-Project", "OPENAI_PROJECT"),
+        ],
+        _ => &[],
+    }
+}
+
+/// [`env_headers`] resolved against the process environment: one header
+/// per variable that is set to a non-blank value.
+pub fn resolved_env_headers(vendor: &str) -> Vec<(String, String)> {
+    env_headers_with(vendor, |env| std::env::var(env).ok())
+}
+
+/// [`env_headers`] against an explicit variable lookup (the testable core).
+pub fn env_headers_with(
+    vendor: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<(String, String)> {
+    env_headers(vendor)
+        .iter()
+        .filter_map(|(header, env)| {
+            lookup(env)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .map(|value| (header.to_string(), value))
+        })
+        .collect()
+}
+
 /// Synthesize a dialect for `provider/model` when the catalog has no row.
 /// Context window unknown (0); tools enabled (every registered provider
 /// accepts tool calls on its wire); everything else conservative.
@@ -328,6 +396,8 @@ pub fn synthetic_dialect(provider: &Provider, model: &str) -> Dialect {
         },
         effort_budgets: Default::default(),
         first_byte_timeout_ms: 120_000,
+        stream_idle_timeout_ms: 300_000,
+        cache_ttl: None,
     }
 }
 
@@ -410,6 +480,61 @@ mod tests {
         assert_eq!(d.context, 0, "context window unknown without a row");
     }
 
+    #[test]
+    fn openrouter_attribution_targets_the_gateway_only() {
+        let sent = attribution_headers("https://openrouter.ai/api/v1", "acme");
+        assert_eq!(
+            sent,
+            vec![
+                ("HTTP-Referer".to_string(), OPENROUTER_REFERER.to_string()),
+                ("X-Title".to_string(), OPENROUTER_TITLE.to_string()),
+            ]
+        );
+        assert_eq!(OPENROUTER_REFERER, "https://github.com/jaltez/ka-harness");
+        // subdomains and either scheme count; look-alikes do not
+        assert!(is_openrouter("http://openrouter.ai"));
+        assert!(is_openrouter("https://api.openrouter.ai/api/v1?x=1"));
+        for other in [
+            "https://openrouter.ai.evil.example/v1",
+            "https://notopenrouter.ai/api/v1",
+            "https://example.com/openrouter.ai/v1",
+            "",
+        ] {
+            assert!(!is_openrouter(other), "{other}");
+            assert!(attribution_headers(other, "acme").is_empty(), "{other}");
+        }
+        // a row behind a mirror keeps its attribution through the vendor name
+        assert_eq!(
+            attribution_headers("https://mirror.example/v1", "openrouter").len(),
+            2
+        );
+        assert!(attribution_headers("https://mirror.example/v1", "openai").is_empty());
+    }
+
+    #[test]
+    fn openai_organization_and_project_headers_follow_the_environment() {
+        // the mapping is data; a vendor without an entry never sends one
+        assert_eq!(
+            env_headers("openai"),
+            [
+                ("OpenAI-Organization", "OPENAI_ORG_ID"),
+                ("OpenAI-Project", "OPENAI_PROJECT"),
+            ]
+        );
+        assert!(env_headers("anthropic").is_empty());
+        assert!(env_headers("openrouter").is_empty());
+        let lookup = |env: &str| match env {
+            "OPENAI_ORG_ID" => Some(" org-123 ".to_string()),
+            "OPENAI_PROJECT" => Some("  ".to_string()),
+            _ => None,
+        };
+        // set → sent trimmed; blank or unset → absent
+        assert_eq!(
+            env_headers_with("openai", lookup),
+            vec![("OpenAI-Organization".to_string(), "org-123".to_string())]
+        );
+        assert!(env_headers_with("openai", |_| None).is_empty());
+    }
     #[test]
     fn session_header_maps_opencode_go_only() {
         assert_eq!(session_header("opencode-go"), Some("x-opencode-session"));

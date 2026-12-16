@@ -6,12 +6,12 @@
 
 use std::collections::HashSet;
 
-use futures_util::StreamExt;
 use ka_protocol::Stop;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::client::{WireError, post_sse};
+use crate::client::{KeyRotation, WireError, next_chunk, post_sse_with_keys};
+use crate::dialects::Cache;
 use crate::json_repair::repair_json;
 use crate::speaker::{SpeakRequest, Speaker, StreamEvent, ToolCall, speak_failed};
 use crate::sse::SseParser;
@@ -69,11 +69,31 @@ async fn speak_responses(
     };
     let url = format!("{}/responses", base.trim_end_matches('/'));
 
+    let vendor = req.model_id.split('/').next().unwrap_or_default();
     let mut headers: Vec<(String, String)> =
         vec![("content-type".into(), "application/json".into())];
+    let has_token = req.token.is_some();
     if let Some(token) = req.token.clone() {
         headers.push(("authorization".into(), format!("Bearer {token}")));
     }
+    // a comma-separated key ring fails over on 401/429
+    let keys = KeyRotation {
+        header: "authorization",
+        prefix: "Bearer ",
+        alternates: if has_token {
+            req.alt_tokens.clone()
+        } else {
+            Vec::new()
+        },
+    };
+    // OpenRouter ranks apps by these headers (every openrouter.ai endpoint
+    // and every `openrouter/` selector)
+    headers.extend(crate::providers::attribution_headers(
+        dialect.base_url.as_deref().unwrap_or_default(),
+        vendor,
+    ));
+    // OpenAI-Organization / OpenAI-Project when the environment sets them
+    headers.extend(crate::providers::resolved_env_headers(vendor));
 
     let wire_model = dialect.wire_model.clone().unwrap_or_else(|| {
         req.model_id
@@ -118,6 +138,23 @@ async fn speak_responses(
                 input.push(json!({"type": "message", "role": "user", "content": m.content}));
             }
             crate::speaker::TurnRole::Assistant => {
+                // encrypted reasoning items replay FIRST, exactly as the
+                // model produced them: with `store: false` the API only
+                // keeps a reasoning model's chain of thought across
+                // tool calls when the client sends it back
+                if dialect.flags.replay_reasoning {
+                    input.extend(
+                        m.reasoning_blocks
+                            .iter()
+                            .filter(|b| {
+                                b.get("type").and_then(Value::as_str) == Some("reasoning")
+                                    && b.get("encrypted_content")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|e| !e.is_empty())
+                            })
+                            .cloned(),
+                    );
+                }
                 if !m.content.trim().is_empty() {
                     input.push(json!({
                         "type": "message",
@@ -226,15 +263,30 @@ async fn speak_responses(
             crate::wire_openai::resolved_effort(dialect, effort, !dialect.efforts.is_empty())
     {
         body["reasoning"] = json!({"effort": name});
+        // stateless (`store: false`) reasoning: ask for the encrypted chain
+        // of thought so the next request can send it back
+        body["include"] = json!(["reasoning.encrypted_content"]);
+    }
+    // implicit prompt caching: a stable per-conversation key routes a
+    // strand's requests to one cache (and one cache accounting), and the
+    // optional retention hint keeps entries past the default lifetime
+    if dialect.cache == Cache::Key {
+        if let Some(key) = req.cache_key.as_deref().filter(|k| !k.is_empty()) {
+            body["prompt_cache_key"] = json!(key);
+        }
+        if let Some(retention) = dialect.cache_ttl.as_deref().filter(|t| !t.is_empty()) {
+            body["prompt_cache_retention"] = json!(retention);
+        }
     }
 
-    let resp = post_sse(
+    let resp = post_sse_with_keys(
         client,
         &url,
         &headers,
         serde_json::to_string(&body).unwrap_or_else(|_| "{}".into()),
         dialect.first_byte_timeout_ms,
         3,
+        keys,
     )
     .await?;
 
@@ -246,36 +298,11 @@ async fn speak_responses(
     let mut calls: Vec<PendingItem> = Vec::new();
     let mut saw_any_event = false;
     let mut saw_terminal = false;
+    let replay = dialect.flags.replay_reasoning;
 
     let mut first_chunk = true;
-    loop {
-        // The HTTP layer's first-byte timeout resolves at headers; the
-        // wire must separately bound time-to-first-STREAM-chunk so a
-        // stalled prefill behind 200 OK still fails fast and retryably.
-        let deadline = if first_chunk && dialect.first_byte_timeout_ms > 0 {
-            tokio::time::Duration::from_millis(dialect.first_byte_timeout_ms)
-        } else {
-            std::time::Duration::from_secs(300)
-        };
-        let item = match tokio::time::timeout(deadline, stream.next()).await {
-            Ok(item) => item,
-            Err(_) if first_chunk && dialect.first_byte_timeout_ms > 0 => {
-                return Err(WireError::network(format!(
-                    "no first byte within {}ms (headers arrived, stream stalled)",
-                    dialect.first_byte_timeout_ms
-                )));
-            }
-            Err(_) => {
-                return Err(WireError::network(
-                    "idle timeout: 300s without a stream chunk",
-                ));
-            }
-        };
+    while let Some(chunk) = next_chunk(&mut stream, first_chunk, dialect).await? {
         first_chunk = false;
-        let Some(chunk) = item else {
-            break;
-        };
-        let chunk = chunk.map_err(|e| WireError::network(e.to_string()))?;
         for evt in parser.feed(&chunk) {
             handle_responses_event(
                 &evt,
@@ -284,6 +311,7 @@ async fn speak_responses(
                 &mut stop,
                 &mut saw_any_event,
                 &mut saw_terminal,
+                replay,
                 out,
             )
             .await?;
@@ -300,6 +328,7 @@ async fn speak_responses(
             &mut stop,
             &mut saw_any_event,
             &mut saw_terminal,
+            replay,
             out,
         )
         .await?;
@@ -349,6 +378,9 @@ async fn speak_responses(
 const MAX_TOOL_ARGS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 1024;
 
+/// One stream event. `replay` keeps the encrypted `reasoning` items for
+/// byte-exact replay on the next request.
+#[allow(clippy::too_many_arguments)]
 async fn handle_responses_event(
     evt: &crate::sse::SseEvent,
     calls: &mut Vec<PendingItem>,
@@ -356,6 +388,7 @@ async fn handle_responses_event(
     stop: &mut Stop,
     saw_any_event: &mut bool,
     saw_terminal: &mut bool,
+    replay: bool,
     out: &mpsc::Sender<StreamEvent>,
 ) -> Result<(), WireError> {
     if evt.data.trim() == "[DONE]" {
@@ -444,6 +477,27 @@ async fn handle_responses_event(
         }
         "response.output_item.done" => {
             let item = &v["item"];
+            // a reasoning item closes complete: with `store: false` its
+            // `encrypted_content` is the only form the next request can
+            // send back, so keep the item (minus its per-stream `status`)
+            if replay
+                && item.get("type").and_then(Value::as_str) == Some("reasoning")
+                && item
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|e| !e.is_empty())
+                && let Some(replayable) = item.as_object()
+            {
+                out.send(StreamEvent::ReasoningBlock(Value::Object(
+                    replayable
+                        .iter()
+                        .filter(|(k, _)| k.as_str() != "status")
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                )))
+                .await
+                .ok();
+            }
             if item.get("type").and_then(Value::as_str) == Some("function_call") {
                 // authoritative full form: replace any accumulated state
                 let call_id = item
@@ -657,6 +711,7 @@ mod tests {
                 &mut stop,
                 &mut saw_any,
                 &mut saw_terminal,
+                false,
                 &tx,
             )
             .await;
@@ -695,6 +750,7 @@ mod tests {
             &mut stop,
             &mut saw_any,
             &mut saw_terminal,
+            false,
             &tx,
         )
         .await;
@@ -720,6 +776,7 @@ mod tests {
             &mut stop,
             &mut saw_any,
             &mut saw_terminal,
+            false,
             &tx,
         )
         .await
@@ -743,6 +800,7 @@ mod tests {
             &mut stop,
             &mut saw_any,
             &mut saw_terminal,
+            false,
             &tx,
         )
         .await

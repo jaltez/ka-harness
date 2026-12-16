@@ -571,6 +571,8 @@ fn history_from_records(
                     role: turn_role,
                     content: content.clone(),
                     thinking: thinking.clone(),
+                    // filled by the `x.ka.reasoning` companion that follows
+                    reasoning_blocks: Vec::new(),
                     calls: calls
                         .iter()
                         .map(|c| ToolCall {
@@ -590,6 +592,25 @@ fn history_from_records(
                         .collect(),
                     images: if vision { images.clone() } else { Vec::new() },
                 });
+            }
+            // the replay companion of the message before it: signed
+            // thinking / encrypted reasoning blocks, replayed verbatim
+            ka_strand::Record::Custom { ns, data, .. } if ns == ka_strand::REASONING_NS => {
+                // paired by the message record's id, never by position: an
+                // orphaned companion (its message rewound away) reattaches
+                // to nothing
+                let blocks = data
+                    .get("blocks")
+                    .and_then(serde_json::Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let paired = data
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| ids.last().is_some_and(|last| last.0 == id));
+                if paired && let Some(last) = out.last_mut() {
+                    last.reasoning_blocks = blocks;
+                }
             }
             ka_strand::Record::Digest { summary, .. } => {
                 // everything before the digest is carried by its summary
@@ -646,6 +667,24 @@ fn history_from_records(
         }
     }
     (out, ids, digest)
+}
+
+/// The replay companion of an assistant message: its provider reasoning
+/// blocks (signed thinking, encrypted reasoning items) as an
+/// `x.ka.reasoning` record that follows the message record (`message_id`)
+/// on the strand. `None` when the message carries none.
+fn reasoning_record(
+    msg: &ka_dialect::speaker::TurnMessage,
+    message_id: Option<&ka_protocol::RecordId>,
+) -> Option<ka_strand::Record> {
+    (!msg.reasoning_blocks.is_empty()).then(|| ka_strand::Record::Custom {
+        id: ka_strand::new_record_id(),
+        ns: ka_strand::REASONING_NS.to_string(),
+        data: serde_json::json!({
+            "message": message_id.map(|id| id.0.clone()),
+            "blocks": msg.reasoning_blocks,
+        }),
+    })
 }
 
 /// Convert one neutral history message into a persistable record.
@@ -7522,9 +7561,12 @@ fn persist_delta(
             kept,
         )
     });
-    // the history up to the first message without a record id
+    // the history up to the first message without a record id; `base` is
+    // the history index `delta[0]` persists (the reasoning companions are
+    // interleaved from the same history rows at chain time)
     let mut delta = Vec::new();
     let mut rebuilt_ids: Option<Vec<ka_protocol::RecordId>> = None;
+    let mut base = 0;
     if digest.is_some() {
         // A Digest record voids everything persisted before it on
         // replay (`history_from_records` clears at the marker) — and the
@@ -7544,6 +7586,7 @@ fn persist_delta(
                 .collect(),
         );
     } else {
+        base = state.record_ids.len();
         while state.record_ids.len() + delta.len() < voice.history.len() {
             let record = record_from_message(&voice.history[state.record_ids.len() + delta.len()]);
             if record.id().is_none() {
@@ -7565,12 +7608,22 @@ fn persist_delta(
             }),
         })
         .collect();
+    // each message record is followed by its reasoning companion, so the
+    // replay pairs them with the message they belong to
+    let with_reasoning = delta
+        .iter()
+        .enumerate()
+        .flat_map(|(i, record)| {
+            let companion = reasoning_record(&voice.history[base + i], record.id());
+            std::iter::once(record.clone()).chain(companion)
+        })
+        .collect::<Vec<ka_strand::Record>>();
     let records: Vec<ka_strand::Record> = first
         .into_iter()
         .chain(edit_records)
         .chain(repair_records)
         .chain(digest.iter().map(|(record, _)| record.clone()))
-        .chain(delta.iter().cloned())
+        .chain(with_reasoning)
         .collect();
     let _ = strand.append_all(records);
     if let Some(ids) = rebuilt_ids {
@@ -10094,6 +10147,7 @@ mod tests {
                 role: ka_dialect::speaker::TurnRole::Assistant,
                 content: String::new(),
                 thinking: Some("scan".into()),
+                reasoning_blocks: Vec::new(),
                 calls: vec![ToolCall {
                     id: "c1".into(),
                     tool: "read".into(),
@@ -10135,6 +10189,7 @@ mod tests {
             role: ka_dialect::speaker::TurnRole::Assistant,
             content: "answer".into(),
             thinking: Some("pondering".into()),
+            reasoning_blocks: Vec::new(),
             calls: Vec::new(),
             results: Vec::new(),
             images: Vec::new(),
@@ -10146,6 +10201,41 @@ mod tests {
     }
 
     #[test]
+    fn record_and_history_roundtrip_reasoning_blocks() {
+        use ka_dialect::speaker::TurnMessage;
+        // the `x.ka.reasoning` companion follows its message on the strand;
+        // replay re-attaches the blocks in order — and only to the message
+        // whose id it names
+        let signed = serde_json::json!({"type": "thinking", "thinking": "t", "signature": "sig"});
+        let redacted = serde_json::json!({"type": "redacted_thinking", "data": "opaque"});
+        let mut msg = TurnMessage::assistant("signed turn");
+        msg.reasoning_blocks = vec![signed.clone(), redacted.clone()];
+        let record = super::record_from_message(&msg);
+        let mut strand = vec![
+            record.clone(),
+            super::reasoning_record(&msg, record.id()).expect("companion"),
+        ];
+        // a plain message has no companion
+        let plain = TurnMessage::assistant("plain");
+        assert!(super::reasoning_record(&plain, None).is_none());
+        let plain_record = super::record_from_message(&plain);
+        strand.push(plain_record.clone());
+        // an orphaned companion names a message that is not the previous
+        // record: it reattaches to nothing
+        strand.push(super::reasoning_record(&msg, record.id()).unwrap());
+        let (history, ids, _) = super::history_from_records(&strand, true);
+        assert_eq!(history.len(), 2, "companions are not replayable messages");
+        assert_eq!(ids.len(), 2);
+        assert_eq!(history[0].reasoning_blocks, vec![signed, redacted]);
+        assert_eq!(history[0].content, "signed turn");
+        assert!(
+            history[1].reasoning_blocks.is_empty(),
+            "orphan stays unattached"
+        );
+        assert_eq!(plain_record.id().cloned(), ids.last().cloned());
+    }
+
+    #[test]
     fn rewind_with_unknown_anchor_fails_toward_the_rewind() {
         // anchor behind a digest that cleared ids: replay must not keep
         // the abandoned tail logically live
@@ -10154,6 +10244,7 @@ mod tests {
                 role,
                 content: content.into(),
                 thinking: None,
+                reasoning_blocks: Vec::new(),
                 calls: Vec::new(),
                 results: Vec::new(),
                 images: Vec::new(),
@@ -10190,6 +10281,7 @@ mod tests {
             role: ka_dialect::speaker::TurnRole::Tool,
             content: String::new(),
             thinking: None,
+            reasoning_blocks: Vec::new(),
             calls: Vec::new(),
             results: vec![ka_dialect::speaker::ToolResult {
                 call_id: "c1".into(),

@@ -1,50 +1,272 @@
 # ka dialect catalog — seed rows shipped in the binary.
 # Rows default to placeholder pricing (priced = false — surfaces never show
 # costs from unverified rows); vendor-verified rows set priced = true.
-# Optional [flags] tool knobs:
+# Optional [flags] knobs:
 #   tool_dialect = "native" | "claude_edit" | "codex_patch" (default "native")
 #   strict_tools = true | false (opt-in constrained decoding, default false)
+#   replay_reasoning = true (keep the provider's reasoning blocks and send
+#     them back byte-exact: signed Anthropic thinking, encrypted OpenAI
+#     reasoning items, DeepSeek/Kimi `reasoning_content`)
+#   adaptive_thinking = true (AnthropicMessages: `thinking: {type:
+#     "adaptive", display: "summarized"}` + `output_config.effort`; without
+#     it, `effort_budgets` drive the legacy `budget_tokens` mode, which
+#     Claude 4.7+ models reject with a 400)
+# Wire model ids that only differ in spelling (`claude-opus-4-6`) ride
+# `wire_model`; a selector stays `vendor/model` in ka's dot notation.
 
+# ── Anthropic (list prices, 5-minute cache tiers; 1h writes cost 1.6×) ──
+# Claude 5 and Claude 4.6 steer depth with effort levels, never a budget.
 [dialects."anthropic/claude-sonnet-5"]
 wire = "anthropic_messages"
 base_url = "https://api.anthropic.com"
 api_key_env = "ANTHROPIC_API_KEY"
-context = 200_000
-max_output = 64_000
+doc_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+context = 1_000_000
+max_output = 128_000
 efforts = ["low", "medium", "high", "max"]
 input = ["text", "image"]
 cache = "control"
 ratio = 3.6
-priced = false
+priced = true
 [dialects."anthropic/claude-sonnet-5".price]
-input_per_mtok = 3.0
-output_per_mtok = 15.0
+input_per_mtok = 2.0
+output_per_mtok = 10.0
+cache_read_per_mtok = 0.2
+cache_write_per_mtok = 2.5
 [dialects."anthropic/claude-sonnet-5".flags]
 reasoning_field = "thinking"
+replay_reasoning = true
+adaptive_thinking = true
 tool_dialect = "claude_edit"
-[dialects."anthropic/claude-sonnet-5".effort_budgets]
+
+[dialects."anthropic/claude-opus-4.6"]
+wire = "anthropic_messages"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+wire_model = "claude-opus-4-6"
+doc_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+context = 1_000_000
+max_output = 128_000
+efforts = ["low", "medium", "high", "max"]
+input = ["text", "image"]
+cache = "control"
+ratio = 3.6
+priced = true
+[dialects."anthropic/claude-opus-4.6".price]
+input_per_mtok = 5.0
+output_per_mtok = 25.0
+cache_read_per_mtok = 0.5
+cache_write_per_mtok = 6.25
+[dialects."anthropic/claude-opus-4.6".flags]
+reasoning_field = "thinking"
+replay_reasoning = true
+adaptive_thinking = true
+tool_dialect = "claude_edit"
+
+[dialects."anthropic/claude-sonnet-4.6"]
+wire = "anthropic_messages"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+wire_model = "claude-sonnet-4-6"
+doc_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+context = 1_000_000
+max_output = 128_000
+efforts = ["low", "medium", "high", "max"]
+input = ["text", "image"]
+cache = "control"
+ratio = 3.6
+priced = true
+[dialects."anthropic/claude-sonnet-4.6".price]
+input_per_mtok = 3.0
+output_per_mtok = 15.0
+cache_read_per_mtok = 0.3
+cache_write_per_mtok = 3.75
+[dialects."anthropic/claude-sonnet-4.6".flags]
+reasoning_field = "thinking"
+replay_reasoning = true
+adaptive_thinking = true
+tool_dialect = "claude_edit"
+
+# Haiku 4.5 predates adaptive thinking (the API answers 400 to it): depth
+# still rides the manual `budget_tokens` budget.
+[dialects."anthropic/claude-haiku-4.5"]
+wire = "anthropic_messages"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+wire_model = "claude-haiku-4-5"
+doc_url = "https://platform.claude.com/docs/en/about-claude/pricing"
+context = 200_000
+max_output = 64_000
+efforts = ["low", "medium", "high"]
+input = ["text", "image"]
+cache = "control"
+ratio = 3.6
+priced = true
+[dialects."anthropic/claude-haiku-4.5".price]
+input_per_mtok = 1.0
+output_per_mtok = 5.0
+cache_read_per_mtok = 0.1
+cache_write_per_mtok = 1.25
+[dialects."anthropic/claude-haiku-4.5".flags]
+reasoning_field = "thinking"
+replay_reasoning = true
+tool_dialect = "claude_edit"
+[dialects."anthropic/claude-haiku-4.5".effort_budgets]
 low = 2048
 medium = 8192
 high = 16_384
-max = 32_768
 
+# ── OpenAI (Responses API: the native wire for GPT-5 reasoning models) ──
+# Implicit prompt caching (`prompt_cache_key` per strand), the Codex patch
+# schema, encrypted reasoning replayed across tool calls.
 [dialects."openai/gpt-5.1"]
-wire = "openai_chat"
+wire = "openai_responses"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
+doc_url = "https://developers.openai.com/api/docs/pricing"
 context = 400_000
 max_output = 128_000
 efforts = ["low", "medium", "high"]
 input = ["text", "image"]
 cache = "key"
 ratio = 4.0
-priced = false
+priced = true
 [dialects."openai/gpt-5.1".price]
 input_per_mtok = 1.25
 output_per_mtok = 10.0
+cache_read_per_mtok = 0.125
 [dialects."openai/gpt-5.1".flags]
-reasoning_field = "reasoning"
-max_tokens_field = "max_completion_tokens"
+replay_reasoning = true
+tool_dialect = "codex_patch"
+
+[dialects."openai/gpt-5.2"]
+wire = "openai_responses"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+doc_url = "https://developers.openai.com/api/docs/pricing"
+context = 400_000
+max_output = 128_000
+efforts = ["low", "medium", "high", "xhigh"]
+input = ["text", "image"]
+cache = "key"
+ratio = 4.0
+priced = true
+[dialects."openai/gpt-5.2".price]
+input_per_mtok = 1.75
+output_per_mtok = 14.0
+cache_read_per_mtok = 0.175
+[dialects."openai/gpt-5.2".flags]
+replay_reasoning = true
+tool_dialect = "codex_patch"
+
+[dialects."openai/gpt-5.4"]
+wire = "openai_responses"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+doc_url = "https://developers.openai.com/api/docs/pricing"
+context = 1_050_000
+max_output = 128_000
+efforts = ["low", "medium", "high", "xhigh"]
+input = ["text", "image"]
+cache = "key"
+ratio = 4.0
+priced = true
+[dialects."openai/gpt-5.4".price]
+input_per_mtok = 2.5
+output_per_mtok = 15.0
+cache_read_per_mtok = 0.25
+[dialects."openai/gpt-5.4".flags]
+replay_reasoning = true
+tool_dialect = "codex_patch"
+
+# ── Google (OpenAI-compatible bridge; WP-09 swaps in the native wire) ──
+[dialects."google/gemini-2.5-pro"]
+wire = "openai_chat"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GEMINI_API_KEY"
+doc_url = "https://ai.google.dev/gemini-api/docs/pricing"
+context = 1_048_576
+max_output = 65_536
+efforts = ["low", "medium", "high"]
+input = ["text", "image"]
+cache = "key"
+ratio = 4.0
+priced = true
+[dialects."google/gemini-2.5-pro".price]
+input_per_mtok = 0.75
+output_per_mtok = 3.75
+cache_read_per_mtok = 0.075
+[dialects."google/gemini-2.5-pro".flags]
+reasoning_field = "reasoning_effort"
+
+[dialects."google/gemini-2.5-flash"]
+wire = "openai_chat"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GEMINI_API_KEY"
+doc_url = "https://ai.google.dev/gemini-api/docs/pricing"
+context = 1_048_576
+max_output = 65_536
+efforts = ["low", "medium", "high"]
+input = ["text", "image"]
+cache = "key"
+ratio = 4.0
+priced = true
+[dialects."google/gemini-2.5-flash".price]
+input_per_mtok = 0.3
+output_per_mtok = 2.5
+cache_read_per_mtok = 0.03
+[dialects."google/gemini-2.5-flash".flags]
+reasoning_field = "reasoning_effort"
+
+# The Gemini 3 Pro line: `gemini-3-pro` itself was a preview shut down on
+# 2026-03-09; the 3.1 Pro preview is the model Google serves for it.
+[dialects."google/gemini-3-pro"]
+wire = "openai_chat"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GEMINI_API_KEY"
+wire_model = "gemini-3.1-pro-preview"
+doc_url = "https://ai.google.dev/gemini-api/docs/pricing"
+context = 1_048_576
+max_output = 65_536
+efforts = ["low", "medium", "high"]
+input = ["text", "image"]
+cache = "key"
+ratio = 4.0
+priced = true
+[dialects."google/gemini-3-pro".price]
+input_per_mtok = 2.0
+output_per_mtok = 12.0
+cache_read_per_mtok = 0.2
+[dialects."google/gemini-3-pro".flags]
+reasoning_field = "reasoning_effort"
+
+# ── Kimi K2.5 / Qwen3 Coder (OpenAI-compatible first-party endpoints) ──
+# Thinking models behind tool loops want `reasoning_content` back.
+[dialects."moonshot/kimi-k2.5"]
+wire = "openai_chat"
+base_url = "https://api.moonshot.cn/v1"
+api_key_env = "MOONSHOT_API_KEY"
+doc_url = "https://platform.moonshot.cn/docs/pricing/chat"
+context = 262_144
+max_output = 262_144
+input = ["text", "image"]
+cache = "key"
+priced = false
+[dialects."moonshot/kimi-k2.5".flags]
+replay_reasoning = true
+
+[dialects."qwen/qwen3-coder"]
+wire = "openai_chat"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+api_key_env = "DASHSCOPE_API_KEY"
+doc_url = "https://help.aliyun.com/zh/model-studio/qwen-coder"
+context = 262_144
+max_output = 65_536
+input = ["text"]
+cache = "key"
+priced = false
+[dialects."qwen/qwen3-coder".flags]
+replay_reasoning = true
 
 [dialects."ollama/qwen3-32b"]
 wire = "openai_chat"
@@ -66,7 +288,7 @@ context = 200_000
 max_output = 100_000
 efforts = ["low", "medium", "high"]
 input = ["text", "image"]
-cache = "off"
+cache = "key"
 ratio = 4.0
 priced = false
 
@@ -78,10 +300,14 @@ context = 200_000
 max_output = 100_000
 efforts = ["low", "medium", "high"]
 input = ["text", "image"]
-cache = "off"
+cache = "key"
 ratio = 4.0
 priced = false
 
+# ── DeepSeek ──────
+# Thinking is on by default and `reasoning_effort` (low / high / max) sets
+# its depth; inside a tool loop the API requires `reasoning_content` back
+# (400 otherwise). Peak-hour list prices (off-peak is half).
 [dialects."deepseek/deepseek-flash"]
 wire = "openai_chat"
 base_url = "https://api.deepseek.com"
@@ -89,12 +315,41 @@ api_key_env = "DEEPSEEK_API_KEY"
 doc_url = "https://api-docs.deepseek.com/quick_start/pricing"
 context = 1_000_000
 max_output = 384_000
+efforts = ["low", "high", "max"]
 input = ["text", "image"]
+cache = "key"
 priced = true
 [dialects."deepseek/deepseek-flash".price]
 input_per_mtok = 0.30
 output_per_mtok = 1.20
+cache_read_per_mtok = 0.006
 [dialects."deepseek/deepseek-flash".flags]
+replay_reasoning = true
+reasoning_field = "reasoning_effort"
+tool_dialect = "claude_edit"
+
+# V4 Pro — the API serves it as `deepseek-v4-pro`. The V3 / R1 lines and
+# their `deepseek-chat` / `deepseek-reasoner` names were discontinued
+# 2026-07-24: there is no first-party model left to point them at.
+[dialects."deepseek/deepseek-v4"]
+wire = "openai_chat"
+base_url = "https://api.deepseek.com"
+api_key_env = "DEEPSEEK_API_KEY"
+wire_model = "deepseek-v4-pro"
+doc_url = "https://api-docs.deepseek.com/quick_start/pricing"
+context = 1_048_576
+max_output = 384_000
+efforts = ["low", "high", "max"]
+input = ["text"]
+cache = "key"
+priced = true
+[dialects."deepseek/deepseek-v4".price]
+input_per_mtok = 1.32
+output_per_mtok = 3.96
+cache_read_per_mtok = 0.044
+[dialects."deepseek/deepseek-v4".flags]
+replay_reasoning = true
+reasoning_field = "reasoning_effort"
 tool_dialect = "claude_edit"
 
 # z.ai GLM-5.3 family: thinking is always on (thinking.type accepts only
@@ -131,6 +386,28 @@ output_per_mtok = 0.25
 [dialects."zai/glm-5.3-flash".flags]
 reasoning_field = "reasoning_effort"
 
+# GLM-5.4: the same always-on thinking and `reasoning_effort` depth control
+# as 5.3, multimodal input, implicit context caching; thinking is replayed
+# inside tool loops.
+[dialects."zai/glm-5.4"]
+wire = "openai_chat"
+base_url = "https://api.z.ai/api/paas/v4"
+api_key_env = "ZHIPU_API_KEY"
+doc_url = "https://docs.z.ai/guides/overview/pricing"
+context = 1000000
+max_output = 131072
+efforts = ["low", "high", "max"]
+input = ["text", "image"]
+cache = "key"
+priced = true
+[dialects."zai/glm-5.4".price]
+input_per_mtok = 1.4
+output_per_mtok = 4.4
+cache_read_per_mtok = 0.26
+[dialects."zai/glm-5.4".flags]
+reasoning_field = "reasoning_effort"
+replay_reasoning = true
+
 [dialects."zai-coding-plan/glm-5.3"]
 wire = "openai_chat"
 base_url = "https://api.z.ai/api/coding/paas/v4"
@@ -155,6 +432,22 @@ priced = false
 [dialects."zai-coding-plan/glm-5.3-flash".flags]
 reasoning_field = "reasoning_effort"
 
+# The Coding Plan tier of GLM-5.4: subscription, so never per-token priced.
+[dialects."zai-coding-plan/glm-5.4"]
+wire = "openai_chat"
+base_url = "https://api.z.ai/api/coding/paas/v4"
+api_key_env = "ZHIPU_API_KEY"
+doc_url = "https://docs.z.ai/devpack/overview"
+context = 1000000
+max_output = 131072
+efforts = ["low", "high", "max"]
+input = ["text", "image"]
+cache = "key"
+priced = false
+[dialects."zai-coding-plan/glm-5.4".flags]
+reasoning_field = "reasoning_effort"
+replay_reasoning = true
+
 [dialects."openrouter/z-ai/glm-5.3"]
 wire = "openai_chat"
 base_url = "https://openrouter.ai/api/v1"
@@ -168,7 +461,7 @@ priced = true
 input_per_mtok = 1.4
 output_per_mtok = 4.4
 [dialects."openrouter/z-ai/glm-5.3".flags]
-reasoning_field = "reasoning_effort"
+reasoning_field = "reasoning"
 
 [dialects."openrouter/z-ai/glm-5.3-flash"]
 wire = "openai_chat"
@@ -183,7 +476,28 @@ priced = true
 input_per_mtok = 0.075
 output_per_mtok = 0.25
 [dialects."openrouter/z-ai/glm-5.3-flash".flags]
-reasoning_field = "reasoning_effort"
+reasoning_field = "reasoning"
+
+# GLM-5.4 behind OpenRouter: the gateway's unified `reasoning: {effort}`
+# object carries the level.
+[dialects."openrouter/z-ai/glm-5.4"]
+wire = "openai_chat"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+doc_url = "https://openrouter.ai/models"
+context = 1048576
+max_output = 131072
+efforts = ["low", "high", "max"]
+input = ["text", "image"]
+cache = "key"
+priced = true
+[dialects."openrouter/z-ai/glm-5.4".price]
+input_per_mtok = 1.4
+output_per_mtok = 4.4
+cache_read_per_mtok = 0.26
+[dialects."openrouter/z-ai/glm-5.4".flags]
+reasoning_field = "reasoning"
+replay_reasoning = true
 
 # ── Claude plans (MODEL-01): subscription auth via ka-passport ──────
 # `auth = "passport"`: the bearer token comes from the registered
@@ -195,8 +509,8 @@ reasoning_field = "reasoning_effort"
 wire = "anthropic_messages"
 base_url = "https://api.anthropic.com"
 auth = "passport"
-context = 200_000
-max_output = 64_000
+context = 1_000_000
+max_output = 128_000
 efforts = ["low", "medium", "high", "max"]
 input = ["text", "image"]
 cache = "control"
@@ -204,13 +518,11 @@ ratio = 3.6
 priced = false
 [dialects."claude-plan/claude-sonnet-5".flags]
 reasoning_field = "thinking"
+replay_reasoning = true
+adaptive_thinking = true
 tool_dialect = "claude_edit"
-[dialects."claude-plan/claude-sonnet-5".effort_budgets]
-low = 2048
-medium = 8192
-high = 16_384
-max = 32_768
 
+# Opus 4 predates adaptive thinking: the manual budget still applies.
 [dialects."claude-plan/claude-opus-4"]
 wire = "anthropic_messages"
 base_url = "https://api.anthropic.com"
@@ -224,6 +536,7 @@ ratio = 3.6
 priced = false
 [dialects."claude-plan/claude-opus-4".flags]
 reasoning_field = "thinking"
+replay_reasoning = true
 tool_dialect = "claude_edit"
 
 [dialects."claude-plan/claude-opus-4".effort_budgets]
