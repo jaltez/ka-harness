@@ -475,6 +475,24 @@ pub enum ToolDialect {
     CodexPatch,
 }
 
+/// Transport preference for the `openai_responses` wire.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    /// Plain HTTP SSE requests (`POST /responses`); backwards compatible default.
+    #[default]
+    Sse,
+    /// Prefer a persistent RFC 6455 WebSocket connection, falling back to
+    /// HTTP SSE when the upgrade or stream fails.
+    Websocket,
+    /// Try WebSocket first and fall back to HTTP SSE transparently.
+    Auto,
+}
+
+fn transport_is_default(transport: &Transport) -> bool {
+    matches!(transport, Transport::Sse)
+}
+
 /// Per-model behavioral flags — the growing dialect system.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -520,6 +538,11 @@ pub struct Flags {
     /// `budget_tokens`), which Claude 4.7+ models reject with a 400.
     #[serde(default)]
     pub adaptive_thinking: bool,
+    /// Transport for the `openai_responses` wire: `"sse"` (default),
+    /// `"websocket"` (persistent RFC 6455 with SSE fallback), or `"auto"`
+    /// (try WebSocket first, fall back to HTTP SSE transparently).
+    #[serde(default, skip_serializing_if = "transport_is_default")]
+    pub transport: Transport,
     /// Override the credential header for gateway providers: `"api-key"`
     /// sends `api-key: <token>` (Azure OpenAI / Azure AI Foundry), while
     /// `"authorization"` / `"bearer"` forces `Authorization: Bearer`.
@@ -738,8 +761,11 @@ mod embedded_data {
         /// wire, cache, discovery, priced, replay_reasoning, structured,
         /// tools, server_search, tool_dialect and strict_tools, packed
         /// two bits or one; bit 14 is adaptive_thinking, bit 15 is the
-        /// high wire bit (`google_gemini` = 3, `aws_bedrock` = 4)
+        /// high wire bit (`google_gemini` = 3, `aws_bedrock` = 4).
+        /// The pad byte at offset 30 carries the transport code
+        /// (`0` = sse, `1` = websocket, `2` = auto).
         pub bits: u16,
+        pub transport: u8,
         pub context: u32,
         pub max_output: u32,
         pub ratio_bits: u32,
@@ -779,6 +805,7 @@ mod embedded_data {
             input_len: u8_at(blob, at + 25),
             budgets_len: u8_at(blob, at + 26),
             bits: u16_at(blob, at + 28),
+            transport: u8_at(blob, at + 30),
             context: u32_at(blob, at + 32),
             max_output: u32_at(blob, at + 36),
             ratio_bits: u32_at(blob, at + 40),
@@ -866,6 +893,11 @@ mod embedded_data {
             };
             let strict_tools = (row.bits & (1 << 13)) != 0;
             let adaptive_thinking = (row.bits & (1 << 14)) != 0;
+            let transport = match row.transport {
+                1 => super::Transport::Websocket,
+                2 => super::Transport::Auto,
+                _ => super::Transport::Sse,
+            };
 
             let es = row.efforts_start as usize;
             let efforts: Vec<String> = (0..row.efforts_len as usize)
@@ -924,6 +956,7 @@ mod embedded_data {
                         tool_dialect,
                         strict_tools,
                         adaptive_thinking,
+                        transport,
                         auth_header: opt_str_at(row.auth_header),
                         api_version: opt_str_at(row.api_version),
                     },
@@ -1878,6 +1911,32 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains("bogus_key"), "got: {err}");
+    }
+
+    #[test]
+    fn transport_flag_parses_strictly_with_sse_default() {
+        let c = Catalog::parse(concat!(
+            "[dialects.\"a/default\"]\nwire = \"openai_responses\"\n",
+            "[dialects.\"a/ws\"]\nwire = \"openai_responses\"\n",
+            "[dialects.\"a/ws\".flags]\ntransport = \"websocket\"\n",
+            "[dialects.\"a/auto\"]\nwire = \"openai_responses\"\n",
+            "[dialects.\"a/auto\".flags]\ntransport = \"auto\"\n",
+        ))
+        .unwrap();
+        assert_eq!(c.get("a/default").unwrap().flags.transport, Transport::Sse);
+        assert_eq!(c.get("a/ws").unwrap().flags.transport, Transport::Websocket);
+        assert_eq!(c.get("a/auto").unwrap().flags.transport, Transport::Auto);
+        // default Sse stays out of serialized rows (runtime catalog compatibility)
+        let text = toml::to_string(c.get("a/default").unwrap()).unwrap();
+        assert!(!text.contains("transport"), "{text}");
+        let text = toml::to_string(c.get("a/ws").unwrap()).unwrap();
+        assert!(text.contains("transport = \"websocket\""), "{text}");
+        let err = Catalog::parse(concat!(
+            "[dialects.\"a/bad\"]\nwire = \"openai_responses\"\n",
+            "[dialects.\"a/bad\".flags]\ntransport = \"grpc\"\n",
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("transport"), "{err}");
     }
 
     #[test]

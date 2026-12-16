@@ -194,6 +194,7 @@ fn generate() -> Result<(), String> {
             adaptive_thinking,
             auth_header,
             api_version,
+            transport,
         ) = if let Some(f_v) = tbl.get("flags") {
             let ft = f_v
                 .as_table()
@@ -212,6 +213,7 @@ fn generate() -> Result<(), String> {
                         | "adaptive_thinking"
                         | "auth_header"
                         | "api_version"
+                        | "transport"
                 ) {
                     return Err(format!("{selector}: unknown flags key {k:?}"));
                 }
@@ -221,6 +223,12 @@ fn generate() -> Result<(), String> {
                 Some("claude_edit") => 1,
                 Some("codex_patch") => 2,
                 Some(other) => return Err(format!("{selector}: unknown tool_dialect {other:?}")),
+            };
+            let transport: u8 = match opt_str(ft, "transport", selector)? {
+                None | Some("sse") => 0,
+                Some("websocket") => 1,
+                Some("auto") => 2,
+                Some(other) => return Err(format!("{selector}: unknown transport {other:?}")),
             };
             (
                 opt_str_id(ft, "reasoning_field", selector, &mut pool)?,
@@ -235,6 +243,7 @@ fn generate() -> Result<(), String> {
                 opt_bool(ft, "adaptive_thinking", selector)?.unwrap_or(false),
                 opt_str_id(ft, "auth_header", selector, &mut pool)?,
                 opt_str_id(ft, "api_version", selector, &mut pool)?,
+                transport,
             )
         } else {
             // When `[flags]` table is absent, serde uses `Flags::default()` (`structured: false`).
@@ -250,6 +259,7 @@ fn generate() -> Result<(), String> {
                 false,
                 u16::MAX,
                 u16::MAX,
+                0,
             )
         };
 
@@ -288,7 +298,7 @@ fn generate() -> Result<(), String> {
         }
         packed_rows.extend_from_slice(&[efforts_len, input_len, budgets_len, 0]);
         packed_rows.extend_from_slice(&packed_bits.to_le_bytes());
-        packed_rows.extend_from_slice(&[0, 0]);
+        packed_rows.extend_from_slice(&[transport, 0]);
         for scalar in [context, max_output, ratio.to_bits()] {
             packed_rows.extend_from_slice(&scalar.to_le_bytes());
         }

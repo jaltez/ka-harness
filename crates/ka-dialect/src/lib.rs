@@ -17,9 +17,11 @@ pub mod wire_bedrock;
 pub mod wire_gemini;
 pub mod wire_openai;
 pub mod wire_responses;
+pub mod ws;
 
 pub use dialects::{
-    Catalog, Dialect, Discovery, Selector, SelectorError, ToolDialect, Wire, parse_selector,
+    Catalog, Dialect, Discovery, Selector, SelectorError, ToolDialect, Transport, Wire,
+    parse_selector,
 };
 
 pub use discovery::{FoundModel, discover_lmstudio, discover_ollama, discover_openai_compatible};

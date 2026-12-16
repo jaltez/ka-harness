@@ -14,6 +14,12 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+# WP-10 WebSocket transport: already in ka-harness's reqwest graph, so
+# zero new crate names enter the dependency contract.
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+webpki-roots = { workspace = true }
+getrandom = { workspace = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 keyring = { workspace = true }
 # inflates the build-time compiled catalog (embedded_catalog.deflate);

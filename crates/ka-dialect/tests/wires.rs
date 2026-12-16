@@ -7,6 +7,7 @@
 
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use ka_dialect::dialects::{Catalog, Dialect};
 use ka_dialect::speaker::{SpeakRequest, Speaker, StreamEvent, TurnMessage, TurnRole};
@@ -5219,4 +5220,519 @@ fn google_provider_registry_uses_the_native_gemini_wire() {
     assert_eq!(p.base_url, "https://generativelanguage.googleapis.com");
     let d = providers::synthetic_dialect(p, "gemini-2.5-pro");
     assert_eq!(d.wire, ka_dialect::Wire::GoogleGemini);
+}
+
+// ------------------------------------------------- websocket transport
+
+/// One accepted TCP connection with a tiny buffered reader so the fixtures
+/// can parse HTTP heads and RFC 6455 frames off the same socket.
+struct FixtureConn {
+    sock: tokio::net::TcpStream,
+    buf: Vec<u8>,
+}
+
+impl FixtureConn {
+    fn new(sock: tokio::net::TcpStream) -> Self {
+        Self {
+            sock,
+            buf: Vec::new(),
+        }
+    }
+
+    async fn fill(&mut self) -> bool {
+        let mut tmp = [0u8; 8192];
+        let read =
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.sock.read(&mut tmp)).await;
+        match read {
+            Ok(Ok(n)) if n > 0 => {
+                self.buf.extend_from_slice(&tmp[..n]);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    async fn read_exact_n(&mut self, n: usize) -> Option<Vec<u8>> {
+        while self.buf.len() < n {
+            if !self.fill().await {
+                return None;
+            }
+        }
+        Some(self.buf.drain(..n).collect())
+    }
+
+    async fn read_http_head(&mut self) -> Option<String> {
+        loop {
+            if let Some(pos) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head: Vec<u8> = self.buf.drain(..pos + 4).collect();
+                return String::from_utf8(head).ok();
+            }
+            if !self.fill().await {
+                return None;
+            }
+        }
+    }
+
+    async fn read_client_frame(&mut self) -> Option<(bool, u8, Vec<u8>)> {
+        let head = self.read_exact_n(2).await?;
+        let fin = head[0] & 0x80 != 0;
+        let opcode = head[0] & 0x0f;
+        let masked = head[1] & 0x80 != 0;
+        let len_code = head[1] & 0x7f;
+        let len = if len_code < 126 {
+            len_code as usize
+        } else if len_code == 126 {
+            let bytes: [u8; 2] = self.read_exact_n(2).await?.try_into().unwrap();
+            u16::from_be_bytes(bytes) as usize
+        } else {
+            let bytes: [u8; 8] = self.read_exact_n(8).await?.try_into().unwrap();
+            u64::from_be_bytes(bytes) as usize
+        };
+        let mask = if masked {
+            Some(self.read_exact_n(4).await?)
+        } else {
+            None
+        };
+        let mut payload = self.read_exact_n(len).await?;
+        if let Some(mask) = mask {
+            for (i, byte) in payload.iter_mut().enumerate() {
+                *byte ^= mask[i % 4];
+            }
+        }
+        Some((fin, opcode, payload))
+    }
+}
+
+/// Unmasked server-to-client frame (FIN bit + opcode + RFC 6455 length).
+fn server_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 10);
+    out.push(if fin { 0x80 } else { 0 } | opcode);
+    let len = payload.len();
+    if len < 126 {
+        out.push(len as u8);
+    } else if len <= u16::MAX as usize {
+        out.push(126);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+fn server_text(text: &str) -> Vec<u8> {
+    server_frame(true, 0x1, text.as_bytes())
+}
+
+/// Validate the client's upgrade request and reply with a correct
+/// `Sec-WebSocket-Accept`; returns the request target.
+async fn upgrade_conn(conn: &mut FixtureConn) -> Option<String> {
+    let head = conn.read_http_head().await?;
+    let mut lines = head.lines();
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    assert_eq!(parts.next(), Some("GET"));
+    let target = parts.next()?.to_string();
+    let mut headers = std::collections::HashMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    assert_eq!(
+        headers.get("upgrade").map(String::as_str),
+        Some("websocket"),
+        "{head}"
+    );
+    assert!(
+        headers
+            .get("connection")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("upgrade")),
+        "{head}"
+    );
+    assert_eq!(
+        headers.get("sec-websocket-version").map(String::as_str),
+        Some("13"),
+        "{head}"
+    );
+    assert_eq!(
+        headers.get("authorization").map(String::as_str),
+        Some("Bearer k-test-token"),
+        "{head}"
+    );
+    let key = headers
+        .get("sec-websocket-key")
+        .expect("Sec-WebSocket-Key header");
+    let accept = ka_dialect::ws::accept_key(key);
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    conn.sock.write_all(response.as_bytes()).await.unwrap();
+    Some(target)
+}
+
+struct WsTestLog {
+    connections: AtomicUsize,
+    close_received: AtomicBool,
+    close_notify: tokio::sync::Notify,
+    bodies: Mutex<Vec<serde_json::Value>>,
+}
+
+impl WsTestLog {
+    fn new() -> Self {
+        Self {
+            connections: AtomicUsize::new(0),
+            close_received: AtomicBool::new(false),
+            close_notify: tokio::sync::Notify::new(),
+            bodies: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_websocket_reuses_connection_across_turns_and_sends_close_on_drop() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log = Arc::new(WsTestLog::new());
+    let srv_log = log.clone();
+    let server = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            srv_log.connections.fetch_add(1, Ordering::SeqCst);
+            let conn_log = srv_log.clone();
+            tokio::spawn(async move {
+                let mut conn = FixtureConn::new(sock);
+                let Some(target) = upgrade_conn(&mut conn).await else {
+                    return;
+                };
+                assert_eq!(target, "/v1/responses");
+                let mut turn = 0usize;
+                loop {
+                    let Some((_fin, opcode, payload)) = conn.read_client_frame().await else {
+                        return;
+                    };
+                    match opcode {
+                        0x1 => {
+                            let value: serde_json::Value =
+                                serde_json::from_slice(&payload).unwrap();
+                            assert_eq!(value["type"], "response.create");
+                            assert_eq!(value["model"], "m");
+                            turn += 1;
+                            conn_log.bodies.lock().push(value);
+                            let events = [
+                                format!(
+                                    r#"{{"type":"response.output_text.delta","delta":"turn-{turn}"}}"#
+                                ),
+                                r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}"#.to_string(),
+                            ];
+                            for evt in events {
+                                conn.sock.write_all(&server_text(&evt)).await.unwrap();
+                            }
+                        }
+                        0x8 => {
+                            conn_log.close_received.store(true, Ordering::SeqCst);
+                            conn_log.close_notify.notify_one();
+                            let _ = conn.sock.write_all(&server_frame(true, 0x8, &[])).await;
+                            let _ = conn.sock.shutdown().await;
+                            return;
+                        }
+                        _ => return,
+                    }
+                }
+            });
+        }
+    });
+
+    let dialect = dialect_for(
+        "openai_responses",
+        addr,
+        "[dialects.\"test/m\".flags]\ntransport = \"websocket\"\n",
+    );
+    let speaker = OpenaiResponses::new();
+    let first = collect(&speaker, request(dialect.clone(), "first")).await;
+    let second = collect(&speaker, request(dialect, "second")).await;
+    let text_of = |events: &[StreamEvent]| -> String {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(text_of(&first), "turn-1");
+    assert_eq!(text_of(&second), "turn-2");
+    assert!(matches!(first.last(), Some(StreamEvent::Finished { .. })));
+    assert!(matches!(second.last(), Some(StreamEvent::Finished { .. })));
+    assert_eq!(
+        log.connections.load(Ordering::SeqCst),
+        1,
+        "both turns must reuse one TCP connection"
+    );
+    let bodies = log.bodies.lock().clone();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["instructions"], "first");
+    assert_eq!(bodies[1]["instructions"], "second");
+    assert_eq!(bodies[0]["input"][0]["content"], "hi");
+
+    drop(speaker);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        log.close_notify.notified(),
+    )
+    .await
+    .expect("client must send a close frame when dropped");
+    assert!(log.close_received.load(Ordering::SeqCst));
+    server.abort();
+}
+
+#[tokio::test]
+async fn responses_websocket_handles_ping_pong_and_large_fragmented_frames() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let pongs: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let srv_pongs = pongs.clone();
+    let big = "k".repeat(70_000);
+    let big_expected = big.clone();
+    let server = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut conn = FixtureConn::new(sock);
+        assert_eq!(
+            upgrade_conn(&mut conn).await.as_deref(),
+            Some("/v1/responses")
+        );
+        let (_fin, opcode, _payload) = conn.read_client_frame().await.unwrap();
+        assert_eq!(opcode, 0x1);
+
+        let event = serde_json::json!({
+            "type": "response.output_text.delta",
+            "delta": big,
+        })
+        .to_string();
+        let bytes = event.as_bytes();
+        // first fragment > 65 KiB exercises the 64-bit length encoding
+        let first = 66_000.min(bytes.len());
+        let second = 69_000.min(bytes.len());
+        conn.sock
+            .write_all(&server_frame(false, 0x1, &bytes[..first]))
+            .await
+            .unwrap();
+        conn.sock
+            .write_all(&server_frame(true, 0x9, b"ka-ping"))
+            .await
+            .unwrap();
+        // client must answer the ping while reassembling the message
+        let Some((_fin, pong_opcode, pong_payload)) = conn.read_client_frame().await else {
+            panic!("client did not answer ping");
+        };
+        assert_eq!(pong_opcode, 0xA);
+        assert_eq!(pong_payload.as_slice(), b"ka-ping");
+        srv_pongs.lock().push(pong_payload);
+        conn.sock
+            .write_all(&server_frame(false, 0x0, &bytes[first..second]))
+            .await
+            .unwrap();
+        conn.sock
+            .write_all(&server_frame(true, 0x0, &bytes[second..]))
+            .await
+            .unwrap();
+        let completed = r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2,"output_tokens":2}}}"#;
+        conn.sock.write_all(&server_text(completed)).await.unwrap();
+        let _ = conn.read_client_frame().await;
+    });
+
+    let dialect = dialect_for(
+        "openai_responses",
+        addr,
+        "[dialects.\"test/m\".flags]\ntransport = \"auto\"\n",
+    );
+    let events = collect(&OpenaiResponses::new(), request(dialect, "")).await;
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, big_expected);
+    assert!(matches!(events.last(), Some(StreamEvent::Finished { .. })));
+    let pongs = pongs.lock();
+    assert_eq!(pongs.len(), 1);
+    assert_eq!(pongs[0].as_slice(), b"ka-ping");
+    drop(pongs);
+    server.abort();
+}
+
+#[derive(Clone, Copy)]
+enum WsReject {
+    Status(u16),
+    ConnectionError,
+    BadAccept,
+}
+
+/// Accept connections until dropped: GET upgrades get the configured
+/// rejection (or a broken handshake), POST requests get the canned SSE body.
+async fn serve_ws_reject_then_sse(
+    reject: WsReject,
+) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let srv_log = log.clone();
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            let log = srv_log.clone();
+            tokio::spawn(async move {
+                let mut conn = FixtureConn::new(sock);
+                let Some(head) = conn.read_http_head().await else {
+                    return;
+                };
+                let request_line = head.lines().next().unwrap_or_default().to_string();
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let target = parts.next().unwrap_or_default().to_string();
+                if method == "GET" {
+                    log.lock().push(format!("GET {target}"));
+                    match reject {
+                        WsReject::Status(status) => {
+                            let response = format!(
+                                "HTTP/1.1 {status} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = conn.sock.write_all(response.as_bytes()).await;
+                            let _ = conn.sock.shutdown().await;
+                        }
+                        WsReject::ConnectionError => {
+                            let _ = conn.sock.shutdown().await;
+                        }
+                        WsReject::BadAccept => {
+                            let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: invalid-accept\r\n\r\n";
+                            let _ = conn.sock.write_all(response.as_bytes()).await;
+                            // A client that accepted the bad handshake would
+                            // send a frame here; record that rather than hang.
+                            if let Ok(Some(_frame)) = tokio::time::timeout(
+                                std::time::Duration::from_millis(150),
+                                conn.read_exact_n(2),
+                            )
+                            .await
+                            {
+                                log.lock().push("bad-accept-client-frame".into());
+                            }
+                            let _ = conn.sock.shutdown().await;
+                        }
+                    }
+                } else if method == "POST" {
+                    log.lock().push(format!("POST {target}"));
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once(':').and_then(|(k, v)| {
+                                k.trim()
+                                    .eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                        })
+                        .unwrap_or(0);
+                    let _ = conn.read_exact_n(content_len).await;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{RESPONSES_BASIC}"
+                    );
+                    let _ = conn.sock.write_all(response.as_bytes()).await;
+                    let _ = conn.sock.shutdown().await;
+                }
+            });
+        }
+    });
+    (addr, log)
+}
+
+fn text_events(events: &[StreamEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn responses_websocket_falls_back_to_sse_on_upgrade_failures() {
+    for mode in ["auto", "websocket"] {
+        for status in [404u16, 426, 501] {
+            let (addr, log) = serve_ws_reject_then_sse(WsReject::Status(status)).await;
+            let dialect = dialect_for(
+                "openai_responses",
+                addr,
+                &format!("[dialects.\"test/m\".flags]\ntransport = \"{mode}\"\n"),
+            );
+            let events = collect(&OpenaiResponses::new(), request(dialect, "fallback")).await;
+            assert_eq!(
+                text_events(&events),
+                "Hello ka",
+                "{mode}/{status}: {events:?}"
+            );
+            assert!(
+                matches!(events.last(), Some(StreamEvent::Finished { .. })),
+                "{mode}/{status}: {events:?}"
+            );
+            let entries = log.lock().clone();
+            assert!(
+                entries.iter().any(|e| e == "GET /v1/responses"),
+                "{mode}/{status}: {entries:?}"
+            );
+            assert!(
+                entries.iter().any(|e| e == "POST /v1/responses"),
+                "{mode}/{status}: {entries:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn responses_websocket_falls_back_on_connection_error_and_bad_accept() {
+    for reject in [WsReject::ConnectionError, WsReject::BadAccept] {
+        let (addr, log) = serve_ws_reject_then_sse(reject).await;
+        let dialect = dialect_for(
+            "openai_responses",
+            addr,
+            "[dialects.\"test/m\".flags]\ntransport = \"websocket\"\n",
+        );
+        let events = collect(&OpenaiResponses::new(), request(dialect, "")).await;
+        assert_eq!(text_events(&events), "Hello ka", "{events:?}");
+        assert!(matches!(events.last(), Some(StreamEvent::Finished { .. })));
+        let entries = log.lock().clone();
+        assert!(
+            entries.iter().any(|e| e == "GET /v1/responses"),
+            "{entries:?}"
+        );
+        assert!(
+            entries.iter().any(|e| e == "POST /v1/responses"),
+            "{entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|e| e == "bad-accept-client-frame"),
+            "client must verify Sec-WebSocket-Accept: {entries:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn responses_default_and_sse_transport_never_upgrade() {
+    for extra in ["", "[dialects.\"test/m\".flags]\ntransport = \"sse\"\n"] {
+        let (addr, log) = serve_ws_reject_then_sse(WsReject::Status(426)).await;
+        let dialect = dialect_for("openai_responses", addr, extra);
+        let events = collect(&OpenaiResponses::new(), request(dialect, "")).await;
+        assert_eq!(text_events(&events), "Hello ka", "{events:?}");
+        assert!(matches!(events.last(), Some(StreamEvent::Finished { .. })));
+        let entries = log.lock().clone();
+        assert!(
+            entries.iter().any(|e| e == "POST /v1/responses"),
+            "{entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|e| e.starts_with("GET ")),
+            "sse transport must not attempt a WebSocket upgrade: {entries:?}"
+        );
+    }
 }

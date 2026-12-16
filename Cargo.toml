@@ -54,6 +54,12 @@ regex = { version = "1", default-features = false, features = [
 ] }
 ignore = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+# WP-10: RFC 6455 WebSocket transport for openai_responses reuses the
+# exact TLS stack reqwest already brings in (ring + webpki-roots); these
+# add zero new crate names to the ka binary dependency graph.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 # Pure-Rust inflate backend only: PDF FlateDecode + ZIP deflate +
 # gzip for the read hand's rich readers (no C miniz, no zlib-ng).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

@@ -5,21 +5,26 @@
 //! frames instead of chat chunks.
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
 
 use ka_protocol::Stop;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use crate::client::{KeyRotation, WireError, next_chunk, post_sse_with_keys};
-use crate::dialects::Cache;
+use crate::dialects::{Cache, Transport};
 use crate::json_repair::repair_json;
 use crate::speaker::{SpeakRequest, Speaker, StreamEvent, ToolCall, speak_failed};
-use crate::sse::SseParser;
+use crate::sse::{SseEvent, SseParser};
+use crate::ws::WsConn;
 
 /// Speaker for `wire = "openai_responses"` dialects.
 #[derive(Debug, Clone)]
 pub struct OpenaiResponses {
     client: reqwest::Client,
+    /// One warm WebSocket connection reused across consecutive turns.
+    ws: Arc<tokio::sync::Mutex<Option<WsConn>>>,
 }
 
 impl OpenaiResponses {
@@ -30,7 +35,10 @@ impl OpenaiResponses {
             .user_agent(concat!("ka/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_default();
-        Self { client }
+        Self {
+            client,
+            ws: Arc::new(tokio::sync::Mutex::new(None)),
+        }
     }
 }
 
@@ -47,7 +55,7 @@ impl Speaker for OpenaiResponses {
         out: mpsc::Sender<StreamEvent>,
     ) -> crate::speaker::SpeakFuture<'a> {
         Box::pin(async move {
-            if let Err(e) = speak_responses(&self.client, &req, &out).await {
+            if let Err(e) = speak_responses(&self.client, &self.ws, &req, &out).await {
                 let _ = out.send(speak_failed(e)).await;
             }
         })
@@ -56,6 +64,7 @@ impl Speaker for OpenaiResponses {
 
 async fn speak_responses(
     client: &reqwest::Client,
+    ws_slot: &tokio::sync::Mutex<Option<WsConn>>,
     req: &SpeakRequest,
     out: &mpsc::Sender<StreamEvent>,
 ) -> Result<(), WireError> {
@@ -294,6 +303,24 @@ async fn speak_responses(
         }
     }
 
+    if dialect.flags.transport != Transport::Sse
+        && let Some(ws_url) = websocket_url(&url)
+    {
+        let ws_headers: Vec<(String, String)> = headers
+            .iter()
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("content-type"))
+            .cloned()
+            .collect();
+        if matches!(
+            speak_websocket(ws_slot, &ws_url, &ws_headers, &body, dialect, out).await?,
+            WsAttempt::Completed
+        ) {
+            return Ok(());
+        }
+        // WebSocket upgrade/stream failed before any output reached the
+        // consumer: drop through to the standard HTTP SSE path below.
+    }
+
     let resp = post_sse_with_keys(
         client,
         &url,
@@ -307,87 +334,293 @@ async fn speak_responses(
 
     let mut parser = SseParser::new();
     let mut stream = resp.bytes_stream();
-    let mut usage = ka_protocol::Usage::default();
-    let mut stop = Stop::Done;
-    // function calls accumulate across argument deltas, keyed by item_id
-    let mut calls: Vec<PendingItem> = Vec::new();
-    let mut saw_any_event = false;
-    let mut saw_terminal = false;
-    let replay = dialect.flags.replay_reasoning;
+    let mut state = ResponsesState::new(dialect);
 
     let mut first_chunk = true;
     while let Some(chunk) = next_chunk(&mut stream, first_chunk, dialect).await? {
         first_chunk = false;
         for evt in parser.feed(&chunk) {
-            handle_responses_event(
-                &evt,
-                &mut calls,
-                &mut usage,
-                &mut stop,
-                &mut saw_any_event,
-                &mut saw_terminal,
-                replay,
-                out,
-            )
-            .await?;
+            state.handle(&evt, out).await?;
         }
     }
     for evt in parser.finish() {
         // trailing frame without a final blank line: drain through the same
         // handler so Stop::Length, usage, output_item.done, and failed/error
         // events are never dropped
+        state.handle(&evt, out).await?;
+    }
+    state.finish(out).await
+}
+
+enum WsAttempt {
+    Completed,
+    Fallback,
+}
+
+/// Shared event accumulator feeding both transport paths through the same
+/// `handle_responses_event` parser.
+struct ResponsesState {
+    usage: ka_protocol::Usage,
+    stop: Stop,
+    calls: Vec<PendingItem>,
+    saw_any_event: bool,
+    saw_terminal: bool,
+    replay: bool,
+    /// True once a consumer-visible delta/reasoning item was emitted (a
+    /// later transport failure must not replay the request and duplicate it).
+    emitted: bool,
+}
+
+impl ResponsesState {
+    fn new(dialect: &crate::Dialect) -> Self {
+        Self {
+            usage: ka_protocol::Usage::default(),
+            stop: Stop::Done,
+            calls: Vec::new(),
+            saw_any_event: false,
+            saw_terminal: false,
+            replay: dialect.flags.replay_reasoning,
+            emitted: false,
+        }
+    }
+
+    async fn handle(
+        &mut self,
+        evt: &SseEvent,
+        out: &mpsc::Sender<StreamEvent>,
+    ) -> Result<(), WireError> {
         handle_responses_event(
-            &evt,
-            &mut calls,
-            &mut usage,
-            &mut stop,
-            &mut saw_any_event,
-            &mut saw_terminal,
-            replay,
+            evt,
+            &mut self.calls,
+            &mut self.usage,
+            &mut self.stop,
+            &mut self.saw_any_event,
+            &mut self.saw_terminal,
+            self.replay,
+            &mut self.emitted,
             out,
         )
-        .await?;
+        .await
     }
 
-    if !saw_any_event {
-        return Err(WireError {
-            class: ka_protocol::ErrorClass::Protocol,
-            retryable: false,
-            message: "empty stream".to_string(),
-        });
-    }
-    // A clean EOF is not a completed turn: without response.completed,
-    // response.incomplete, or [DONE], the provider may have cut the
-    // stream mid-answer.
-    if !saw_terminal {
-        return Err(WireError::network(
-            "stream ended without response.completed/incomplete or [DONE]",
-        ));
-    }
-
-    // Emit complete calls (deduped by call_id, falling back to item_id
-    // when parallel calls ship without one, arguments repaired).
-    let mut seen: HashSet<String> = HashSet::new();
-    for pending in calls {
-        let key = dedup_key(&pending.call_id, &pending.item_id);
-        if pending.tool.is_empty() || !seen.insert(key) {
-            continue;
+    async fn finish(self, out: &mpsc::Sender<StreamEvent>) -> Result<(), WireError> {
+        if !self.saw_any_event {
+            return Err(WireError {
+                class: ka_protocol::ErrorClass::Protocol,
+                retryable: false,
+                message: "empty stream".to_string(),
+            });
         }
-        let id = if pending.call_id.is_empty() {
-            pending.item_id
-        } else {
-            pending.call_id
-        };
-        out.send(StreamEvent::Call(ToolCall {
-            id,
-            tool: pending.tool,
-            arguments: repair_json(&pending.args),
-        }))
+        // A clean EOF is not a completed turn: without response.completed,
+        // response.incomplete, or [DONE], the provider may have cut the
+        // stream mid-answer.
+        if !self.saw_terminal {
+            return Err(WireError::network(
+                "stream ended without response.completed/incomplete or [DONE]",
+            ));
+        }
+
+        // Emit complete calls (deduped by call_id, falling back to item_id
+        // when parallel calls ship without one, arguments repaired).
+        let mut seen: HashSet<String> = HashSet::new();
+        for pending in self.calls {
+            let key = dedup_key(&pending.call_id, &pending.item_id);
+            if pending.tool.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            let id = if pending.call_id.is_empty() {
+                pending.item_id
+            } else {
+                pending.call_id
+            };
+            out.send(StreamEvent::Call(ToolCall {
+                id,
+                tool: pending.tool,
+                arguments: repair_json(&pending.args),
+            }))
+            .await
+            .ok();
+        }
+        out.send(StreamEvent::Finished {
+            stop: self.stop,
+            usage: self.usage,
+        })
         .await
         .ok();
+        Ok(())
     }
-    out.send(StreamEvent::Finished { stop, usage }).await.ok();
-    Ok(())
+}
+
+/// Send one `response.create` over a persistent WebSocket and feed the
+/// resulting JSON events through the shared Responses parser. Returns
+/// `Fallback` only when the transport failed before any visible output.
+async fn speak_websocket(
+    ws_slot: &tokio::sync::Mutex<Option<WsConn>>,
+    url: &str,
+    headers: &[(String, String)],
+    body: &Value,
+    dialect: &crate::Dialect,
+    out: &mpsc::Sender<StreamEvent>,
+) -> Result<WsAttempt, WireError> {
+    let mut guard = ws_slot.lock().await;
+    if guard
+        .as_ref()
+        .is_some_and(|conn| !conn.matches(url, headers))
+        && let Some(mut stale) = guard.take()
+    {
+        stale.close().await;
+    }
+    if guard.is_none() {
+        let connect_ms = if dialect.first_byte_timeout_ms > 0 {
+            dialect.first_byte_timeout_ms
+        } else {
+            dialect.stream_idle_timeout_ms
+        };
+        let connected = if connect_ms == 0 {
+            WsConn::connect(url, headers).await
+        } else {
+            match tokio::time::timeout(
+                Duration::from_millis(connect_ms),
+                WsConn::connect(url, headers),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => return Ok(WsAttempt::Fallback),
+            }
+        };
+        let Ok(conn) = connected else {
+            return Ok(WsAttempt::Fallback);
+        };
+        *guard = Some(conn);
+    }
+
+    let mut message = body.clone();
+    if let Some(obj) = message.as_object_mut() {
+        obj.insert("type".to_string(), Value::String("response.create".into()));
+    }
+    let text = serde_json::to_string(&message).unwrap_or_else(|_| "{}".into());
+    let send_ms = if dialect.stream_idle_timeout_ms > 0 {
+        dialect.stream_idle_timeout_ms
+    } else {
+        dialect.first_byte_timeout_ms
+    };
+    let send_result = {
+        let Some(conn) = guard.as_mut() else {
+            return Ok(WsAttempt::Fallback);
+        };
+        if send_ms == 0 {
+            conn.send_text(&text).await
+        } else {
+            match tokio::time::timeout(Duration::from_millis(send_ms), conn.send_text(&text)).await
+            {
+                Ok(result) => result,
+                Err(_) => Err(crate::ws::WsError::timeout(
+                    "websocket response.create send timed out",
+                )),
+            }
+        }
+    };
+    if send_result.is_err() {
+        *guard = None;
+        return Ok(WsAttempt::Fallback);
+    }
+
+    let mut state = ResponsesState::new(dialect);
+    loop {
+        let (ms, label) = if !state.saw_any_event && dialect.first_byte_timeout_ms > 0 {
+            (dialect.first_byte_timeout_ms, "no first websocket event")
+        } else if dialect.stream_idle_timeout_ms > 0 {
+            (dialect.stream_idle_timeout_ms, "websocket idle timeout")
+        } else {
+            (0, "")
+        };
+        let received = {
+            let Some(conn) = guard.as_mut() else {
+                return Ok(WsAttempt::Fallback);
+            };
+            if ms == 0 {
+                conn.recv_text().await
+            } else {
+                match tokio::time::timeout(Duration::from_millis(ms), conn.recv_text()).await {
+                    Ok(result) => result,
+                    Err(_) => Err(crate::ws::WsError::timeout(format!(
+                        "{label}: {ms}ms without a websocket event"
+                    ))),
+                }
+            }
+        };
+        let text = match received {
+            Ok(text) => text,
+            Err(err) => {
+                let emitted = state.emitted;
+                *guard = None;
+                if emitted {
+                    return Err(WireError::network(format!(
+                        "websocket stream failed: {err}"
+                    )));
+                }
+                return Ok(WsAttempt::Fallback);
+            }
+        };
+        if !state.emitted && is_unsupported_websocket_error(&text) {
+            *guard = None;
+            return Ok(WsAttempt::Fallback);
+        }
+        let evt = SseEvent { data: text };
+        if let Err(err) = state.handle(&evt, out).await {
+            if let Some(mut conn) = guard.take() {
+                conn.close().await;
+            }
+            return Err(err);
+        }
+        if state.saw_terminal {
+            break;
+        }
+    }
+    if let Err(err) = state.finish(out).await {
+        if let Some(mut conn) = guard.take() {
+            conn.close().await;
+        }
+        return Err(err);
+    }
+    Ok(WsAttempt::Completed)
+}
+
+/// Derive the WebSocket endpoint from the HTTP Responses URL.
+fn websocket_url(http_url: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(http_url).ok()?;
+    match url.scheme() {
+        "ws" | "wss" => return Some(url.to_string()),
+        "http" => url.set_scheme("ws").ok()?,
+        "https" => url.set_scheme("wss").ok()?,
+        _ => return None,
+    }
+    Some(url.to_string())
+}
+
+/// A server error event announcing that WebSocket transport is unsupported
+/// (not a model/turn failure) is safe to retry over HTTP SSE when nothing
+/// was emitted yet.
+fn is_unsupported_websocket_error(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    if v.get("type").and_then(Value::as_str) != Some("error") {
+        return false;
+    }
+    let code = v
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .or_else(|| v.get("code").and_then(Value::as_str))
+        .unwrap_or("");
+    let message = v
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .or_else(|| v.get("message").and_then(Value::as_str))
+        .unwrap_or("");
+    let haystack = format!("{code} {message}").to_ascii_lowercase();
+    haystack.contains("websocket") || haystack.contains("unsupported transport")
 }
 
 const MAX_TOOL_ARGS_BYTES: usize = 4 * 1024 * 1024;
@@ -397,13 +630,14 @@ const MAX_TOOL_CALLS: usize = 1024;
 /// byte-exact replay on the next request.
 #[allow(clippy::too_many_arguments)]
 async fn handle_responses_event(
-    evt: &crate::sse::SseEvent,
+    evt: &SseEvent,
     calls: &mut Vec<PendingItem>,
     usage: &mut ka_protocol::Usage,
     stop: &mut Stop,
     saw_any_event: &mut bool,
     saw_terminal: &mut bool,
     replay: bool,
+    emitted: &mut bool,
     out: &mpsc::Sender<StreamEvent>,
 ) -> Result<(), WireError> {
     if evt.data.trim() == "[DONE]" {
@@ -419,6 +653,7 @@ async fn handle_responses_event(
         "response.output_text.delta" => {
             if let Some(text) = v.get("delta").and_then(Value::as_str) {
                 if !text.is_empty() {
+                    *emitted = true;
                     out.send(StreamEvent::Text(text.to_string())).await.ok();
                 }
             }
@@ -426,6 +661,7 @@ async fn handle_responses_event(
         "response.reasoning_summary_text.delta" => {
             if let Some(thought) = v.get("delta").and_then(Value::as_str) {
                 if !thought.is_empty() {
+                    *emitted = true;
                     out.send(StreamEvent::Thought(thought.to_string()))
                         .await
                         .ok();
@@ -444,6 +680,7 @@ async fn handle_responses_event(
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     if !q.is_empty() {
+                        *emitted = true;
                         out.send(StreamEvent::Text(format!("\n[web_search: {q}]")))
                             .await
                             .ok();
@@ -503,6 +740,7 @@ async fn handle_responses_event(
                     .is_some_and(|e| !e.is_empty())
                 && let Some(replayable) = item.as_object()
             {
+                *emitted = true;
                 out.send(StreamEvent::ReasoningBlock(Value::Object(
                     replayable
                         .iter()
@@ -697,6 +935,23 @@ mod tests {
     use super::*;
     use crate::sse::SseEvent;
 
+    #[test]
+    fn websocket_url_maps_http_schemes_and_keeps_path_query() {
+        assert_eq!(
+            websocket_url("https://api.openai.com/v1/responses?api-version=2").as_deref(),
+            Some("wss://api.openai.com/v1/responses?api-version=2")
+        );
+        assert_eq!(
+            websocket_url("http://127.0.0.1:8080/v1/responses").as_deref(),
+            Some("ws://127.0.0.1:8080/v1/responses")
+        );
+        assert_eq!(
+            websocket_url("ws://127.0.0.1:9/r"),
+            Some("ws://127.0.0.1:9/r".into())
+        );
+        assert_eq!(websocket_url("ftp://example.com/r"), None);
+    }
+
     #[tokio::test]
     async fn responses_caps_pending_tool_calls_at_limit() {
         let (tx, _rx) = mpsc::channel(16);
@@ -727,6 +982,7 @@ mod tests {
                 &mut saw_any,
                 &mut saw_terminal,
                 false,
+                &mut false,
                 &tx,
             )
             .await;
@@ -766,6 +1022,7 @@ mod tests {
             &mut saw_any,
             &mut saw_terminal,
             false,
+            &mut false,
             &tx,
         )
         .await;
@@ -792,6 +1049,7 @@ mod tests {
             &mut saw_any,
             &mut saw_terminal,
             false,
+            &mut false,
             &tx,
         )
         .await
@@ -816,6 +1074,7 @@ mod tests {
             &mut saw_any,
             &mut saw_terminal,
             false,
+            &mut false,
             &tx,
         )
         .await
