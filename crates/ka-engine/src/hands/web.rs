@@ -2525,6 +2525,7 @@ mod tests {
 
     fn test_ctx() -> HandContext {
         HandContext {
+            extra_dirs: Vec::new(),
             cwd: std::env::temp_dir(),
             ledger: std::sync::Arc::new(parking_lot::Mutex::new(crate::hands::Ledger::default())),
             spill: std::sync::Arc::new(crate::hands::Spill::new()),

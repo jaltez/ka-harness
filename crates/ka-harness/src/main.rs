@@ -114,8 +114,9 @@ struct Cli {
     /// Harness scaffolding posture: standard (default) | minimal | local
     #[arg(long)]
     posture: Option<String>,
-    /// Grant sandbox write access to an additional directory (repeatable;
-    /// file access only — .ka config and trust are not extended)
+    /// Add an additional authorized workspace root (repeatable; also
+    /// joins the sandbox write allowlist; .ka config and trust are not
+    /// extended)
     #[arg(long = "add-dir", value_name = "DIR")]
     add_dirs: Vec<PathBuf>,
     /// Brief the model with a cheap repo prewalk before the first turn
@@ -225,7 +226,8 @@ enum CliCommand {
         /// Harness scaffolding posture: standard (default) | minimal | local
         #[arg(long)]
         posture: Option<String>,
-        /// Grant sandbox write access to an additional directory
+        /// Add an additional authorized workspace root (repeatable; also
+        /// joins the sandbox write allowlist)
         #[arg(long = "add-dir", value_name = "DIR")]
         add_dirs: Vec<PathBuf>,
         /// Brief the model with a cheap repo prewalk first
@@ -328,6 +330,19 @@ enum CliCommand {
         /// Print the report as JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Write a deterministic, shareable anonymized copy of a session
+    /// strand (paths, emails, IPs, secrets, private remotes redacted;
+    /// compatible with `ka audit`). `--map` emits the reversible mapping.
+    Anonymize {
+        /// Session id/prefix, name, or strand file path
+        session: String,
+        /// Write anonymized JSONL to this file (default: stdout)
+        #[arg(short = 'o', long)]
+        out: Option<PathBuf>,
+        /// Write the reversible token → original mapping JSON here
+        #[arg(long, value_name = "FILE")]
+        map: Option<PathBuf>,
     },
     /// Build a deterministic, zero-LLM structural code map or symbol
     /// blast-radius dependency graph
@@ -908,6 +923,7 @@ pub enum InstallCmd {
 
 mod acp;
 mod action;
+mod anonymize;
 mod attach;
 mod audit;
 mod board;
@@ -1841,6 +1857,12 @@ are file-edited only"
         "tools.web.allow_private_hosts" => {
             cfg.tools.web.allow_private_hosts = Some(parse_bool(key, value)?)
         }
+        "tools.ast.binary" => {
+            cfg.tools.ast.binary = match value {
+                "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
         "tools.mcp.discovery" => {
             cfg.tools.mcp.discovery = Some(match value {
                 "eager" => ka_engine::config::McpDiscovery::Eager,
@@ -2009,6 +2031,19 @@ are file-edited only"
             cfg.shell.env = Some(mode);
         }
         "shell.env_keep" => cfg.shell.env_keep = list(value),
+        "shell.persistent" => cfg.shell.persistent = Some(parse_bool(key, value)?),
+        "workspace.extra_dirs" => cfg.workspace.extra_dirs = list(value),
+        "worktree.base_ref" => {
+            cfg.worktree.base_ref = Some(match value {
+                "head" => ka_engine::config::WorktreeBaseRef::Head,
+                "fresh" => ka_engine::config::WorktreeBaseRef::Fresh,
+                other => {
+                    return Err(format!(
+                        "-- worktree.base_ref: expected head|fresh, got {other:?}"
+                    ));
+                }
+            });
+        }
         "lsp.enable" => cfg.lsp.enable = Some(parse_bool(key, value)?),
         "lsp.write_through" => cfg.lsp.write_through = Some(parse_bool(key, value)?),
         "debug.enable" => cfg.debug.enable = Some(parse_bool(key, value)?),
@@ -2278,6 +2313,9 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "roles.fast",
     "shell.env",
     "shell.env_keep",
+    "shell.persistent",
+    "workspace.extra_dirs",
+    "worktree.base_ref",
     "tui.header_glyph",
     "tui.bell",
     "tui.notify",
@@ -2298,6 +2336,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "tools.read.line_hashes",
     "tools.web.allow_private_hosts",
     "tools.mcp.discovery",
+    "tools.ast.binary",
     "git.auto_commit",
     "git.commit_role",
     "git.trailers",
@@ -2461,6 +2500,7 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         "tools.read.max_image_mb" => Ok(cfg.effective_max_image_mb().to_string()),
         "tools.read.line_hashes" => Ok(cfg.effective_read_line_hashes().to_string()),
         "tools.web.allow_private_hosts" => Ok(cfg.effective_web_allow_private().to_string()),
+        "tools.ast.binary" => Ok(s(&cfg.tools.ast.binary)),
         "tools.mcp.discovery" => Ok(match cfg.effective_mcp_discovery() {
             ka_engine::config::McpDiscovery::Eager => "eager",
             ka_engine::config::McpDiscovery::Lazy => "lazy",
@@ -2548,6 +2588,13 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
             Some(ShellEnvMode::None) => "none".into(),
         }),
         "shell.env_keep" => Ok(cfg.shell.env_keep.join(",")),
+        "shell.persistent" => Ok(cfg.shell.persistent.unwrap_or(false).to_string()),
+        "workspace.extra_dirs" => Ok(cfg.workspace.extra_dirs.join(",")),
+        "worktree.base_ref" => Ok(match cfg.effective_worktree_base_ref() {
+            ka_engine::config::WorktreeBaseRef::Head => "head",
+            ka_engine::config::WorktreeBaseRef::Fresh => "fresh",
+        }
+        .to_string()),
         "lsp.enable" => Ok(cfg.lsp.enable.unwrap_or(false).to_string()),
         "lsp.write_through" => Ok(cfg.lsp.write_through.unwrap_or(false).to_string()),
         "debug.enable" => Ok(cfg.debug.enable.unwrap_or(false).to_string()),
@@ -2792,6 +2839,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
     if cli.command.is_none() {
         return run_tui(cli).await;
     }
+    let top_add_dirs = cli.add_dirs.clone();
     let cli = Cli {
         command: cli.command,
         continue_latest: cli.continue_latest,
@@ -2899,6 +2947,12 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             // `ka run` carries its own --config/--profile/--ignore-user-config
             set_pre_trust_fallbacks(&configs, ignore_user_config, profile.as_deref());
             let features = feature_flags(disable, enable, sandbox, &exclude_tools)?;
+            let mut add_dirs = add_dirs;
+            for dir in &top_add_dirs {
+                if !add_dirs.contains(dir) {
+                    add_dirs.push(dir.clone());
+                }
+            }
             let opts = RunOpts {
                 images,
                 out,
@@ -3156,6 +3210,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
         Some(CliCommand::Audit { strand, last, json }) => {
             audit::run(audit::AuditOpts { strand, last, json })
         }
+        Some(CliCommand::Anonymize { session, out, map }) => {
+            anonymize::run(anonymize::AnonymizeOpts { session, out, map })
+        }
         Some(CliCommand::Map {
             path,
             symbol,
@@ -3214,7 +3271,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             };
             import::run(&format, &path, layer, dry_run)
         }
-        Some(CliCommand::Sandbox { fs, command }) => run_sandbox(fs, &command),
+        Some(CliCommand::Sandbox { fs, command }) => run_sandbox(fs, &command, &top_add_dirs),
         Some(CliCommand::Queue {
             session,
             message,
@@ -3538,19 +3595,6 @@ async fn run_headless(
     if let Some(path) = validated_contract {
         cfg.spec.contract = Some(path.to_string_lossy().to_string());
     }
-    if !opts.add_dirs.is_empty() {
-        for dir in &opts.add_dirs {
-            if !cfg
-                .sandbox
-                .allow_write
-                .contains(&dir.to_string_lossy().to_string())
-            {
-                cfg.sandbox
-                    .allow_write
-                    .push(dir.to_string_lossy().to_string());
-            }
-        }
-    }
     let with_discovery = with_discovery && !opts.offline;
     let cfg_model = cfg.model.clone();
     let catalog = build_catalog(dialects, with_discovery).await?;
@@ -3834,6 +3878,15 @@ fn apply_run_opts(cfg: &mut Config, opts: &RunOpts) {
     if let Some(path) = &opts.contract {
         cfg.spec.contract = Some(path.to_string_lossy().to_string());
     }
+    for dir in &opts.add_dirs {
+        let entry = dir.to_string_lossy().to_string();
+        if !cfg.workspace.extra_dirs.contains(&entry) {
+            cfg.workspace.extra_dirs.push(entry.clone());
+        }
+        if !cfg.sandbox.allow_write.contains(&entry) {
+            cfg.sandbox.allow_write.push(entry);
+        }
+    }
     if opts.offline {
         cfg.update.check = Some(ka_engine::config::UpdateCheck::Off);
         let spec = "web".parse::<ka_protocol::FeatureSpec>();
@@ -3849,7 +3902,7 @@ fn apply_run_opts(cfg: &mut Config, opts: &RunOpts) {
 /// `ka sandbox <cmd>`: run one command under the session's sandbox
 /// policy — the same bwrap/firejail/landlock wrapper bash children
 /// get, exposed for scripts and CI. Exit code passes through.
-fn run_sandbox(fs: bool, command: &[String]) -> Result<ExitCode, String> {
+fn run_sandbox(fs: bool, command: &[String], add_dirs: &[PathBuf]) -> Result<ExitCode, String> {
     if command.is_empty() {
         return Err(
             "ka sandbox: a command is required (e.g. `ka sandbox -- cargo build`)".to_string(),
@@ -3865,10 +3918,22 @@ fn run_sandbox(fs: bool, command: &[String]) -> Result<ExitCode, String> {
         false,
         None,
     )?;
+    let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
+    for dir in add_dirs {
+        let entry = dir.to_string_lossy().to_string();
+        if !cfg.workspace.extra_dirs.contains(&entry) {
+            cfg.workspace.extra_dirs.push(entry);
+        }
+    }
+    for dir in cfg.effective_workspace_extra_dirs(&cwd) {
+        let entry = dir.to_string_lossy().to_string();
+        if !cfg.sandbox.allow_write.contains(&entry) {
+            cfg.sandbox.allow_write.push(entry);
+        }
+    }
     if fs {
         cfg.sandbox.mode = Some("fs".into());
     }
-    let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
     let policy = ka_sandbox::policy_from_config(&cfg.sandbox.to_policy_config(), &cwd)?;
     if matches!(policy, ka_sandbox::Policy::Off) {
         return Err(
@@ -4581,6 +4646,7 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
         ignore_user_config: cli.ignore_user_config,
         ignore_rules: cli.ignore_rules,
         posture: cli.posture.as_deref().map(parse_posture_str).transpose()?,
+        add_dirs: cli.add_dirs.clone(),
         prewalk: cli.prewalk,
         contract: cli.contract.clone(),
         ..RunOpts::default()
@@ -5370,6 +5436,7 @@ fn resolve_map_options(
         symbol: resolved_symbol,
         max_files,
         max_lines,
+        extra_roots: Vec::new(),
     })
 }
 

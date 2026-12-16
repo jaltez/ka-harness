@@ -114,6 +114,7 @@ impl Factory {
 
 fn hand_ctx(cwd: &std::path::Path) -> ka_engine::hands::HandContext {
     ka_engine::hands::HandContext {
+        extra_dirs: Vec::new(),
         cwd: cwd.to_path_buf(),
         ledger: Arc::new(parking_lot::Mutex::new(ka_engine::hands::Ledger::default())),
         spill: Arc::new(ka_engine::hands::Spill::new()),

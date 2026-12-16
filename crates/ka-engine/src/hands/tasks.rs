@@ -648,6 +648,7 @@ mod tests {
 
     fn ctx_for() -> HandContext {
         HandContext {
+            extra_dirs: Vec::new(),
             cwd: std::env::temp_dir(),
             ledger: Arc::new(parking_lot::Mutex::new(super::super::Ledger::default())),
             spill: Arc::new(super::super::Spill::new()),

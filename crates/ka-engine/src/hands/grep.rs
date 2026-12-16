@@ -117,11 +117,10 @@ impl Hand for GrepHand {
                     ));
                 }
             };
-            let root = args
-                .get("path")
-                .and_then(Value::as_str)
-                .map(|p| super::read::resolve(ctx, p))
-                .unwrap_or_else(|| ctx.cwd.clone());
+            let roots = match args.get("path").and_then(Value::as_str) {
+                Some(p) => vec![super::read::resolve(ctx, p)],
+                None => ctx.workspace_roots(),
+            };
             let glob_filter = match args.get("glob").and_then(Value::as_str) {
                 Some(glob) => {
                     let Some(glob_re) = super::glob::glob_regex(glob) else {
@@ -139,6 +138,7 @@ impl Hand for GrepHand {
                 multiline,
                 output_mode,
                 include_hidden,
+                absolute: false,
             };
 
             // The walk + per-file reads are blocking filesystem work: run
@@ -146,7 +146,16 @@ impl Hand for GrepHand {
             // single-threaded executor) keeps pumping events — TUI redraw,
             // bash previews, interrupts — while a repo-wide search works.
             let joined = tokio::task::spawn_blocking(move || {
-                search(&root, &re, glob_filter.as_ref(), &opts)
+                let mut out = String::new();
+                for (idx, root) in roots.iter().enumerate() {
+                    let mut root_opts = opts;
+                    root_opts.absolute = idx > 0;
+                    let chunk = search(root, &re, glob_filter.as_ref(), &root_opts);
+                    if !chunk.is_empty() {
+                        out.push_str(&chunk);
+                    }
+                }
+                out
             })
             .await
             .map_err(|e| format!("grep: scan task failed: {e}"));
@@ -171,11 +180,15 @@ struct GlobFilter {
     match_path: bool,
 }
 
+#[derive(Clone, Copy)]
 struct ScanOptions {
     context_lines: usize,
     multiline: bool,
     output_mode: OutputMode,
     include_hidden: bool,
+    /// Render absolute paths instead of paths relative to the scan root
+    /// (extra multi-root workspace roots).
+    absolute: bool,
 }
 
 /// Blocking worker: one full search, returning the rendered output
@@ -189,7 +202,13 @@ fn search(
 ) -> String {
     if root.is_file() {
         let hits = scan_one(root, root, re, opts);
-        return assemble(root, &[(root.to_path_buf(), hits)], false, opts.output_mode);
+        return assemble(
+            root,
+            &[(root.to_path_buf(), hits)],
+            false,
+            opts.output_mode,
+            opts.absolute,
+        );
     }
 
     let (files, truncated) = collect_candidates(root, glob_filter, opts.include_hidden);
@@ -198,7 +217,7 @@ fn search(
     } else {
         scan_parallel(&files, root, re, opts)
     };
-    assemble(root, &results, truncated, opts.output_mode)
+    assemble(root, &results, truncated, opts.output_mode, opts.absolute)
 }
 
 /// Walk the root collecting candidate files (metadata + gitignore
@@ -349,7 +368,11 @@ fn scan_one(
 ) -> FileHits {
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() > MAX_SCAN_BYTES {
-            let rel = path.strip_prefix(root).unwrap_or(path);
+            let rel = if opts.absolute {
+                path
+            } else {
+                path.strip_prefix(root).unwrap_or(path)
+            };
             return FileHits {
                 rows: Vec::new(),
                 match_count: 0,
@@ -424,11 +447,16 @@ fn assemble(
     results: &[(PathBuf, FileHits)],
     truncated: bool,
     mode: OutputMode,
+    absolute: bool,
 ) -> String {
     let mut out = String::new();
     let mut total = 0usize;
     for (path, hits) in results {
-        let rel = path.strip_prefix(root).unwrap_or(path);
+        let rel = if absolute {
+            path
+        } else {
+            path.strip_prefix(root).unwrap_or(path)
+        };
         if let Some(note) = &hits.note {
             if mode == OutputMode::Content && total < TOTAL_CAP {
                 out.push_str(note);
@@ -501,11 +529,13 @@ mod tests {
             multiline: false,
             output_mode: OutputMode::Content,
             include_hidden: false,
+            absolute: false,
         }
     }
 
     fn ctx_for(dir: &std::path::Path) -> HandContext {
         HandContext {
+            extra_dirs: Vec::new(),
             cwd: dir.to_path_buf(),
             ledger: Arc::new(Mutex::new(Ledger::default())),
             spill: Arc::new(Spill::new()),
@@ -640,12 +670,14 @@ mod tests {
             &scan_sequential(&files, &dir, &re, &opts),
             truncated,
             opts.output_mode,
+            false,
         );
         let par = assemble(
             &dir,
             &scan_parallel(&files, &dir, &re, &opts),
             truncated,
             opts.output_mode,
+            false,
         );
         assert_eq!(seq, par, "parallel scan output must be byte-identical");
         assert!(
@@ -679,12 +711,14 @@ mod tests {
             &scan_sequential(&files, &dir, &re, &opts),
             truncated,
             opts.output_mode,
+            false,
         );
         let par = assemble(
             &dir,
             &scan_parallel(&files, &dir, &re, &opts),
             truncated,
             opts.output_mode,
+            false,
         );
         assert_eq!(seq, par, "parallel scan output must be byte-identical");
         let rows = seq.lines().filter(|l| l.contains("NEEDLE")).count();
@@ -724,6 +758,7 @@ mod tests {
                 &scan_sequential(&files, &dir, &re, &opts),
                 truncated,
                 opts.output_mode,
+                false,
             );
             seq_times.push(t.elapsed());
             let t = std::time::Instant::now();
@@ -732,6 +767,7 @@ mod tests {
                 &scan_parallel(&files, &dir, &re, &opts),
                 truncated,
                 opts.output_mode,
+                false,
             );
             par_times.push(t.elapsed());
             assert_eq!(seq, par, "round {round}");

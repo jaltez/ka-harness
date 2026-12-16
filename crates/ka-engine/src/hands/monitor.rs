@@ -536,6 +536,7 @@ mod tests {
 
     fn ctx() -> HandContext {
         HandContext {
+            extra_dirs: Vec::new(),
             cwd: std::env::temp_dir(),
             ledger: std::sync::Arc::new(parking_lot::Mutex::new(super::super::Ledger::default())),
             spill: std::sync::Arc::new(super::super::Spill::new()),
@@ -671,6 +672,7 @@ mod tests {
             set: [("KA_PERM_PROBE".to_string(), "mon-set".to_string())]
                 .into_iter()
                 .collect(),
+            persistent: false,
         };
         table
             .spawn_with_env("echo probe=[$KA_PERM_PROBE] home=[$HOME]", &policy)

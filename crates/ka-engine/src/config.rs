@@ -342,6 +342,10 @@ pub struct Shell {
     /// Vars injected into every child regardless of mode, overriding
     /// inherited values (`env_set = { CARGO_TERM_COLOR = "always" }`).
     pub env_set: std::collections::BTreeMap<String, String>,
+    /// Preserve the shell's final working directory and exported
+    /// environment variables across consecutive `bash` calls (default
+    /// false). Cwd updates are bounded inside the workspace roots.
+    pub persistent: Option<bool>,
 }
 
 /// `[shell] env` values.
@@ -376,6 +380,8 @@ pub struct ShellEnvPolicy {
     pub keep: Vec<String>,
     /// Injected vars (`env_set`), applied last so they win.
     pub set: std::collections::BTreeMap<String, String>,
+    /// Preserve final cwd + exported env across consecutive bash calls.
+    pub persistent: bool,
 }
 
 impl ShellEnvPolicy {
@@ -666,6 +672,17 @@ pub struct Tools {
     pub web: WebTools,
     /// MCP tool settings.
     pub mcp: McpTools,
+    /// Structural AST tool settings (`[tools.ast]`).
+    pub ast: AstTools,
+}
+
+/// AST hand tuning (`[tools.ast]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct AstTools {
+    /// Explicit ast-grep binary name or path (None = auto-detect `ast-grep`
+    /// then `sg` on PATH).
+    pub binary: Option<String>,
 }
 
 /// `[tools.mcp] discovery`: how server tools reach the model.
@@ -738,6 +755,38 @@ pub struct BashTools {
     /// output is parked in `spill://` whenever filtered; pass `raw = true`
     /// on an individual `bash` tool call to bypass on demand.
     pub output_filter: Option<bool>,
+}
+
+/// Multi-root workspace settings (`[workspace]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct Workspace {
+    /// Additional authorized workspace roots (`--add-dir` adds to this).
+    /// Relative entries resolve against the session cwd.
+    pub extra_dirs: Vec<String>,
+}
+
+/// Worktree hand settings (`[worktree]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct Worktree {
+    /// Base reference for a new hand worktree: `"head"` (current HEAD,
+    /// default) or `"fresh"` (the repository's default branch, preferring
+    /// `origin/HEAD`/`origin/main`/`main`/`master`).
+    pub base_ref: Option<WorktreeBaseRef>,
+}
+
+/// `[worktree] base_ref` vocabulary.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum WorktreeBaseRef {
+    /// Start the worktree from the current HEAD.
+    #[default]
+    Head,
+    /// Start the worktree from a fresh default-branch ref when available.
+    Fresh,
 }
 
 /// Default image size cap for the read hand (5 MB).
@@ -1645,6 +1694,12 @@ pub struct Config {
     /// Shell environment policy ([shell]).
     #[serde(default)]
     pub shell: Shell,
+    /// Multi-root workspace policy ([workspace]).
+    #[serde(default)]
+    pub workspace: Workspace,
+    /// Worktree hand settings ([worktree]).
+    #[serde(default)]
+    pub worktree: Worktree,
     /// Git automation ([git]).
     #[serde(default)]
     pub git: Git,
@@ -2292,8 +2347,23 @@ impl Config {
         if other.tools.mcp.discovery.is_some() {
             self.tools.mcp.discovery = other.tools.mcp.discovery;
         }
+        if other.tools.ast.binary.is_some() {
+            self.tools.ast.binary = other.tools.ast.binary;
+        }
         if other.shell.env.is_some() {
             self.shell.env = other.shell.env;
+        }
+        if other.shell.persistent.is_some() {
+            self.shell.persistent = other.shell.persistent;
+        }
+        if !other.workspace.extra_dirs.is_empty() {
+            // specific-first, deduped: the active root set is additive
+            let mut merged = other.workspace.extra_dirs;
+            Self::merge_dedupe(&mut merged, &self.workspace.extra_dirs);
+            self.workspace.extra_dirs = merged;
+        }
+        if other.worktree.base_ref.is_some() {
+            self.worktree.base_ref = other.worktree.base_ref;
         }
         if !other.shell.env_keep.is_empty() {
             Self::merge_dedupe(&mut self.shell.env_keep, &other.shell.env_keep);
@@ -2840,7 +2910,48 @@ impl Config {
             mode: self.shell.env.unwrap_or_default(),
             keep: self.shell.env_keep.clone(),
             set: self.shell.env_set.clone(),
+            persistent: self.shell.persistent.unwrap_or(false),
         }
+    }
+
+    /// Resolved `[workspace] extra_dirs` entries: `~` expanded, relative
+    /// entries anchored at `cwd`, canonicalized when the directory exists,
+    /// deduped in order.
+    pub fn effective_workspace_extra_dirs(&self, cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for raw in &self.workspace.extra_dirs {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+                std::env::var("HOME")
+                    .map(|h| std::path::PathBuf::from(h).join(rest))
+                    .unwrap_or_else(|_| std::path::PathBuf::from(trimmed))
+            } else if trimmed == "~" {
+                std::env::var("HOME")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|_| std::path::PathBuf::from(trimmed))
+            } else {
+                std::path::PathBuf::from(trimmed)
+            };
+            let abs = if expanded.is_absolute() {
+                expanded
+            } else {
+                cwd.join(expanded)
+            };
+            let resolved = std::fs::canonicalize(&abs)
+                .unwrap_or_else(|_| crate::hands::protected::normalize(&abs));
+            if !out.contains(&resolved) {
+                out.push(resolved);
+            }
+        }
+        out
+    }
+
+    /// Effective `[worktree] base_ref` (default: current HEAD).
+    pub fn effective_worktree_base_ref(&self) -> WorktreeBaseRef {
+        self.worktree.base_ref.unwrap_or_default()
     }
 
     /// Effective auto-poke rounds per user prompt (default 3; 0
@@ -4850,6 +4961,69 @@ rules = [
         // unknown vocabulary stays a hard error
         assert!(Config::parse_layer("[shell]\nenv = \"some\"\n", "u").is_err());
         assert!(Config::parse_layer("[shell]\nnonsense = 1\n", "u").is_err());
+    }
+
+    /// WP-12: `[shell] persistent`, `[tools.ast] binary`,
+    /// `[worktree] base_ref` parse strictly, overlay, resolve, and appear
+    /// in the schema; unknown/misspelled keys fail hard.
+    #[test]
+    fn shell_persistent_ast_binary_and_worktree_base_ref() {
+        assert!(!Config::default().effective_shell_env().persistent);
+        assert_eq!(
+            Config::default().effective_worktree_base_ref(),
+            WorktreeBaseRef::Head
+        );
+
+        let cfg = Config::parse_layer(
+            "[shell]\npersistent = true\n\n\
+             [tools.ast]\nbinary = \"/opt/ast-grep/sg\"\n\n\
+             [worktree]\nbase_ref = \"fresh\"\n",
+            "user",
+        )
+        .unwrap();
+        assert!(cfg.effective_shell_env().persistent);
+        assert_eq!(cfg.tools.ast.binary.as_deref(), Some("/opt/ast-grep/sg"));
+        assert_eq!(cfg.effective_worktree_base_ref(), WorktreeBaseRef::Fresh);
+
+        // Upper layer sets persistent=false and overrides binary/base_ref.
+        let mut merged = cfg;
+        merged.overlay(
+            Config::parse_layer(
+                "[shell]\npersistent = false\n\n\
+                 [tools.ast]\nbinary = \"sg\"\n\n\
+                 [worktree]\nbase_ref = \"head\"\n",
+                "project",
+            )
+            .unwrap(),
+        );
+        assert!(!merged.effective_shell_env().persistent);
+        assert_eq!(merged.tools.ast.binary.as_deref(), Some("sg"));
+        assert_eq!(merged.effective_worktree_base_ref(), WorktreeBaseRef::Head);
+
+        // Unknown keys and invalid enum values are hard errors.
+        for bad in [
+            "[shell]\npersist = true\n",
+            "[tools.ast]\npath = \"sg\"\n",
+            "[tools.ast]\nbinary = 12\n",
+            "[worktree]\nbase_ref = \"origin/main\"\n",
+            "[worktree]\nref = \"head\"\n",
+        ] {
+            assert!(
+                Config::parse_layer(bad, "u").is_err(),
+                "must reject {bad:?}"
+            );
+        }
+        let schema = Config::schema_json().unwrap();
+        for key in [
+            "\"persistent\"",
+            "\"ast\"",
+            "\"binary\"",
+            "\"worktree\"",
+            "\"base_ref\"",
+            "\"fresh\"",
+        ] {
+            assert!(schema.contains(key), "schema missing {key}");
+        }
     }
 
     /// `[snapshots] mode` is pinned by contract: `"git"` selects the git

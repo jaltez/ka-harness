@@ -1171,6 +1171,15 @@ async fn run(
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| std::path::PathBuf::from("."));
+    // Multi-root workspace: [workspace] extra_dirs are authorized
+    // workspace roots and join the sandbox write allowlist.
+    let extra_dirs = config.effective_workspace_extra_dirs(&cwd);
+    for dir in &extra_dirs {
+        let entry = dir.to_string_lossy().into_owned();
+        if !config.sandbox.allow_write.contains(&entry) {
+            config.sandbox.allow_write.push(entry);
+        }
+    }
     // [[model_pins]]: the FIRST pin whose glob matches the session cwd
     // overwrites the configured model (roles and the strand baseline
     // read config.model below); no match leaves it untouched
@@ -1307,6 +1316,9 @@ async fn run(
     // EngineState: provider + key gating happens once, at bootstrap
     let gen_image_cfg = config.effective_generate_image(&cwd);
     let mut voice = Voice::new_with_session_env(catalog, cwd.clone(), mode, max_steps, session_env);
+    voice.set_extra_dirs(extra_dirs);
+    voice.configure_ast(config.tools.ast.binary.clone());
+    voice.configure_worktree(config.effective_worktree_base_ref());
     if let Some(slot) = egress_taint {
         voice.share_egress_taint(slot);
     }
@@ -1595,6 +1607,12 @@ async fn run(
     // Leaf team members never get scheduling/monitoring automation hands.
     if leaf {
         ctx.voice.remove_hands(&["cron", "monitor"]);
+    }
+    // Safe mode pins the external-CLI AST hands and worktree hand off
+    // (they also refuse internally if called directly).
+    if crate::conventions::bare_mode() {
+        ctx.voice
+            .remove_hands(&["ast_grep", "ast_edit", "worktree"]);
     }
     // markdown agents: .ka/agents/*.md etc. become one `delegate` hand
     // (empty in safe mode). The hands register even when `agents` is
@@ -9883,7 +9901,7 @@ mod tests {
         // + remember + web_fetch (search registers only with a configured
         // [[search]] provider), plus `code` when the TOOL-04 cargo feature is
         // compiled in
-        let expected = 21 + usize::from(cfg!(feature = "code"));
+        let expected = 24 + usize::from(cfg!(feature = "code"));
         assert_eq!(tools.len(), expected, "tools: {tools:?}");
         assert!(tools.contains(&"code_map".to_string()), "tools: {tools:?}");
         assert!(tools.contains(&"delegate".to_string()), "tools: {tools:?}");

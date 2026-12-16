@@ -50,6 +50,7 @@ pub fn child_env_policy(session: &ShellEnvPolicy) -> ShellEnvPolicy {
         },
         keep: session.keep.clone(),
         set: session.set.clone(),
+        persistent: false,
     }
 }
 
@@ -266,6 +267,7 @@ mod tests {
                 set: [("KA_PROBE_SET".to_string(), "via set".to_string())]
                     .into_iter()
                     .collect(),
+                persistent: false,
             },
         );
         assert_eq!(

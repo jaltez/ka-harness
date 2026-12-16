@@ -76,6 +76,9 @@ pub struct MapOptions {
     pub max_files: Option<usize>,
     /// Maximum rendered output lines (clamped to `1..=HARD_MAX_LINES`).
     pub max_lines: usize,
+    /// Additional workspace roots scanned alongside `root` (multi-root
+    /// `[workspace] extra_dirs` / `--add-dir`).
+    pub extra_roots: Vec<PathBuf>,
 }
 
 impl MapOptions {
@@ -87,6 +90,7 @@ impl MapOptions {
             symbol: None,
             max_files: None,
             max_lines: DEFAULT_MAX_LINES,
+            extra_roots: Vec::new(),
         }
     }
 }
@@ -157,13 +161,19 @@ impl Hand for CodeMapHand {
         ctx: &'a HandContext,
     ) -> Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
         Box::pin(async move {
-            let root = args
+            let explicit_root = args
                 .get("path")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty());
+            let root = explicit_root
                 .map(|p| super::read::resolve(ctx, p))
                 .unwrap_or_else(|| ctx.cwd.clone());
+            let extra_roots = if explicit_root.is_some() {
+                Vec::new()
+            } else {
+                ctx.extra_dirs.clone()
+            };
 
             let symbol = match args.get("symbol").and_then(Value::as_str) {
                 Some(raw) => {
@@ -192,6 +202,7 @@ impl Hand for CodeMapHand {
                 symbol,
                 max_files,
                 max_lines,
+                extra_roots,
             };
 
             match render_map(opts, self.lsp.clone()).await {
@@ -261,33 +272,45 @@ struct ScannedWorkspace {
 }
 
 /// Scan files + structural outlines + import graph on a blocking thread.
-fn scan_workspace_blocking(
-    root: &Path,
+fn scan_roots_blocking(
+    roots: &[PathBuf],
     base: &Path,
     file_cap: usize,
     extract_outlines: bool,
 ) -> Result<ScannedWorkspace, String> {
-    let meta = std::fs::metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
-    let (paths, discovered_total) = if meta.is_file() {
-        if meta.len() > MAX_FILE_BYTES {
+    let primary = roots.first().cloned().unwrap_or_else(|| base.to_path_buf());
+    let mut entries: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+    let mut discovered_total = 0usize;
+    for (idx, root) in roots.iter().enumerate() {
+        let meta = std::fs::metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
+        if meta.is_file() {
+            if meta.len() > MAX_FILE_BYTES {
+                return Err(format!(
+                    "{}: file exceeds {} KB scan cap",
+                    root.display(),
+                    MAX_FILE_BYTES / 1024
+                ));
+            }
+            entries.push((root.clone(), root.clone(), idx > 0));
+            discovered_total += 1;
+        } else if meta.is_dir() {
+            let (paths, total) = collect_source_files(root, file_cap);
+            discovered_total += total;
+            for p in paths {
+                entries.push((p, root.clone(), idx > 0));
+            }
+        } else {
             return Err(format!(
-                "{}: file exceeds {} KB scan cap",
-                root.display(),
-                MAX_FILE_BYTES / 1024
+                "{}: not a regular file or directory",
+                root.display()
             ));
         }
-        (vec![root.to_path_buf()], 1)
-    } else if meta.is_dir() {
-        collect_source_files(root, file_cap)
-    } else {
-        return Err(format!(
-            "{}: not a regular file or directory",
-            root.display()
-        ));
-    };
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.truncate(file_cap);
 
-    let mut files: Vec<FileEntry> = Vec::with_capacity(paths.len());
-    for abs_path in paths {
+    let mut files: Vec<FileEntry> = Vec::with_capacity(entries.len());
+    for (abs_path, root, is_extra) in entries {
         let Ok(text) = std::fs::read_to_string(&abs_path) else {
             continue;
         };
@@ -307,8 +330,12 @@ fn scan_workspace_blocking(
         } else {
             Vec::new()
         };
-        let rel_path = display_rel(&abs_path, base, root);
-        let scan_rel = display_rel(&abs_path, root, base);
+        let rel_path = if is_extra && !abs_path.starts_with(base) {
+            abs_path.to_string_lossy().replace('\\', "/")
+        } else {
+            display_rel(&abs_path, base, &root)
+        };
+        let scan_rel = display_rel(&abs_path, &root, base);
         files.push(FileEntry {
             abs_path,
             rel_path,
@@ -320,7 +347,7 @@ fn scan_workspace_blocking(
         });
     }
 
-    let (imports, imported_by) = build_import_graph(&files, root, base);
+    let (imports, imported_by) = build_import_graph(&files, &primary, base);
     Ok(ScannedWorkspace {
         files,
         discovered_total,
@@ -417,9 +444,11 @@ async fn render_repo_map(
         .clamp(1, HARD_MAX_FILES);
     let root = opts.root.clone();
     let base = opts.base.clone();
+    let mut roots = vec![root.clone()];
+    roots.extend(opts.extra_roots.iter().cloned());
 
     let mut ws =
-        tokio::task::spawn_blocking(move || scan_workspace_blocking(&root, &base, file_cap, true))
+        tokio::task::spawn_blocking(move || scan_roots_blocking(&roots, &base, file_cap, true))
             .await
             .map_err(|e| format!("scan task failed: {e}"))??;
 
@@ -564,9 +593,11 @@ async fn render_symbol_blast_radius(
         .clamp(1, HARD_WALK_CAP);
     let root = opts.root.clone();
     let base = opts.base.clone();
+    let mut roots = vec![root.clone()];
+    roots.extend(opts.extra_roots.iter().cloned());
 
     let mut ws =
-        tokio::task::spawn_blocking(move || scan_workspace_blocking(&root, &base, file_cap, true))
+        tokio::task::spawn_blocking(move || scan_roots_blocking(&roots, &base, file_cap, true))
             .await
             .map_err(|e| format!("scan task failed: {e}"))??;
 
@@ -1892,6 +1923,7 @@ mod tests {
 
     fn ctx_for(dir: &Path) -> HandContext {
         HandContext {
+            extra_dirs: Vec::new(),
             cwd: dir.to_path_buf(),
             ledger: Arc::new(Mutex::new(Ledger::default())),
             spill: Arc::new(Spill::new()),

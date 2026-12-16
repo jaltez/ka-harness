@@ -1241,10 +1241,24 @@ pub(crate) fn resolve(ctx: &HandContext, p: &str) -> PathBuf {
         PathBuf::from(p)
     };
     if expanded.is_absolute() {
-        expanded
-    } else {
-        ctx.cwd.join(expanded)
+        return expanded;
     }
+    let primary = ctx.cwd.join(&expanded);
+    if primary.exists() {
+        return primary;
+    }
+    // Multi-root workspace convenience: a relative path that exists only
+    // inside an authorized extra root resolves there (absolute paths
+    // always work directly).
+    if !expanded.starts_with(".") {
+        for root in &ctx.extra_dirs {
+            let candidate = root.join(&expanded);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    primary
 }
 
 /// Resolve `raw` against `ctx.cwd` (expanding `~/`) and lexically
@@ -1268,6 +1282,7 @@ mod tests {
 
     fn ctx_for(dir: &std::path::Path) -> HandContext {
         HandContext {
+            extra_dirs: Vec::new(),
             cwd: dir.to_path_buf(),
             ledger: Arc::new(Mutex::new(Ledger::default())),
             spill: Arc::new(super::super::Spill::new()),

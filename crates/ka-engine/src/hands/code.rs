@@ -534,7 +534,11 @@ impl CodeRouter {
             if clearance == Clearance::Read {
                 for target in crate::voice::read_target_args(name, &args) {
                     if super::protected::read_reason(&hctx.cwd, &target).is_some()
-                        || crate::voice::is_outside_workspace(&hctx.cwd, &target)
+                        || crate::voice::is_outside_workspace_roots(
+                            &hctx.cwd,
+                            &hctx.extra_dirs,
+                            &target,
+                        )
                     {
                         self.egress_tainted.store(true, Ordering::Release);
                         break;
@@ -1750,6 +1754,7 @@ mod tests {
 
     fn hand_ctx() -> HandContext {
         HandContext {
+            extra_dirs: Vec::new(),
             cwd: std::env::temp_dir(),
             ledger: Arc::new(parking_lot::Mutex::new(super::super::Ledger::default())),
             spill: Arc::new(super::super::Spill::new()),
@@ -2755,6 +2760,7 @@ mod tests {
         std::fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
         let hctx = HandContext {
             cwd: cwd.clone(),
+            extra_dirs: Vec::new(),
             ledger: Arc::new(parking_lot::Mutex::new(crate::hands::Ledger::default())),
             spill: Arc::new(crate::hands::Spill::new()),
             snapshots: Arc::new(parking_lot::Mutex::new(snaps)),

@@ -291,6 +291,8 @@ fn registry_core_tools_contract() {
     assert_eq!(
         names,
         vec![
+            "ast_edit",
+            "ast_grep",
             "bash",
             "checkpoint",
             "code_map",
@@ -307,6 +309,7 @@ fn registry_core_tools_contract() {
             "read",
             "todo",
             "tool_search",
+            "worktree",
             "write"
         ],
         "the built-in tool registry changed — update docs + this contract"
@@ -686,6 +689,15 @@ fn config_schema_carries_every_documented_key() {
         "hard_deny_threshold",
         "domains",
         "timeout_ms",
+        // WP-12: multi-root workspace, persistent shell, AST, worktree
+        "workspace",
+        "extra_dirs",
+        "shell",
+        "persistent",
+        "ast",
+        "binary",
+        "worktree",
+        "base_ref",
     ] {
         assert!(
             schema.contains(&format!("\"{key}\"")),
@@ -1412,6 +1424,7 @@ async fn background_delegate_registers_and_reports() {
             .execute(
                 &serde_json::json!({"action": "cancel", "id": 1}),
                 &ka_engine::hands::HandContext {
+                    extra_dirs: Vec::new(),
                     cwd: dir.clone(),
                     ledger: Arc::new(parking_lot::Mutex::new(ka_engine::hands::Ledger::default())),
                     spill: Arc::new(ka_engine::hands::Spill::new()),

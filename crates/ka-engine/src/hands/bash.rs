@@ -2,7 +2,9 @@
 //! and capped output with spill parking. Analysis/gating happens in the
 //! engine (see `bashp`); this hand only executes what was approved.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
@@ -44,6 +46,161 @@ impl BashHand {
     }
 }
 
+/// Persistent shell state carried across consecutive `bash` calls when
+/// `[shell] persistent = true`: the last working directory (bounded
+/// inside the workspace roots) and the last exported environment.
+#[derive(Debug, Default, Clone)]
+pub struct ShellState {
+    /// Final `pwd` of the last completed command (validated in-workspace).
+    pub cwd: Option<PathBuf>,
+    /// Full exported environment captured after the last command.
+    pub env: BTreeMap<String, String>,
+    /// Baseline variables the last command unset (restored as `unset`).
+    pub unset: BTreeSet<String>,
+}
+
+fn noise_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "PWD" | "OLDPWD" | "SHLVL" | "_" | "KA_STATE_PWD" | "KA_STATE_ENV"
+    )
+}
+
+fn valid_env_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Baseline variable names the child shell receives under `[shell] env`.
+fn baseline_env_keys(ctx: &HandContext) -> BTreeSet<String> {
+    use crate::config::ShellEnvMode;
+    let mut keys = BTreeSet::new();
+    let push_parent = |keys: &mut BTreeSet<String>, name: &str| {
+        if std::env::var_os(name).is_some() {
+            keys.insert(name.to_string());
+        }
+    };
+    match ctx.shell_env.mode {
+        ShellEnvMode::All => {
+            for (k, _) in std::env::vars() {
+                if !noise_env_key(&k) {
+                    keys.insert(k);
+                }
+            }
+        }
+        ShellEnvMode::Core => {
+            for name in crate::config::CORE_ENV_VARS {
+                push_parent(&mut keys, name);
+            }
+        }
+        ShellEnvMode::None => {}
+    }
+    if ctx.shell_env.mode != ShellEnvMode::All {
+        for name in &ctx.shell_env.keep {
+            if valid_env_key(name) {
+                push_parent(&mut keys, name);
+            }
+        }
+    }
+    for key in ctx.shell_env.set.keys() {
+        if valid_env_key(key) && !noise_env_key(key) {
+            keys.insert(key.clone());
+        }
+    }
+    keys
+}
+
+fn is_within_workspace(ctx: &HandContext, path: &Path) -> bool {
+    let resolved = super::protected::canonicalize_deepest(path);
+    ctx.workspace_roots().iter().any(|root| {
+        let canon = super::protected::canonicalize_deepest(root);
+        resolved.starts_with(canon)
+    })
+}
+
+fn marker_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn script_on_path() -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join("script").is_file())
+}
+
+/// Parse `env` output (`KEY=VALUE` per line), dropping shell-internal
+/// noise keys.
+fn parse_env_output(text: &str) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !valid_env_key(key) || noise_env_key(key) {
+            continue;
+        }
+        env.insert(key.to_string(), value.to_string());
+    }
+    env
+}
+
+/// Read the pwd/env marker files written by the persistent wrapper and
+/// update the shared [`ShellState`]. Cwd updates outside the workspace
+/// roots are ignored (bounded state).
+fn capture_shell_state(ctx: &HandContext, pwd_marker: &Path, env_marker: &Path) {
+    let state_slot = ctx.spill.shell_state.clone();
+    let pwd = std::fs::read_to_string(pwd_marker)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let env = std::fs::read_to_string(env_marker)
+        .ok()
+        .map(|s| parse_env_output(&s));
+    let baseline = baseline_env_keys(ctx);
+    let mut state = state_slot.lock();
+    if let Some(pwd) = pwd {
+        let resolved = super::protected::canonicalize_deepest(&pwd);
+        if resolved.is_dir() && is_within_workspace(ctx, &resolved) {
+            state.cwd = Some(resolved);
+        }
+    }
+    if let Some(env) = env {
+        let unset: BTreeSet<String> = baseline
+            .iter()
+            .filter(|k| !env.contains_key(*k))
+            .cloned()
+            .collect();
+        state.unset = unset;
+        state.env = env;
+    }
+}
+
+/// Write the persistent shell state source file sourced before the next
+/// user command (exported env + baseline `unset`s).
+fn write_state_source(state: &ShellState, path: &Path) -> std::io::Result<()> {
+    let mut out = String::new();
+    for key in &state.unset {
+        if valid_env_key(key) && !noise_env_key(key) {
+            out.push_str(&format!("unset {key}\n"));
+        }
+    }
+    for (key, value) in &state.env {
+        if valid_env_key(key) && !noise_env_key(key) {
+            out.push_str(&format!("export {key}={}\n", sh_quote(value)));
+        }
+    }
+    std::fs::write(path, out)?;
+    restrict_spill_perms(path);
+    Ok(())
+}
+
 impl Default for BashHand {
     fn default() -> Self {
         Self::new(Default::default())
@@ -69,7 +226,8 @@ impl Hand for BashHand {
                     "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds" },
                     "cwd": { "type": "string", "description": "Working directory (default: session cwd)" },
                     "raw": { "type": "boolean", "description": "Bypass output compaction/sanitization and return raw output (optional, default false)" },
-                    "background": { "type": "boolean", "description": "Start detached as a background job immediately instead of waiting for bash_background_ms (optional, default false)" }
+                    "background": { "type": "boolean", "description": "Start detached as a background job immediately instead of waiting for bash_background_ms (optional, default false)" },
+                    "pty": { "type": "boolean", "description": "Run the command under a pseudo-terminal via the Unix `script` CLI (optional, default false)" }
                 },
                 "required": ["command"]
             }),
@@ -134,10 +292,39 @@ impl BashHand {
                 .and_then(Value::as_u64)
                 .unwrap_or(DEFAULT_TIMEOUT_MS)
                 .min(MAX_TIMEOUT_MS);
+            let persistent = ctx.shell_env.persistent;
+            let pty = args.get("pty").and_then(Value::as_bool).unwrap_or(false);
+            #[cfg(not(unix))]
+            if pty {
+                return (
+                    ToolOutput::err("bash: pty=true is only supported on Unix"),
+                    false,
+                );
+            }
+            #[cfg(unix)]
+            if pty && !script_on_path() {
+                return (
+                    ToolOutput::err(
+                        "bash: pty=true requested but the `script` CLI was not found on PATH",
+                    ),
+                    false,
+                );
+            }
+            let state_cwd = if persistent {
+                ctx.spill
+                    .shell_state
+                    .lock()
+                    .cwd
+                    .clone()
+                    .filter(|p| p.is_dir() && is_within_workspace(ctx, p))
+            } else {
+                None
+            };
             let cwd = args
                 .get("cwd")
                 .and_then(Value::as_str)
                 .map(|p| super::read::resolve(ctx, p))
+                .or(state_cwd)
                 .unwrap_or_else(|| ctx.cwd.clone());
             let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
             let background = args
@@ -161,18 +348,83 @@ impl BashHand {
             };
             restrict_spill_perms(&spill_path);
             let done_path = super::jobs::done_path(&spill_path);
+            let pwd_marker = marker_path(&spill_path, ".pwd");
+            let env_marker = marker_path(&spill_path, ".env");
+            let state_source = marker_path(&spill_path, ".state");
+            if persistent {
+                for marker in [&pwd_marker, &env_marker] {
+                    let _ = std::fs::write(marker, b"");
+                    restrict_spill_perms(marker);
+                }
+            }
             // The session's MCP policy rides *inside* the child shell: a
             // `ka mcp` grandchild enforces toggles it cannot see itself,
             // and env-clearing sandbox backends (bwrap --clearenv, the
             // landlock trampoline) cannot drop it because the shell sets
             // it after the backend starts.
             let session_pairs = crate::mcp::session_env_pairs(self.session_env.read().as_deref());
-            let script = format!(
-                "{}( {command} ) > {} 2>&1; echo $? > {}",
-                crate::mcp::session_env_prelude(&session_pairs),
-                sh_quote(&spill_path.to_string_lossy()),
-                sh_quote(&done_path.to_string_lossy()),
-            );
+            let session_prelude = crate::mcp::session_env_prelude(&session_pairs);
+            let state_env = if persistent {
+                format!(
+                    "KA_STATE_PWD={}; KA_STATE_ENV={}; export KA_STATE_PWD KA_STATE_ENV; ",
+                    sh_quote(&pwd_marker.to_string_lossy()),
+                    sh_quote(&env_marker.to_string_lossy()),
+                )
+            } else {
+                String::new()
+            };
+            let state_import = if persistent {
+                let state = ctx.spill.shell_state.lock();
+                if !state.env.is_empty() || !state.unset.is_empty() {
+                    if write_state_source(&state, &state_source).is_ok() {
+                        format!(
+                            ". {} 2>/dev/null || true; ",
+                            sh_quote(&state_source.to_string_lossy())
+                        )
+                    } else {
+                        String::new()
+                    }
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            let inner = if persistent {
+                format!(
+                    "trap '_ka_rc=$?; pwd > \"$KA_STATE_PWD\" 2>/dev/null; env > \"$KA_STATE_ENV\" 2>/dev/null; exit \"$_ka_rc\"' EXIT; {command}"
+                )
+            } else {
+                command.to_string()
+            };
+            let subshell = format!("( {inner} )");
+            let body = format!("{session_prelude}{state_env}{state_import}{subshell}");
+            let script = if pty {
+                #[cfg(target_os = "macos")]
+                {
+                    format!(
+                        "script -q /dev/null sh -c {} > {} 2>&1; echo $? > {}",
+                        sh_quote(&body),
+                        sh_quote(&spill_path.to_string_lossy()),
+                        sh_quote(&done_path.to_string_lossy()),
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    format!(
+                        "script -qefc {} /dev/null > {} 2>&1; echo $? > {}",
+                        sh_quote(&body),
+                        sh_quote(&spill_path.to_string_lossy()),
+                        sh_quote(&done_path.to_string_lossy()),
+                    )
+                }
+            } else {
+                format!(
+                    "{body} > {} 2>&1; echo $? > {}",
+                    sh_quote(&spill_path.to_string_lossy()),
+                    sh_quote(&done_path.to_string_lossy()),
+                )
+            };
             // sandbox policy may wrap the command (fail-closed when the
             // configured enforcement tool is missing)
             let argv = match ka_sandbox::wrap_command(&ctx.sandbox, &script, &cwd) {
@@ -187,28 +439,28 @@ impl BashHand {
             // [sandbox] PERM-03: a domain-restricted policy keeps the
             // loopback proxy live and injects its URL (applied LAST so
             // the policy wins over inherited or [shell] env_set proxy
-            // vars). Env-inheriting backends (seatbelt's sandbox-exec,
-            // firejail) pass these through to the child; env-clearing
-            // backends get the same pairs carried through wrap_command
-            // (--setenv / trampoline policy) instead. Honest enforcement:
-            // filtering happens inside the proxy — children that honor
-            // proxy env (curl/wget/git) are domain-filtered; Err fails
-            // the call closed rather than running the command without
-            // its configured filter.
-            match ka_sandbox::proxy_env(&ctx.sandbox) {
-                Ok(Some(env)) => {
-                    for (name, value) in env.vars() {
-                        cmd.env(name, value);
+            // vars). bwrap/landlock/firejail already carry the proxy env
+            // inside `wrap_command`'s backend argv (--setenv / env_pairs
+            // / --env), so only Seatbelt (which inherits the caller's
+            // environment) needs the process-level env injection. Skipping
+            // the redundant `proxy_env` call on other backends also avoids
+            // tearing down a proxy owned by a concurrent restricted call.
+            if matches!(ka_sandbox::detect_tool(), Some(ka_sandbox::Tool::Seatbelt)) {
+                match ka_sandbox::proxy_env(&ctx.sandbox) {
+                    Ok(Some(env)) => {
+                        for (name, value) in env.vars() {
+                            cmd.env(name, value);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return (
+                            ToolOutput::err(format!("bash: sandbox proxy: {e}\n{command}")),
+                            false,
+                        );
                     }
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    return (
-                        ToolOutput::err(format!("bash: sandbox proxy: {e}\n{command}")),
-                        false,
-                    );
-                }
-            };
+            }
             // CVE-2026-82533: propagate registered loopback control-plane
             // ports to child processes so nested proxies enforce isolation.
             if let Some(ports) = ka_sandbox::control_ports_env() {
@@ -310,6 +562,12 @@ impl BashHand {
                 Ok(Phase::Exited) => {
                     guard.disarm();
                     ctx.ledger.lock().invalidate_all();
+                    if persistent {
+                        capture_shell_state(ctx, &pwd_marker, &env_marker);
+                        let _ = std::fs::remove_file(&pwd_marker);
+                        let _ = std::fs::remove_file(&env_marker);
+                        let _ = std::fs::remove_file(&state_source);
+                    }
                     let spill_len = std::fs::metadata(&spill_path).map(|m| m.len()).unwrap_or(0);
                     let raw_text = read_spill_bounded(&spill_path);
                     let (text, secret_redacted) = super::secrets::redact_checked(&raw_text);
@@ -719,6 +977,7 @@ mod tests {
 
     fn ctx_for(dir: &std::path::Path) -> HandContext {
         HandContext {
+            extra_dirs: Vec::new(),
             cwd: dir.to_path_buf(),
             ledger: Arc::new(Mutex::new(Ledger::default())),
             spill: Arc::new(Spill::new()),
@@ -1426,6 +1685,121 @@ mod tests {
             "elision marker: {}",
             &got[..40.min(got.len())]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persistent_shell_preserves_cwd_and_env_bounded_to_workspace() {
+        let dir = std::env::temp_dir().join(format!("ka-bash-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let mut ctx = ctx_for(&dir);
+        ctx.shell_env.persistent = true;
+
+        let out = BashHand::default()
+            .execute(
+                &json!({"command": "cd sub && export KA_PERSIST_PROBE=from-shell"}),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+
+        let out = BashHand::default()
+            .execute(&json!({"command": "pwd; echo $KA_PERSIST_PROBE"}), &ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains(&dir.join("sub").display().to_string()),
+            "cwd must persist: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains("from-shell"),
+            "exported env must persist: {}",
+            out.content
+        );
+
+        // Escaping the workspace root does not update the persisted cwd.
+        let out = BashHand::default()
+            .execute(&json!({"command": "cd /tmp"}), &ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let out = BashHand::default()
+            .execute(&json!({"command": "pwd"}), &ctx)
+            .await;
+        assert!(
+            out.content.contains(&dir.join("sub").display().to_string()),
+            "outside-workspace cd must be ignored: {}",
+            out.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persistent_shell_is_off_by_default() {
+        let dir = std::env::temp_dir().join(format!("ka-bash-nopersist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let ctx = ctx_for(&dir);
+        assert!(!ctx.shell_env.persistent);
+        let out = BashHand::default()
+            .execute(&json!({"command": "cd sub"}), &ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let out = BashHand::default()
+            .execute(&json!({"command": "pwd"}), &ctx)
+            .await;
+        assert!(
+            !out.content.contains(&dir.join("sub").display().to_string()),
+            "cwd must not persist by default: {}",
+            out.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_mode_allocates_tty_and_strips_ansi() {
+        if !script_on_path() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ka-bash-pty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ctx_for(&dir);
+        let out = BashHand::default()
+            .execute(
+                &json!({
+                    "command": "test -t 0 && echo HAS_TTY || echo NO_TTY; printf '\\033[31mred\\033[0m\\n'",
+                    "pty": true
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("HAS_TTY"), "{}", out.content);
+        assert!(out.content.contains("red"), "{}", out.content);
+        assert!(
+            !out.content.contains('\x1b'),
+            "ansi must be stripped: {:?}",
+            out.content
+        );
+
+        let out = BashHand::default()
+            .execute(
+                &json!({"command": "test -t 0 && echo HAS_TTY || echo NO_TTY"}),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("NO_TTY"), "{}", out.content);
+
+        // Exit status propagates through script -e.
+        let out = BashHand::default()
+            .execute(&json!({"command": "exit 7", "pty": true}), &ctx)
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(out.content.contains("(exit 7)"), "{}", out.content);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

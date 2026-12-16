@@ -39,6 +39,7 @@ fn tmp_dir(tag: &str) -> Result<PathBuf, String> {
 
 fn test_hand_ctx(cwd: PathBuf) -> HandContext {
     HandContext {
+        extra_dirs: Vec::new(),
         cwd,
         ledger: Arc::new(parking_lot::Mutex::new(Ledger::default())),
         spill: Arc::new(Spill::new()),

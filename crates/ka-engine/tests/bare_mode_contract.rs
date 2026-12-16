@@ -222,6 +222,7 @@ async fn safe_mode_never_arms_cron() {
     let table = std::sync::Arc::new(ka_engine::hands::cron::CronTable::new());
     let hand = ka_engine::hands::cron::CronHand::new(table.clone());
     let ctx = ka_engine::hands::HandContext {
+        extra_dirs: Vec::new(),
         cwd: dir.clone(),
         ledger: std::sync::Arc::new(parking_lot::Mutex::new(ka_engine::hands::Ledger::default())),
         spill: std::sync::Arc::new(ka_engine::hands::Spill::new()),
@@ -310,6 +311,7 @@ async fn safe_mode_never_spawns_team_members() {
     );
     let hand = ka_engine::hands::teams::TeamsHand::new(table);
     let ctx = ka_engine::hands::HandContext {
+        extra_dirs: Vec::new(),
         cwd: dir.clone(),
         ledger: std::sync::Arc::new(parking_lot::Mutex::new(ka_engine::hands::Ledger::default())),
         spill: std::sync::Arc::new(ka_engine::hands::Spill::new()),
@@ -861,5 +863,82 @@ async fn safe_mode_never_runs_verify_test_lints_or_contract_verify() {
         markers[1].exists(),
         "the lint rides the edit outside safe mode"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// WP-12: the external-CLI AST hands and worktree hand are pinned off in
+/// safe mode: direct calls refuse with a safe-mode error and the engine
+/// inventory does not offer them.
+#[allow(clippy::await_holding_lock)]
+#[tokio::test]
+async fn safe_mode_refuses_ast_and_worktree_hands() {
+    let guard = BareModeGuard::new(true);
+    let dir = std::env::temp_dir().join(format!("ka-bare-wp12-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctx = ka_engine::hands::HandContext {
+        extra_dirs: Vec::new(),
+        cwd: dir.clone(),
+        ledger: std::sync::Arc::new(parking_lot::Mutex::new(ka_engine::hands::Ledger::default())),
+        spill: std::sync::Arc::new(ka_engine::hands::Spill::new()),
+        snapshots: std::sync::Arc::new(parking_lot::Mutex::new(
+            ka_engine::hands::snapshots::Snapshots::inert(),
+        )),
+        jobs: std::sync::Arc::new(ka_engine::hands::jobs::JobTable::new()),
+        bash_background_ms: 0,
+        bash_output_filter: true,
+        max_image_mb: 5,
+        web_allow_private: false,
+        sandbox: ka_sandbox::Policy::Off,
+        shell_env: Default::default(),
+    };
+    let ast = ka_engine::hands::ast::AstGrepHand::new()
+        .execute(&serde_json::json!({"pattern": "x", "lang": "rust"}), &ctx)
+        .await;
+    assert!(
+        ast.is_error && ast.content.contains("safe mode"),
+        "{}",
+        ast.content
+    );
+    let edit = ka_engine::hands::ast::AstEditHand::new()
+        .execute(
+            &serde_json::json!({"pattern": "x", "rewrite": "y", "lang": "rust"}),
+            &ctx,
+        )
+        .await;
+    assert!(
+        edit.is_error && edit.content.contains("safe mode"),
+        "{}",
+        edit.content
+    );
+    let wt = ka_engine::hands::worktree::WorktreeHand::new()
+        .execute(&serde_json::json!({"action": "status"}), &ctx)
+        .await;
+    assert!(
+        wt.is_error && wt.content.contains("safe mode"),
+        "{}",
+        wt.content
+    );
+
+    let cfg = ka_engine::Config {
+        cwd: Some(dir.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let mut handle = ka_engine::spawn(cfg);
+    drop(handle.commands);
+    let mut tools = Vec::new();
+    while let Some(evt) = handle.events.recv().await {
+        if let ka_protocol::Event::Inventory { tools: t, .. } = evt {
+            tools = t;
+            break;
+        }
+    }
+    for hidden in ["ast_grep", "ast_edit", "worktree"] {
+        assert!(
+            !tools.iter().any(|t| t == hidden),
+            "{hidden} must not be offered in --safe-mode: {tools:?}"
+        );
+    }
+    guard.set(false);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -24,6 +24,7 @@ fn git_tree(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
 
 fn ctx_for(cwd: &Path) -> HandContext {
     HandContext {
+        extra_dirs: Vec::new(),
         cwd: cwd.to_path_buf(),
         ledger: Arc::new(parking_lot::Mutex::new(hands::Ledger::default())),
         spill: Arc::new(hands::Spill::new()),

@@ -1126,6 +1126,7 @@ dependencies = [
  "ka-strand",
  "ka-term",
  "parking_lot",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

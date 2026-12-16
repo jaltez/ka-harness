@@ -535,6 +535,7 @@ fn inline_spill(pointer: Option<&str>, redacted: String) -> String {
 /// store brand new (dropped when the call returns).
 fn fresh_context(cwd: &Path, max_image_mb: u32) -> HandContext {
     HandContext {
+        extra_dirs: Vec::new(),
         cwd: cwd.to_path_buf(),
         ledger: Arc::new(parking_lot::Mutex::new(Ledger::default())),
         spill: Arc::new(Spill::new()),

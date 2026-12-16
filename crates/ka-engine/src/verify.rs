@@ -293,7 +293,7 @@ pub fn classify_tool_call(
 ) -> Option<VerifyObservation> {
     match tool {
         "edit" | "write" | "delete_file" | "move_file" | "lsp_rename" | "lsp_actions"
-        | "lsp_format" => (!is_error).then_some(VerifyObservation::Mutation),
+        | "lsp_format" | "ast_edit" => (!is_error).then_some(VerifyObservation::Mutation),
         // QuickJS scripts and ACP agents mutate through their own executors
         // (`ka.write`, subagent edits) — a successful call invalidates any
         // prior passing verification.

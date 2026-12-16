@@ -708,16 +708,21 @@ pub async fn run_external_acp(
     shell_env.apply_to(&mut cmd);
     // [sandbox] PERM-03: a domain-restricted policy keeps the loopback
     // proxy live and injects its URL (applied LAST so the policy wins
-    // over inherited or [shell] env_set proxy vars); Err fails the call
-    // closed rather than running the agent without its configured filter.
-    match ka_sandbox::proxy_env(sandbox) {
-        Ok(Some(env)) => {
-            for (name, value) in env.vars() {
-                cmd.env(name, value);
+    // over inherited or [shell] env_set proxy vars); bwrap/landlock/
+    // firejail carry the pairs inside wrap_command's argv, so only
+    // Seatbelt (env-inheriting) needs the process-level injection.
+    if matches!(ka_sandbox::detect_tool(), Some(ka_sandbox::Tool::Seatbelt)) {
+        match ka_sandbox::proxy_env(sandbox) {
+            Ok(Some(env)) => {
+                for (name, value) in env.vars() {
+                    cmd.env(name, value);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(format!("external_agent {}: sandbox proxy: {e}", agent.name));
             }
         }
-        Ok(None) => {}
-        Err(e) => return Err(format!("external_agent {}: sandbox proxy: {e}", agent.name)),
     }
     // CVE-2026-82533: propagate registered loopback control-plane ports
     // to child processes so nested proxies enforce isolation.
@@ -961,6 +966,7 @@ mod tests {
 
     fn test_ctx(cwd: std::path::PathBuf) -> HandContext {
         HandContext {
+            extra_dirs: Vec::new(),
             cwd,
             ledger: std::sync::Arc::new(parking_lot::Mutex::new(Ledger::default())),
             spill: std::sync::Arc::new(Spill::new()),

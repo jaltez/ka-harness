@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+pub mod ast;
 pub mod bash;
 pub mod checkpoint;
 #[cfg(feature = "code")]
@@ -48,6 +49,7 @@ pub(crate) mod test_bridge;
 pub mod todo;
 pub mod tool_search;
 pub mod web;
+pub mod worktree;
 pub mod write;
 
 /// Execution clearance tiers.
@@ -274,6 +276,10 @@ pub trait Hand: Send + Sync {
 pub struct HandContext {
     /// Working directory for relative paths.
     pub cwd: PathBuf,
+    /// Additional authorized workspace roots (`--add-dir` /
+    /// `[workspace] extra_dirs`). Paths inside these roots are treated as
+    /// workspace paths by reads, writes and the clearance gate.
+    pub extra_dirs: Vec<PathBuf>,
     /// Shared read ledger.
     pub ledger: std::sync::Arc<parking_lot::Mutex<Ledger>>,
     /// Shared spill store.
@@ -299,6 +305,27 @@ pub struct HandContext {
 }
 
 impl HandContext {
+    /// All authorized workspace roots: `cwd` first, then `extra_dirs`.
+    pub fn workspace_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.cwd.clone()];
+        for dir in &self.extra_dirs {
+            if !roots.contains(dir) {
+                roots.push(dir.clone());
+            }
+        }
+        roots
+    }
+
+    /// Whether `path` sits inside any authorized workspace root
+    /// (symlinks resolved through the deepest existing ancestor).
+    pub fn path_in_workspace(&self, path: &Path) -> bool {
+        let resolved = protected::canonicalize_deepest(path);
+        self.workspace_roots().iter().any(|root| {
+            let root = protected::canonicalize_deepest(root);
+            resolved.starts_with(root)
+        })
+    }
+
     /// How the config-named children of this session launch
     /// (`[verify]`, `[[hooks]]`, SKILL.md `` !`cmd` ``): the sandbox and
     /// `[shell]` policies in force here — see [`crate::spawn`].
@@ -312,6 +339,9 @@ impl HandContext {
 #[derive(Debug, Default)]
 pub struct Ledger {
     stamps: HashMap<PathBuf, FileStamp>,
+    /// Active task contract slot shared with the voice (runtime write
+    /// hands that discover targets, such as `ast_edit`, enforce it).
+    contract: Option<crate::contract::ContractSlot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,6 +419,17 @@ impl Ledger {
         self.stamps.clear();
     }
 
+    /// Attach the session's live task-contract slot so runtime-target
+    /// hands can enforce `allowed_paths` / `forbidden_paths`.
+    pub fn set_contract_slot(&mut self, slot: crate::contract::ContractSlot) {
+        self.contract = Some(slot);
+    }
+
+    /// The active task contract, when a slot is attached and armed.
+    pub fn contract(&self) -> Option<crate::contract::TaskContract> {
+        self.contract.as_ref().and_then(|slot| slot.read().clone())
+    }
+
     /// Number of tracked files.
     pub fn len(&self) -> usize {
         self.stamps.len()
@@ -428,6 +469,9 @@ impl Ledger {
 /// `spill://<id>` from the capped excerpt returned to the model.
 pub struct Spill {
     dir: PathBuf,
+    /// Persistent bash state (cwd/env) shared through the context's spill
+    /// handle so consecutive `bash` calls resume where the last one ended.
+    pub(crate) shell_state: std::sync::Arc<parking_lot::Mutex<crate::hands::bash::ShellState>>,
 }
 
 impl Default for Spill {
@@ -439,7 +483,12 @@ impl Default for Spill {
 impl Spill {
     /// Spill directory under the state root (created lazily).
     pub fn new() -> Self {
-        Self { dir: spills_root() }
+        Self {
+            dir: spills_root(),
+            shell_state: std::sync::Arc::new(parking_lot::Mutex::new(
+                crate::hands::bash::ShellState::default(),
+            )),
+        }
     }
 
     /// Create an empty spill slot for streamed (backgrounded) output;
@@ -599,6 +648,9 @@ pub fn registry_with_pathfinder(
         std::sync::Arc::new(read::ReadHand),
         std::sync::Arc::new(edit::EditHand),
         std::sync::Arc::new(write::WriteHand),
+        std::sync::Arc::new(ast::AstGrepHand::new()),
+        std::sync::Arc::new(ast::AstEditHand::new()),
+        std::sync::Arc::new(worktree::WorktreeHand::from_slot(tables.worktree.clone())),
         std::sync::Arc::new(fs_ops::DeleteFileHand),
         std::sync::Arc::new(fs_ops::MoveFileHand::new()),
         std::sync::Arc::new(bash::BashHand::new(tables.session_env.clone())),
@@ -652,6 +704,8 @@ pub struct Tables {
     pub context: context::ContextSlot,
     /// The MCP servers this voice's session admits, for its children.
     pub session_env: crate::mcp::SessionSlot,
+    /// Shared worktree hand state (active worktree / session cwd).
+    pub worktree: worktree::WorktreeSlot,
 }
 
 impl Default for Tables {
@@ -673,6 +727,7 @@ impl Tables {
             mcp_catalog: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
             context: std::sync::Arc::new(parking_lot::Mutex::new(context::ContextState::default())),
             session_env: Default::default(),
+            worktree: worktree::slot(),
         }
     }
 
@@ -834,8 +889,8 @@ mod tests {
         let names: Vec<String> = with.iter().map(|h| h.def().name).collect();
         assert_eq!(
             names.len(),
-            base.len() + 10,
-            "code_map + todo + jobs + checkpoint + cron + monitor + tool_search + context + delete_file + move_file grow the registry"
+            base.len() + 13,
+            "code_map + todo + jobs + checkpoint + cron + monitor + tool_search + context + delete_file + move_file + ast_grep + ast_edit + worktree grow the registry"
         );
         assert!(names.iter().any(|n| n == "code_map"), "names: {names:?}");
         assert!(names.iter().any(|n| n == "todo"), "names: {names:?}");

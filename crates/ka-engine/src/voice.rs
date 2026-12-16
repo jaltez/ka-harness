@@ -982,13 +982,18 @@ impl Voice {
         let jobs = tables.jobs.clone();
         let (code_ask_tx, code_ask_rx) = mpsc::channel(8);
         let (elicit_ask_tx, elicit_ask_rx) = mpsc::channel(8);
+        let active_contract: crate::contract::ContractSlot =
+            std::sync::Arc::new(parking_lot::RwLock::new(None));
+        let mut ledger = Ledger::default();
+        ledger.set_contract_slot(active_contract.clone());
         Self {
             catalog,
             speakers: Default::default(),
             hands: registry_with_pathfinder(slot.clone(), todos.clone(), tables.clone()),
             hand_ctx: HandContext {
+                extra_dirs: Vec::new(),
                 cwd: cwd.clone(),
-                ledger: std::sync::Arc::new(parking_lot::Mutex::new(Ledger::default())),
+                ledger: std::sync::Arc::new(parking_lot::Mutex::new(ledger)),
                 spill: std::sync::Arc::new(Spill::new()),
                 snapshots: std::sync::Arc::new(parking_lot::Mutex::new(
                     crate::hands::snapshots::Snapshots::open(&cwd),
@@ -1096,7 +1101,7 @@ impl Voice {
             pending_features: parking_lot::Mutex::new(Vec::new()),
             egress_tainted_slot: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             intent_wal: None,
-            active_contract: std::sync::Arc::new(parking_lot::RwLock::new(None)),
+            active_contract,
             metrics_dir: None,
         }
     }
@@ -1386,6 +1391,7 @@ impl Voice {
         // mutates (bash/edit/write/jobs).
         hands.retain(|h| h.def().read_only);
         let hand_ctx = HandContext {
+            extra_dirs: Vec::new(),
             cwd,
             ledger: std::sync::Arc::new(parking_lot::Mutex::new(Ledger::default())),
             spill: std::sync::Arc::new(Spill::new()),
@@ -1676,6 +1682,46 @@ impl Voice {
     /// and monitor children.
     pub fn set_shell_env(&mut self, policy: crate::config::ShellEnvPolicy) {
         self.hand_ctx.shell_env = policy;
+    }
+
+    /// Set the session's additional authorized workspace roots
+    /// (`[workspace] extra_dirs` + `--add-dir`).
+    pub fn set_extra_dirs(&mut self, dirs: Vec<std::path::PathBuf>) {
+        self.hand_ctx.extra_dirs = dirs;
+    }
+
+    /// Configure the AST hands with `[tools.ast] binary`.
+    pub fn configure_ast(&mut self, binary: Option<String>) {
+        self.replace_named_hands(
+            "ast_grep",
+            vec![std::sync::Arc::new(
+                crate::hands::ast::AstGrepHand::with_binary(binary.clone()),
+            )],
+        );
+        self.replace_named_hands(
+            "ast_edit",
+            vec![std::sync::Arc::new(
+                crate::hands::ast::AstEditHand::with_binary(binary),
+            )],
+        );
+    }
+
+    /// Configure the worktree hand with `[worktree] base_ref` while
+    /// keeping its shared session state slot.
+    pub fn configure_worktree(&mut self, base_ref: crate::config::WorktreeBaseRef) {
+        let hand = crate::hands::worktree::WorktreeHand::from_slot(self.tables.worktree.clone())
+            .with_base_ref(base_ref);
+        self.replace_named_hands("worktree", vec![std::sync::Arc::new(hand)]);
+    }
+
+    /// Mirror the shared worktree hand state into `HandContext.cwd`.
+    pub(crate) fn sync_worktree_cwd(&mut self) {
+        let effective = self.tables.worktree.lock().effective_cwd();
+        if let Some(cwd) = effective {
+            if self.hand_ctx.cwd != cwd {
+                self.hand_ctx.cwd = cwd;
+            }
+        }
     }
 
     /// Restrict the registry to the named hands (an agent's `tools:`
@@ -5035,6 +5081,7 @@ impl Voice {
         // an edit left pending by a turn that never persisted was never
         // accepted by the provider: it does not carry into this turn
         self.rollback_context_edit();
+        self.sync_worktree_cwd();
         // EXT-11: virtual routers resolve per turn before selector
         // parsing — round-robin advances the cursor, failover stages
         // this turn's fallback chain
@@ -6463,6 +6510,7 @@ impl Voice {
                                 .clone()
                                 .map(|d| (d, self.metrics_model().to_string()));
                             let session_env = self.tables.session_env.clone();
+                            let worktree = self.tables.worktree.clone();
                             let idxs: Vec<usize> = prepared.iter().map(|(i, ..)| *i).collect();
                             let handle = in_flight.spawn(async move {
                                 let mut results = Vec::with_capacity(prepared.len());
@@ -6492,6 +6540,7 @@ impl Voice {
                                         &web_guard,
                                         &intent_wal,
                                         external_mcp,
+                                        &worktree,
                                         metrics_ctx
                                             .as_ref()
                                             .map(|(d, m)| (d.as_path(), m.as_str())),
@@ -6744,6 +6793,7 @@ impl Voice {
                     }
                 }
             }
+            self.sync_worktree_cwd();
             if aborted {
                 // canceled calls surface as aborted results so history
                 // stays well-formed for the next turn
@@ -7550,7 +7600,11 @@ impl Voice {
         if clearance == Clearance::Read {
             for target in read_target_args(&call.tool, &call.arguments) {
                 if crate::hands::protected::read_reason(&self.hand_ctx.cwd, &target).is_some()
-                    || is_outside_workspace(&self.hand_ctx.cwd, &target)
+                    || is_outside_workspace_roots(
+                        &self.hand_ctx.cwd,
+                        &self.hand_ctx.extra_dirs,
+                        &target,
+                    )
                 {
                     self.mark_egress_tainted();
                     break;
@@ -8584,6 +8638,7 @@ async fn run_admitted_call(
     web_guard: &WebGuard,
     intent_wal: &Option<StrandWal>,
     external_mcp: bool,
+    worktree: &crate::hands::worktree::WorktreeSlot,
     metrics: Option<(&std::path::Path, &str)>,
 ) -> (usize, ToolOutput, Option<crate::fshooks::Steering>, bool) {
     let idempotent = wal_intent_idempotent(
@@ -8603,6 +8658,26 @@ async fn run_admitted_call(
         let _ = wal
             .lock()
             .record_tool_finished(&call.id, &call.tool, idempotent, !output.is_error);
+    }
+    // Worktree transitions persist an `x.ka.worktree` marker with the
+    // active/preserved path and branch so streams and bug reports record
+    // which tree the session entered/exited.
+    if call.tool == "worktree" && !output.is_error {
+        let action = call
+            .arguments
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("status");
+        if action == "enter" || action == "exit" {
+            let marker = worktree.lock().take_marker();
+            if let (Some(marker), Some(wal)) = (marker, intent_wal) {
+                let _ = wal.lock().append(ka_strand::Record::Custom {
+                    id: ka_strand::new_record_id(),
+                    ns: "x.ka.worktree".to_string(),
+                    data: marker,
+                });
+            }
+        }
     }
     // PERM-08: prompt-injection scan on web results — heuristic
     // always on, classifier per [guards] injection_check
@@ -10339,6 +10414,11 @@ pub(crate) fn write_target_args(tool: &str, arguments: &serde_json::Value) -> Ve
             .map(|s| vec![s.to_string()])
             .unwrap_or_default();
     }
+    if tool == "ast_edit" {
+        // Targets are discovered by the hand's ast-grep dry run; the
+        // hand enforces protected paths + contract + snapshots per file.
+        return Vec::new();
+    }
     if tool == "move_file" {
         let mut out = Vec::new();
         if let Some(from) = arguments
@@ -10374,7 +10454,7 @@ pub(crate) fn write_target_args(tool: &str, arguments: &serde_json::Value) -> Ve
 /// (`read`, `grep`, `glob`, and LSP read tools when targeting a path).
 pub(crate) fn read_target_args(tool: &str, arguments: &serde_json::Value) -> Vec<String> {
     match tool {
-        "read" | "grep" | "glob" | "code_map" => arguments
+        "read" | "grep" | "glob" | "code_map" | "ast_grep" => arguments
             .get("path")
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.is_empty())
@@ -10393,7 +10473,18 @@ pub(crate) fn read_target_args(tool: &str, arguments: &serde_json::Value) -> Vec
 
 /// True iff `raw` (resolved against `cwd`, expanding `~` and following
 /// symlinks) lands outside `cwd`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_outside_workspace(cwd: &std::path::Path, raw: &str) -> bool {
+    is_outside_workspace_roots(cwd, &[], raw)
+}
+
+/// Like [`is_outside_workspace`], also treating every `extra_dirs` root
+/// as an authorized workspace root (multi-root workspace support).
+pub(crate) fn is_outside_workspace_roots(
+    cwd: &std::path::Path,
+    extra_dirs: &[std::path::PathBuf],
+    raw: &str,
+) -> bool {
     let expanded = if let Some(rest) = raw.strip_prefix("~/") {
         std::env::var("HOME")
             .map(|h| std::path::Path::new(&h).join(rest))
@@ -10411,8 +10502,12 @@ pub(crate) fn is_outside_workspace(cwd: &std::path::Path, raw: &str) -> bool {
         cwd.join(expanded)
     };
     let resolved = crate::hands::protected::canonicalize_deepest(&abs);
-    let canon_cwd = crate::hands::protected::canonicalize_deepest(cwd);
-    !resolved.starts_with(&canon_cwd)
+    let mut roots = vec![cwd.to_path_buf()];
+    roots.extend(extra_dirs.iter().cloned());
+    !roots.iter().any(|root| {
+        let canon = crate::hands::protected::canonicalize_deepest(root);
+        resolved.starts_with(canon)
+    })
 }
 
 /// Cumulative added + removed diff lines across every file mutated in
@@ -15004,6 +15099,7 @@ mod tests {
         use crate::hands::{HandContext, Ledger, Spill, ToolOutput};
 
         let ctx = HandContext {
+            extra_dirs: Vec::new(),
             cwd: std::env::temp_dir(),
             ledger: std::sync::Arc::new(parking_lot::Mutex::new(Ledger::default())),
             spill: std::sync::Arc::new(Spill::new()),
@@ -17844,6 +17940,7 @@ tool_dialect = "codex_patch"
                 set: [("KA_PROBE_SET".to_string(), "via-set".to_string())]
                     .into_iter()
                     .collect(),
+                persistent: false,
             });
             voice.set_hooks(vec![crate::config::Hook {
                 event: crate::config::HookEvent::PostToolUse,
@@ -17908,6 +18005,7 @@ tool_dialect = "codex_patch"
                 mode: crate::config::ShellEnvMode::All,
                 keep,
                 set: Default::default(),
+                persistent: false,
             });
             voice.set_turn_skills(Some(vec!["probe".to_string()]));
             (voice, speaker)
