@@ -23,9 +23,11 @@ narrative/layer names inside the future product — not crate names today.
 1. The engine crates (`ka-protocol`, `ka-dialect`, `ka-strand`,
    `ka-engine`, `ka-sandbox`, `ka-index`) never gain resident-agent
    concepts: no messaging clients (Telegram et al.), no web UI, no
-   schedulers/cron, no plugin runtimes, no long-term-memory stores beyond
-   the strand. A change adding one of those to these crates is wrong in
-   this repo, full stop.
+   resident schedulers/daemons, no plugin runtimes, no long-term-memory
+   stores beyond the strand. (The session-scoped, in-memory `cron` hand is
+   a bounded harness utility ratified in §7, not a resident scheduler.) A
+   change adding resident-agent concepts to these crates is wrong in this
+   repo, full stop.
 2. Surfaces (`ka-term`, the `ka` binary) may depend on engine crates. The
    reverse direction is already forbidden and stays forbidden.
 3. Ka Agent, when it exists, consumes ka through the stable surfaces in §3
@@ -44,7 +46,7 @@ narrative/layer names inside the future product — not crate names today.
 Full contracts in `sdk.md`; the short list:
 
 - `ka run --print ndjson` — headless one-turn with resume (`--session`),
-  exit codes 0/1/2.
+  exit codes 0 ok / 1 error / 2 aborted / 3 run cap.
 - `ka serve` — HTTP/SSE: `POST /sessions` (+ `{"resume": …}`),
   `POST /sessions/{id}/prompt` (the single writer), `GET /sessions[/{id}]`,
   `GET /sessions/{id}/events` (ring-buffered replay + live events,
@@ -56,10 +58,12 @@ Full contracts in `sdk.md`; the short list:
 - the crate APIs themselves (`ka_engine::spawn_full`, the `ka-protocol`
   Command/Event enums).
 
-Known gap (do not rely on it yet): `ka serve` / `ka acp` sessions run
-`Config::default()` — the config chain and the `[features]` baseline do not
-apply there (roadmap Phase 10 note). Ka Agent must drive runtime commands
-over the protocol or wait for that gap to close.
+Former gap — **fixed 2026-11-19:** `ka serve` / `ka acp` sessions now load
+the standard config chain per session (defaults < user < project behind the
+non-interactive trust gate — a server never prompts < `--config` files <
+env), so the `[features]` baseline and every other config layer apply; a
+strict-TOML error fails the request loudly (HTTP 500 / ACP rpc error)
+instead of silently defaulting.
 
 ## 4. The name collision and its migration
 
@@ -91,8 +95,10 @@ self-declared unstable — the cheapest moment is the next minor.
 
 Until Ka Agent starts as its own workspace/product phase:
 
-- No Telegram, web UI, scheduler, plugin-runtime, or long-term-memory code
-  anywhere in this workspace — including behind cargo features.
+- No Telegram, web UI, resident scheduler/daemon, plugin-runtime, or
+  long-term-memory code anywhere in this workspace — including behind
+  cargo features — beyond the bounded single-binary utilities ratified in
+  §7.
 - No future-product `ka-agent` crate directory, no placeholder crates, no
   empty reserved packages. The name reservation lives in this doc only.
 - No public API renames; the engine surface is stable for external
@@ -101,6 +107,10 @@ Until Ka Agent starts as its own workspace/product phase:
 - `research/` survey notes describing daemons/Telegram/plugins in *other*
   agents (aider, goose, cline…) are field notes, not commitments; they
   stay as written.
+- The bounded single-binary utilities ratified in §7 (2026-12-16:
+  `ka-passport`, `mcp_oauth`, `hands/cron.rs`, `ka schedule`, `ka recipe`)
+  are in-repo harness utilities, not resident-agent scope; the resident
+  daemon / channel / web UI / vector DB / plugin runtime boundary stands.
 
 ## 6. Build isolation (commands)
 
@@ -116,3 +126,27 @@ Root `cargo build` / `cargo test` build `default-members` — today's crates
 only. A future agent crate may join `members` (so `--workspace` and
 `xtask publish` can see it) but never `default-members`, and the binary's
 `-p` builds never see it at all.
+
+## 7. 2026-12-16 governance addendum
+
+Ratifying the status of shipped in-repo features relative to §2 and §5:
+
+- `ka-passport` — opt-in crate + `passport` cargo feature (default off) for
+  subscription OAuth (`TokenSource`, OS keyring); a bounded auth helper,
+  never linked into the default binary graph.
+- `mcp_oauth` — client-side OAuth (DCR/CIMD, PKCE) for configured HTTP MCP
+  servers; a protocol client in the harness, not a resident service.
+- `hands/cron.rs` — session-scoped, in-memory scheduled self-prompts; armed
+  entries die with the session and it is off in `--safe-mode`. No daemon,
+  no persisted scheduler.
+- `ka schedule` — manages marked crontab lines that invoke `ka run`
+  headlessly; it prints by default, installs only with `--install`, and
+  spawns no scheduler of its own.
+- `ka recipe` — runs a strict `.ka/recipes/<name>.toml` step list as
+  sequential prompts in one session; no workflow daemon or queue.
+
+These are bounded single-binary harness utilities and do not make ka a
+resident agent. The resident-agent boundary is reaffirmed: resident
+daemons, messaging channels, embedded web UIs, vector DBs, and in-process
+plugin runtimes remain strictly out of scope for `ka` and are reserved for
+**Ka Agent**.

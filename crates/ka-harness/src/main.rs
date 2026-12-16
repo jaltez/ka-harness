@@ -490,9 +490,10 @@ enum CliCommand {
     /// Import permission rules from another agent's config (one-shot:
     /// printed conversion, strict-validated write)
     Import {
-        /// Import format: claude (codex/gemini later)
+        /// Import format: claude, codex, or gemini (`cursor` is recognized
+        /// and rejected with instructions guidance)
         format: String,
-        /// Path to the source config (claude: settings.json)
+        /// Path to the source config (claude/gemini: settings.json; codex: config.toml)
         path: PathBuf,
         /// Write to the project layer (.ka/ka.toml)
         #[arg(long)]

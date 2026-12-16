@@ -10,7 +10,8 @@ rather than in the TUI.
 nothing depends upward: `ka-protocol` and `ka-sandbox` have no ka deps; `ka-dialect` and
 `ka-strand` sit on `ka-protocol`; `ka-index` on `ka-strand`; `ka-engine` on
 protocol+dialect+strand+sandbox; `ka-term` and the `ka` binary (`ka-harness`) on
-`ka-engine` and the rest.
+`ka-engine` and the rest. `ka-passport` is the opt-in subscription-auth crate, linked
+into `ka-harness` only behind the default-off `passport` feature.
 A future separate product — Ka Agent (persistent, channel-facing) — builds
 on these surfaces from the outside; boundaries and enforcement:
 `agent-boundary.md`.
@@ -19,25 +20,30 @@ on these surfaces from the outside; boundaries and enforcement:
 |---|---|
 | `ka-protocol` | The contract: `Command`/`Event` (serde-tagged `"type"`, snake_case), id newtypes `StrandId`/`RecordId`/`AskId`, payloads (`Usage`, `ImagePart`, `ContextMeter`, `AskQuestion`, `ReplayedMessage`/`ReplayedCall`, `McpSummary`, `TodoItem`, `ContextPart`), scalars (`Effort`, `Mode`, `Stop`, `ErrorClass`, `DeltaKind`), `to_line`/`from_line` NDJSON helpers. Deps: serde, serde_json, schemars — nothing else. |
 | `ka-engine` | The turn machine: `spawn_full(config, catalog, strand) -> EngineHandle`, where `EngineHandle` is two queue ends — `commands: mpsc::Sender<Command>`, `events: mpsc::Receiver<Event>`. Call inside a tokio runtime, send `Command::Prompt`, drain events. `StrandChoice::{New, Latest, Path}` picks the session. Also `spawn`/`spawn_with`/`spawn_with_speaker` (scripted speaker, contract tests, no network), `project_root`, `config::Config`, `hands`/`mcp`/`lsp`/`dap`/`checkpoint`/`trust`/`conventions`/`agents`. |
-| `ka-dialect` | Model catalog and wires: `Catalog::embedded()` (+`overlay`, `get`), `Dialect`, `Wire::{openai_chat, openai_responses, anthropic_messages}`, `parse_selector`, local-endpoint `discovery` (Ollama/LM Studio/OpenAI-compatible), the `Speaker` trait, `speaker_for(wire)`. |
+| `ka-dialect` | Model catalog and wires: `Catalog::embedded()` (+`overlay`, `get`), `Dialect`, `Wire::{openai_chat, openai_responses, anthropic_messages, google_gemini, aws_bedrock}`, `parse_selector`, local-endpoint `discovery` (Ollama/LM Studio/OpenAI-compatible), the `Speaker` trait, `speaker_for(wire)`. |
 | `ka-strand` | Session store — one session = one append-only JSONL file: `StrandFile`/`StrandWriter`, `Record` (serde tag `"record"`), `list`/`latest`/`resolve_id` (id-prefix addressing)/`read`, `render_markdown`, `data_dir`/`strand_dir`. |
 | `ka-term` | Terminal primitives: raw-mode `Terminal` guard, `Key` decode, `markdown`/`palette`/`tui` render modules. Only needed to build a TUI. |
 | `ka-sandbox` | `[sandbox] mode = "fs"` filesystem policy: `SandboxConfig`, `policy_from_config`, `wrap_command`. Enforcement order bubblewrap → firejail → in-kernel landlock (via the hidden `ka ka-sandbox-exec` trampoline); no tool available fails closed. |
 | `ka-index` | SQLite FTS5 (bundled) full-text search over strands: `open_db`, `default_db_path`, `rebuild`, `search`. Optional — behind `ka-harness`'s `index` feature. |
+| `ka-passport` | Subscription OAuth: `TokenSource`, `ClaudePlanSource` / `claude::install()`, PKCE + OS keyring store (`claude-plan` vendor). Optional — behind `ka-harness`'s `passport` feature. |
 
 ## 2. Headless: `ka run`
 
 `ka run [PROMPT]` (stdin when omitted; empty prompt is an error). Flags:
-`--model`, `--mode guarded|accept-edits|free|plan` (aliases `needs-approval`,
-`full-access`), `--config F` / `--dialects F` (extra layers, repeatable),
-`--no-discovery`, `-c` (continue newest strand, waypoint-aware), `--session ID`
-(id prefix or file path), `--trust`, `--schema PATH` (JSON schema file; the
-reply must satisfy it — structured output), `--review` (read-only review of
-the working tree, forces plan mode), `--print text|ndjson|stream-json` —
-text (default) emits the final answer only, non-retryable errors also to
-stderr. Permission asks are auto-denied headless (last option). Exit codes:
-`0` finished, `1` `Stop::Error` (or setup failure; message on stderr), `2`
-`Stop::Aborted`.
+`--model`, `--mode ask|accept-edits|allow|readonly|dontask` (aliases
+`guarded`/`free`/`plan`/`needs-approval`/`full-access`), `--config F` /
+`--dialects F` (extra layers, repeatable), `--no-discovery`, `--trust`,
+`--ephemeral` (temp data dir removed at exit), `--add-dir DIR` (repeatable
+multi-root workspace), `--profile NAME`, `--posture standard|minimal|local`,
+`-c` (continue newest strand, waypoint-aware), `--session ID` (id prefix,
+name, or file path), `--schema PATH` (JSON schema file; the reply must
+satisfy it — structured output), `--review` (read-only review of the working
+tree, forces readonly mode), `--print text|ndjson|stream-json`, and `--rpc`
+(bidirectional Command/Event JSONL over stdin/stdout). `--print text` (default)
+emits the final answer only, non-retryable errors also to stderr. Permission
+asks are auto-denied headless (last option). Exit codes: `0` finished, `1`
+`Stop::Error`/`Stop::MaxSteps` (or setup failure; message on stderr), `2`
+`Stop::Aborted`, `3` a run cap (`--max-cost`/`--max-time`).
 
 - `--print ndjson`: one line per `Event`, exactly the ka-protocol shapes. A
   consumer must handle: `replay` (resumed history), `session_info`, `title`,
@@ -55,47 +61,86 @@ stderr. Permission asks are auto-denied headless (last option). Exit codes:
   `{"type":"result","subtype":"success|error|aborted","is_error":...,
   "total_cost_usd":...}`. Inventory/meter/note events are dropped.
 
-## 3. HTTP/SSE: `ka serve [--addr 127.0.0.1:8417] [--token T]`
+## 3. HTTP/SSE: `ka serve [--addr 127.0.0.1:8417] [--token T] [--config F]`
 
-Hand-rolled HTTP/1.1, one connection per request (1 MB / 15 s request caps).
-`--token` requires `Authorization: Bearer T` on every route (401 otherwise).
+Hand-rolled HTTP/1.1, one connection per request (1 MB / 15 s request caps;
+POST bodies must carry `Content-Type: application/json`). Unauthenticated
+servers bind loopback only; `--token` (or `KA_SERVE_TOKEN`) requires
+`Authorization: Bearer T` on every route (401 otherwise). Each session loads
+the standard config chain in the server's cwd — defaults < user < project
+behind the non-interactive trust gate (a server never prompts) < repeatable
+`--config` files < env — and the full catalog built once at startup (embedded
++ `--dialects` overlays + local discovery unless `--no-discovery`). A
+strict-TOML error fails session creation with HTTP 500 instead of silently
+defaulting.
 
 - `GET /health` → `{"ok":true}`.
-- `POST /sessions` → spawns an engine → `{"id":"sN"}`. Optional body
-  `{"resume":"latest"}` or `{"resume":"<strand id/prefix>"}` (same resolution
-  as `ka --session`; bad reference → 400). Sessions run `Config::default()`
-  with the embedded catalog in the server's cwd — no config layers, overlays,
-  or discovery.
+- `POST /sessions` → spawns an engine → `{"id":"<32 hex chars>"}`. Optional
+  body `{"resume":"latest"}` or `{"resume":"<strand id/prefix/name>"}` (same
+  resolution as `ka --session`; bad reference → 400). At most 32 live
+  sessions (429 beyond that).
+- `GET /sessions` and `GET /sessions/{id}` → live session views (`id`,
+  `busy`, `attached`, `title`, `name`, `strand_id`, `pending_ask`).
 - `POST /sessions/{id}/prompt` `{"text":...,"schema":...}` → `{"ok":true}`;
-  the turn runs async.
-- `GET /sessions/{id}/events` → SSE: each ka `Event` as `id: <seq>` +
-  `data: <NDJSON>`, `: keepalive` comments every 15 s, ends at `idle`. The
-  event channel is single-consumer — a second concurrent GET gets an inline
-  error line; when a stream ends the receiver is restored so reconnect works.
-  `Last-Event-ID: N` is honored only on such a reconnect (a fresh stream
-  always delivers the backlog from the start), acknowledged with
-  `data: {"type":"replay","resumed_after":N}`.
+  the turn runs async (the single writer path).
+- `POST /sessions/{id}/answer` `{"id":"<ask id>","choice":<usize>}` (or
+  `{"id":...,"answer":"<label>"}`) → resolves the pending `ask`; 409 when
+  nothing is pending or the id is stale, 400 for an out-of-bounds choice or
+  unknown answer. `POST /sessions/{id}/steer` `{"text":...}` queues a steer
+  for the next tool-batch boundary; `POST /sessions/{id}/abort` aborts the
+  turn; `DELETE /sessions/{id}` retires an idle session (409 while a turn
+  runs).
+- `GET /sessions/{id}/events` → SSE fanout: up to 16 concurrent observers
+  per session, each receiving the per-session ring backlog (512 events plus
+  the pinned startup `Replay`) followed by the live broadcast. Each event is
+  `id: <seq>` + `data: <NDJSON>`; `: keepalive` comments fire every 15 s;
+  the stream stays open across turns until the client disconnects, the
+  session is deleted (final `session deleted` event), or writes stall.
+  Presence changes broadcast `{"type":"presence","busy":...,"attached":...}`.
+  `Last-Event-ID: N` replays by sequence comparison from the next event with
+  no duplicate delivery; a lagged subscriber gets a
+  `stream lagged — reconnect with Last-Event-ID` error event and reconnects
+  from the last sequence it actually saw.
 
-## 4. ACP: `ka acp`
+## 4. ACP: `ka acp [--config F]`
 
 Agent Client Protocol over line-delimited JSON-RPC 2.0 on stdin/stdout (logging
-to stderr only). Client connects, then per session:
+to stderr only), negotiating ACP v1 and v2 preview. The catalog is built once
+at startup (embedded + `--dialects` + local discovery unless `--no-discovery`);
+each session loads the standard config chain for its `cwd` with the
+non-interactive project trust gate (user < trusted project < `--config` < env),
+and a strict-TOML error surfaces as an RPC error. Client connects, then per
+session:
 
-- `initialize` → `{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}`.
+- `initialize` → negotiates `protocolVersion` 1 or 2, returning
+  `supportedProtocolVersions: [1, 2]`, `agentInfo`, `agentCapabilities`
+  (`loadSession`, advertised modes, `acpV2Preview`), and `authMethods: []`.
 - `session/new` `{params.cwd}` → `{"sessionId":"sN"}` (fresh engine).
 - `session/load` `{sessionId, cwd}` — resumes an in-memory session (exact or
   prefix id) or a strand from disk (same prefix resolution as `ka --session`);
   the bootstrap `replay` is forwarded as message-chunk updates before the
   result. Unknown id → -32602.
+- `session/list` `{cwd?}` → in-memory sessions (`sessionId`, `cwd`, `title`
+  when known); `session/delete` `{sessionId}` aborts any in-flight turn,
+  denies pending asks, and frees the slot/live marker.
+- `session/set_mode` `{sessionId, modeId}` (`ask`, `accept_edits`, `allow`,
+  `readonly`, `dont_ask`) and `session/set_model` `{sessionId, model}`
+  (`vendor/model[@effort]`, `@role`, or `virtual/<name>`) forward the
+  corresponding engine command.
 - `session/prompt` `{sessionId, prompt}` (content array or bare string) →
   `session/update` notifications during the turn (`agent_message_chunk`,
-  `agent_thought_chunk`, `tool_call`, `tool_call_update`), then result
+  `agent_thought_chunk`, `tool_call`, `tool_call_update`, and mode/title/
+  replay updates), then result
   `{"stopReason":"end_turn|max_tokens|cancelled|refusal"}` (from
-  `Stop::Done|Length|Aborted|Error`). No structured output on this path.
-- Permission asks surface as `session/request_permission` requests (`optionId`
-  `"0"`=allow-once, `"1"`=allow-always, `"2"`=reject); a missing or unparseable
-  answer denies (never falls back to always-allow).
-- `session/cancel` aborts mid-turn. Any other method → -32601.
+  `Stop::Done|Length|MaxSteps|Aborted|Error`). No structured output on this
+  path.
+- Permission asks surface as `session/request_permission` JSON-RPC requests
+  carrying an `id` for correlation; `optionId` is the ask-option index and
+  each option's `kind` follows its label (`allow_once`, `allow_always`,
+  `reject_once`). A cancelled, errored, missing, or out-of-range answer denies
+  (never falls back to always-allow).
+- `session/cancel` aborts mid-turn and denies the aborted turn's pending ask.
+  Any other method → -32601.
 
 ## 5. Batch seams: `ka export`, `ka sessions`
 
@@ -119,9 +164,9 @@ MCP tools over stdio). Batch reporting/auditing → `ka sessions --json`
 
 ## Versioning
 
-All workspace crates carry one version (`0.2.10`), pinned through `workspace.dependencies`, and
-publish together in lockstep — a surface and its protocol change in the same release. Pre-1.0:
-shapes may change between minor versions.
+All workspace crates carry one version (currently `0.14.1` in `[workspace.package]`), pinned
+through `workspace.dependencies`, and publish together in lockstep — a surface and its
+protocol change in the same release. Pre-1.0: shapes may change between minor versions.
 
 ## 6. ka-passport — shipped (batch 11, 2026-11-22; design ratified 2026-09-29)
 

@@ -582,8 +582,8 @@ impl Code {
 ///
 /// EXT-11 TOML shape: the two built-in names stay flat
 /// (`[roles] default = "…"`, `fast = "…"`); every *additional* role
-/// lives in an explicit sub-table — `[roles.extra.review] =
-/// "vendor/model@high"`. An explicit table (rather than
+/// lives in an explicit sub-table — `[roles.extra]` with
+/// `review = "vendor/model@high"`. An explicit table (rather than
 /// `#[serde(flatten)]`) keeps typo rejection intact: an unknown key
 /// directly under `[roles]` is a hard config error, while
 /// `roles.extra.<anything>` is a role. Session side: `--model @review`
@@ -595,8 +595,8 @@ pub struct Roles {
     pub default: Option<String>,
     /// Selector for the fast (cheap) role.
     pub fast: Option<String>,
-    /// Named roles (`[roles.extra.<name>] = "selector"`), resolved by
-    /// `@<name>` selectors.
+    /// Named roles (the `[roles.extra]` map, keyed by role name),
+    /// resolved by `@<name>` selectors.
     #[serde(default)]
     pub extra: std::collections::BTreeMap<String, String>,
 }

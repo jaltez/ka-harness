@@ -216,16 +216,28 @@ Shipped with:
 - **[M]** TUI: `/features` panel (↑↓/⏎/`s`/esc; sections for features, sandbox, tools, MCP servers, skills, agents; a superset of ever-seen tools keeps hidden ones re-enableable), `/sandbox off|fs`, `⊘ N` status badge, transcript card only on the first inventory (re-emits are silent).
 - Tests: `feature_toggle_contract.rs` (hide/deny/restore/resume, config baseline, per-tool, skills prompt block, hooks silenced, sandbox swap, MCP spawn-on-enable with the failure named), bare-mode refusal contract, strand snapshot replay, protocol serde fixtures, `parse_specs` validation, CLI flag merge + clap validation.
 
-Known limitation — **fixed 2026-11-19:** `ka serve`/`acp` used to spawn with `Config::default()` and never load the config chain (the `[features]` baseline did not apply there). Both surfaces now load the standard chain per session — user < project (behind the non-interactive trust gate; a server never prompts) < `--config` files < env — and a strict-TOML error fails the request loudly (HTTP 500 / ACP rpc error) instead of silently defaulting.
+Known limitation — **fixed 2026-11-19:** `ka serve`/`acp` used to spawn without the config chain (the `[features]` baseline did not apply there). Both surfaces now load the standard chain per session — user < project (behind the non-interactive trust gate; a server never prompts) < `--config` files < env — and a strict-TOML error fails the request loudly (HTTP 500 / ACP rpc error) instead of silently defaulting.
 
 **Exit:** every capability is switchable at start or mid-conversation with one grammar, strand-persisted and fail-closed, at zero new dependencies.
 
 ## Non-goals (explicit, permanent)
-No in-process plugin runtime · no vector DB / semantic indexing · no browser or computer control · no image gen / TTS / voice · no enterprise/MDM/team/cloud tier · no telemetry beyond optional local logs · no eval kernels · **no subscription OAuth in core** (`ka-passport` crate may add it later).
+No in-process plugin runtime · no vector DB / semantic indexing · no browser or computer control · no image gen / TTS / voice · no enterprise/MDM/team/cloud tier · no telemetry beyond optional local logs · no eval kernels · **no subscription OAuth in core** (`ka-passport` crate may add it later; it shipped opt-in behind the default-off `passport` feature — see the 2026-12-16 governance addendum).
 
 Re-ratified 2026-09-13: **git mutation is no longer a non-goal** — `[git] auto_commit`, checkpoint/restore, and worktree-isolated delegates ship destructive-capable git paths behind explicit config/opt-in, while read-only awareness remains the default posture. The original "no git mutation" line was overtaken by shipped, gated features.
 
-Re-reviewed 2026-09-29 (`feature-research-2026-09.md`): MCP OAuth, watch mode, recipes/schedules, package manifests, and shared-write multi-client workspaces were re-examined and **remain out**. Observe-only attach (`ka attach`, Phase 9.6) is re-ratified **in** — the prior "live collab/share relay" decline (8.4) covered write-sharing, which stays out.
+Re-reviewed 2026-09-29 (`feature-research-2026-09.md`): MCP OAuth, watch mode, recipes/schedules, package manifests, and shared-write multi-client workspaces were re-examined and **remain out**. Observe-only attach (`ka attach`, Phase 9.6) is re-ratified **in** — the prior "live collab/share relay" decline (8.4) covered write-sharing, which stays out. (2026-12-16 governance addendum below ratifies the bounded shipped utilities `mcp_oauth`, `ka schedule`, and `ka recipe` without reopening the resident-agent non-goals.)
+
+## 2026-12-16 governance addendum
+
+Shipped in-repo features ratified as bounded single-binary harness utilities, not resident-agent scope:
+
+- `ka-passport` — opt-in crate + default-off `passport` feature for subscription OAuth (`claude-plan` TokenSource + OS keyring); keys-only core stays the default.
+- `mcp_oauth` — client-side OAuth (DCR/CIMD, PKCE, refresh) for configured HTTP MCP servers.
+- `hands/cron.rs` — session-scoped in-memory scheduled self-prompts; entries die with the session and it is off in `--safe-mode`.
+- `ka schedule` — manages `# ka-schedule` crontab lines invoking `ka run` (prints by default; `--install` writes the crontab); no scheduler process of its own.
+- `ka recipe` — strict `.ka/recipes/<name>.toml` step lists run as sequential prompts in one session.
+
+Historical non-goal lines above naming these areas are superseded only for these bounded utilities. Resident daemons, messaging channels, embedded web UIs, vector DBs, and in-process plugin runtimes remain strictly out of scope for `ka` — reserved for **Ka Agent**.
 
 ## Footprint budget (enforced from Phase 0)
 Single static binary ≤ 10MB (musl, stripped) · cold start ≤ 50ms · idle RSS ≤ 15MB · zero network at steady state · children only: user shell, stdio MCP (optional), git (optional).

@@ -579,125 +579,291 @@ fn conditional_hands_contract() {
 #[test]
 fn config_schema_carries_every_documented_key() {
     let schema = ka_engine::config::Config::schema_json().unwrap();
-    for key in [
+    let parsed: serde_json::Value = serde_json::from_str(&schema).unwrap();
+    let props = parsed
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .or_else(|| {
+            parsed
+                .pointer("/$defs/Config/properties")
+                .and_then(serde_json::Value::as_object)
+        })
+        .or_else(|| {
+            parsed
+                .pointer("/definitions/Config/properties")
+                .and_then(serde_json::Value::as_object)
+        })
+        .expect("Config schema root object carries properties");
+
+    // EVERY top-level Config field: a new field must be added here (and
+    // to the docs) or the contract fails, not merely disappear.
+    let top_level = [
         "model",
+        "posture",
         "effort",
+        "service_tier",
         "mode",
+        "roles",
+        "virtual_models",
         "max_steps",
         "cwd",
         "rules",
         "hooks",
         "mcp",
         "permissions",
-        "allow",
         "guards",
-        "spend_usd",
-        "context_pct",
         "fallback",
-        "models",
         "update",
-        "repo",
-        "check",
         "context",
-        "promote",
         "search",
-        "provider",
-        "api_key_env",
-        "base_url",
-        // Lote 8: multi-backend search ([[search.sites]] site-scoping)
-        "sites",
-        "site",
-        "handler",
-        "sandbox",
-        "lsp",
-        "enable",
-        "commands",
-        "write_through",
-        "debug",
-        "enable",
-        "adapters",
-        "tui",
-        "header_glyph",
-        "bell",
-        "notify",
-        "tools",
-        "bash",
-        "background_after_ms",
-        "read",
-        "max_image_mb",
-        "web",
-        "allow_private_hosts",
-        "discovery",
-        "git",
-        "auto_commit",
-        // GIT-03: role-generated commit subject + provenance trailers
-        "commit_role",
-        "trailers",
-        "verify",
-        "test",
-        "require_fresh_pass",
-        "max_honesty_retries",
-        "lints",
-        "pattern",
-        "command",
-        "roles",
-        "default",
-        "fast",
-        // Phase 9 (2026-09-29): sandbox expansion, auto-review, loop rule
-        "allow_write",
-        "auto_review",
-        // Lote 9: permission features (PERM-01/02/05/07/08)
-        "auto_review_tier",
-        "exec+write",
-        "injection_check",
-        "prompt_policy",
-        "profiles",
-        "profile",
-        "extends",
-        "shell",
-        "env_keep",
-        "env_set",
-        // Phase 10: runtime feature toggles
-        "features",
-        "disable",
-        // Lote 7: [generate_image] (gated hand registration)
         "generate_image",
-        "output_dir",
-        // Lote 10b: EXT-03 OAuth/headers_helper on [[mcp]]
+        "sandbox",
+        "pokes",
+        "lsp",
+        "debug",
+        "tui",
+        "tools",
+        "shell",
+        "workspace",
+        "worktree",
+        "git",
+        "delegate",
+        "code",
+        "verify",
+        "spec",
+        "routing",
+        "features",
+        "snapshots",
+        "prompt",
+        "keybindings",
+        "history",
+        "model_pins",
+        "project_doc_fallback_filenames",
+        "telemetry",
+        "classifier",
+        "metrics",
+        "external_agents",
+    ];
+    for key in top_level {
+        assert!(
+            props.contains_key(key),
+            "Config schema root lost top-level key {key:?}"
+        );
+    }
+    assert_eq!(
+        props.len(),
+        top_level.len(),
+        "Config schema root has undocumented/untracked properties: {:?}",
+        props
+            .keys()
+            .filter(|k| !top_level.contains(&k.as_str()))
+            .collect::<Vec<_>>()
+    );
+
+    // Every documented nested table/key and enum value.
+    for key in [
+        // [[rules]] / [[hooks]] (ratchet metadata + async/url handlers)
+        "tool",
+        "pattern",
+        "verdict",
+        "incident",
+        "expires_after_model",
+        "event",
+        "command",
+        "timeout_secs",
+        "async",
+        "url",
+        // [[mcp]] server + per-tool policy / OAuth / stateless mode
+        "name",
+        "args",
+        "env",
+        "pin_sha256",
+        "headers",
+        "enabled_tools",
+        "disabled_tools",
+        "approval",
+        "tool_timeout_secs",
+        "output_limit",
         "oauth",
         "oauth_client_id",
         "oauth_scopes",
         "bearer_token_env",
         "headers_helper",
-        // Lote 10b: EXT-11 named roles + virtual model routers
+        "protocol_mode",
+        "stateless",
+        "legacy",
+        "writes",
+        // [permissions] + profiles
+        "allow",
+        "profile",
+        "profiles",
+        "prompt_policy",
+        "extends",
+        // [guards]
+        "spend_usd",
+        "context_pct",
+        "auto_review",
+        "auto_review_tier",
+        "exec+write",
+        "injection_check",
+        // [fallback]
+        "models",
+        // [update]
+        "repo",
+        "check",
+        "startup",
+        "off",
+        // [context]
+        "promote",
+        "autocompact_pct",
+        "idle_minutes",
+        "recap_minutes",
+        "idle_compact_pct",
+        "prewalk",
+        "cache_warming",
+        "model_meter",
+        "model_edit",
+        "cache_firewall",
+        "max_active_tokens",
+        // [[search]] + [[search.sites]]
+        "provider",
+        "api_key_env",
+        "base_url",
+        "sites",
+        "site",
+        "handler",
+        // [generate_image]
+        "output_dir",
+        // [sandbox]
+        "allow_write",
+        "net_allow_domains",
+        "net_deny_domains",
+        "protect_git_internals",
+        // [pokes]
+        "max",
+        // [lsp] / [debug]
+        "enable",
+        "commands",
+        "write_through",
+        "adapters",
+        // [tui]
+        "header_glyph",
+        "theme",
+        "title",
+        "osc_resume",
+        "status_line",
+        "notify_on",
+        "notify_unfocused",
+        "bell",
+        "notify",
+        "mouse",
+        "capture",
+        "native",
+        "herdr",
+        "diff_dock",
+        "diff_budget_lines",
+        // [tools] + sub-tables
+        "max_parallel",
+        "bash",
+        "background_after_ms",
+        "output_filter",
+        "read",
+        "max_image_mb",
+        "line_hashes",
+        "web",
+        "allow_private_hosts",
+        "discovery",
+        "ast",
+        "binary",
+        // [shell]
+        "env",
+        "env_keep",
+        "env_set",
+        "persistent",
+        // [workspace] / [worktree]
+        "extra_dirs",
+        "base_ref",
+        "head",
+        "fresh",
+        // [git]
+        "auto_commit",
+        "commit_role",
+        "trailers",
+        // [delegate] / [code]
+        "team_max",
+        "timeout_ms",
+        "memory_mb",
+        "interactive_asks",
+        // [verify] + [[verify.lints]]
+        "test",
+        "require_fresh_pass",
+        "max_honesty_retries",
+        "lints",
+        "command",
+        // [spec]
+        "contract",
+        // [routing] / [routing.escalate]
+        "explore_effort",
+        "edit_effort",
+        "debug_effort",
+        "escalate",
+        "to",
+        "on",
+        "return_on",
+        "max_escalations",
+        // [features]
+        "disable",
+        // [snapshots]
+        "files",
+        "git",
+        // [prompt]
+        "identity_file",
+        "identity_inline",
+        // [history]
+        "persistence",
+        "max_bytes",
+        // [[model_pins]]
+        "path",
+        // [telemetry]
+        "otlp_endpoint",
+        "otlp_headers",
+        "file",
+        "service_name",
+        "include_content",
+        // [classifier]
+        "classifier",
+        "soft_deny_threshold",
+        "hard_deny_threshold",
+        "domains",
+        // [metrics]
+        "local_log",
+        // [[external_agents]]
+        "description",
+        "allow_permissions",
+        // [roles] named roles + [virtual_models] routers
+        "default",
+        "fast",
         "extra",
         "virtual_models",
         "strategy",
         "round_robin",
         "failover",
-        // Lote 11: service tier (MODEL-03) + cache warming (MODEL-05)
+        // service tier / cache warming / posture
         "service_tier",
-        "cache_warming",
-        // posture + git snapshots + model-facing context controls
+        "mode",
         "posture",
-        "snapshots",
-        "model_meter",
-        "model_edit",
-        // calibrated decision-model layer ([classifier])
-        "classifier",
-        "soft_deny_threshold",
-        "hard_deny_threshold",
-        "domains",
-        "timeout_ms",
-        // WP-12: multi-root workspace, persistent shell, AST, worktree
-        "workspace",
-        "extra_dirs",
-        "shell",
-        "persistent",
-        "ast",
-        "binary",
-        "worktree",
-        "base_ref",
+        "keybindings",
+        "model_pins",
+        "project_doc_fallback_filenames",
+        "telemetry",
+        "metrics",
+        "external_agents",
+        "routing",
+        "pokes",
+        "delegate",
+        "spec",
+        "prompt",
+        "history",
     ] {
         assert!(
             schema.contains(&format!("\"{key}\"")),
@@ -714,10 +880,25 @@ fn config_schema_carries_every_documented_key() {
         "session_end",
         "user_prompt_submit",
         "pre_compact",
+        "subagent_start",
+        "subagent_stop",
+        "pre_model_switch",
+        "post_model_switch",
+        "post_compact",
+        "permission_request",
+        "permission_denied",
     ] {
         assert!(
             schema.contains(&format!("\"{event}\"")),
             "config schema lost documented hook event {event:?}"
+        );
+    }
+    // documented permission-mode vocabulary (the classifier domains are
+    // validated in code, not encoded as a schema enum)
+    for value in ["ask", "accept_edits", "allow", "readonly", "dont_ask"] {
+        assert!(
+            schema.contains(&format!("\"{value}\"")),
+            "config schema lost documented enum value {value:?}"
         );
     }
 }
@@ -743,6 +924,63 @@ fn selectors_parse_vendor_model_effort_and_colons() {
     assert_eq!(s.effort.as_deref(), Some("high"));
 
     assert!(ka_dialect::parse_selector("no-slash").is_err());
+}
+
+/// README-documented named-role shape: built-in `[roles] default/fast`
+/// plus `[roles.extra]` entries referenced as `@name`. Both table and
+/// dotted-key spellings parse; the old `[roles.<name>]` spelling and
+/// table-valued extra entries are hard errors.
+#[test]
+fn roles_extra_strict_toml_contract() {
+    let c = ka_engine::config::Config::parse_layer(
+        "[roles]\ndefault = \"vendor/a\"\nfast = \"vendor/b@low\"\n\n[roles.extra]\nreview = \"vendor/r@high\"\n",
+        "user",
+    )
+    .unwrap();
+    assert_eq!(c.roles.default.as_deref(), Some("vendor/a"));
+    assert_eq!(c.roles.fast.as_deref(), Some("vendor/b@low"));
+    assert_eq!(c.roles.resolve("@review"), Some("vendor/r@high"));
+
+    // dotted-key spelling (`[roles.extra.<name>]` path)
+    let c = ka_engine::config::Config::parse_layer(
+        "[roles]\ndefault = \"vendor/a\"\nextra.review = \"vendor/r@high\"\n",
+        "user",
+    )
+    .unwrap();
+    assert_eq!(
+        c.roles.extra.get("review").map(String::as_str),
+        Some("vendor/r@high")
+    );
+    assert_eq!(c.roles.resolve("@default"), Some("vendor/a"));
+
+    // old `[roles.<name>]` spelling is an unknown field, not a role
+    assert!(
+        ka_engine::config::Config::parse_layer("[roles]\nreview = \"vendor/r@high\"\n", "user")
+            .is_err(),
+        "unknown keys directly under [roles] must hard-error"
+    );
+    // `[roles.extra.review]` declares a table, not a selector string
+    assert!(
+        ka_engine::config::Config::parse_layer("[roles.extra.review]\n", "user").is_err(),
+        "extra role values must be selector strings"
+    );
+    // overlay merges named roles by name; siblings survive
+    let mut base = ka_engine::config::Config::parse_layer(
+        "[roles.extra]\nreview = \"vendor/base\"\nplan = \"vendor/p@low\"\n",
+        "user",
+    )
+    .unwrap();
+    base.overlay(
+        ka_engine::config::Config::parse_layer(
+            "[roles.extra]\nreview = \"vendor/over@high\"\n",
+            "project",
+        )
+        .unwrap(),
+    );
+    assert_eq!(base.roles.resolve("@review"), Some("vendor/over@high"));
+    assert_eq!(base.roles.resolve("@plan"), Some("vendor/p@low"));
+    let schema = ka_engine::config::Config::schema_json().unwrap();
+    assert!(schema.contains("\"extra\""), "{schema}");
 }
 
 /// EXT-11 config contract: the documented TOML shapes parse, keep
@@ -792,6 +1030,379 @@ fn roles_extra_and_virtual_models_contract() {
             "user"
         )
         .is_err()
+    );
+}
+
+/// Documented config tables parse strictly, round-trip through
+/// `Config::parse_layer` + `overlay`, validate their values, and reject
+/// unknown keys: `[pokes]`, `[delegate]`, `[code]`, `[spec]`, `[routing]`,
+/// `[prompt]`, `[keybindings]`, `[history]`, `[[model_pins]]`,
+/// `project_doc_fallback_filenames`, `[telemetry]`, `[metrics]`,
+/// `[[external_agents]]`, `[workspace]`, `[worktree]`, `[tools.ast]`,
+/// `[shell] persistent`, `[tui] osc_resume`, `[context] max_active_tokens`.
+#[test]
+fn documented_config_tables_parse_validate_and_overlay() {
+    use ka_engine::config::{Config, HistoryPersistence, Posture, SnapshotMode, WorktreeBaseRef};
+    use ka_protocol::Effort;
+
+    let layer = Config::parse_layer(
+        r#"
+model = "vendor/default@high"
+posture = "standard"
+service_tier = "auto"
+max_steps = 12
+cwd = "/tmp/ka-work"
+project_doc_fallback_filenames = ["CLAUDE.md", ".cursorrules"]
+
+[roles]
+default = "vendor/a"
+fast = "vendor/b@low"
+extra.review = "vendor/r@high"
+
+[pokes]
+max = 2
+
+[delegate]
+team_max = 4
+
+[code]
+timeout_ms = 5000
+memory_mb = 8
+interactive_asks = true
+
+[spec]
+contract = "task.toml"
+
+[routing]
+explore_effort = "low"
+edit_effort = "medium"
+debug_effort = "high"
+
+[routing.escalate]
+to = "vendor/big@high"
+on = ["doom_loop", "verify_fail_streak:2"]
+return_on = "turn_end"
+max_escalations = 2
+
+[prompt]
+identity_inline = "Be terse."
+
+[keybindings]
+"session.new" = "ctrl+n"
+
+[history]
+persistence = "none"
+max_bytes = 1048576
+
+[[model_pins]]
+path = "projects/ka/*"
+model = "vendor/pin@high"
+
+[telemetry]
+otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+otlp_headers = [["X-Trace", "abc"]]
+file = "/tmp/ka-trace.jsonl"
+service_name = "ka-test"
+include_content = false
+
+[metrics]
+local_log = false
+
+[[external_agents]]
+name = "claude"
+command = "claude"
+args = ["acp"]
+timeout_secs = 60
+description = "External ACP agent"
+allow_permissions = false
+
+[workspace]
+extra_dirs = ["vendor"]
+
+[worktree]
+base_ref = "fresh"
+
+[tools.ast]
+binary = "ast-grep"
+
+[shell]
+persistent = true
+
+[tui]
+osc_resume = false
+theme = "essence-light"
+
+[context]
+max_active_tokens = 180000
+prewalk = true
+cache_firewall = false
+
+[snapshots]
+mode = "git"
+
+[verify]
+require_fresh_pass = true
+max_honesty_retries = 2
+"#,
+        "user",
+    )
+    .unwrap();
+
+    assert_eq!(layer.model.as_deref(), Some("vendor/default@high"));
+    assert_eq!(layer.posture, Some(Posture::Standard));
+    assert_eq!(layer.service_tier.as_deref(), Some("auto"));
+    assert_eq!(layer.max_steps, Some(12));
+    assert_eq!(layer.cwd.as_deref(), Some("/tmp/ka-work"));
+    assert_eq!(
+        layer.project_doc_fallback_filenames,
+        vec!["CLAUDE.md".to_string(), ".cursorrules".to_string()]
+    );
+    assert_eq!(layer.roles.resolve("@default"), Some("vendor/a"));
+    assert_eq!(layer.roles.resolve("@fast"), Some("vendor/b@low"));
+    assert_eq!(layer.roles.resolve("@review"), Some("vendor/r@high"));
+    assert_eq!(layer.pokes.max, Some(2));
+    assert_eq!(layer.delegate.team_max, Some(4));
+    assert_eq!(layer.effective_team_max(), 4);
+    assert_eq!(layer.code.timeout_ms, Some(5_000));
+    assert_eq!(layer.code.memory_mb, Some(8));
+    assert_eq!(layer.code.interactive_asks, Some(true));
+    assert_eq!(layer.spec.contract.as_deref(), Some("task.toml"));
+    assert_eq!(layer.routing.explore_effort, Some(Effort::Low));
+    assert_eq!(layer.routing.edit_effort, Some(Effort::Medium));
+    assert_eq!(layer.routing.debug_effort, Some(Effort::High));
+    assert_eq!(
+        layer.routing.escalate.to.as_deref(),
+        Some("vendor/big@high")
+    );
+    assert!(layer.routing.doom_loop_enabled());
+    assert_eq!(layer.routing.verify_fail_threshold(), Some(2));
+    assert_eq!(layer.routing.effective_return_on(), "turn_end");
+    assert_eq!(layer.routing.effective_max_escalations(), 2);
+    assert_eq!(layer.prompt.identity_inline.as_deref(), Some("Be terse."));
+    assert_eq!(
+        layer
+            .keybindings
+            .as_ref()
+            .and_then(|k| k.get("session.new"))
+            .map(String::as_str),
+        Some("ctrl+n")
+    );
+    assert_eq!(layer.history.persistence, Some(HistoryPersistence::None));
+    assert_eq!(layer.history.max_bytes, Some(1_048_576));
+    assert_eq!(layer.model_pins.len(), 1);
+    assert_eq!(layer.model_pins[0].path, "projects/ka/*");
+    assert_eq!(layer.model_pins[0].model, "vendor/pin@high");
+    assert_eq!(
+        layer.effective_model_for(std::path::Path::new("/home/me/projects/ka/sub")),
+        Some("vendor/pin@high".to_string())
+    );
+    assert_eq!(
+        layer.effective_model_for(std::path::Path::new("/home/me/other")),
+        None
+    );
+    assert_eq!(
+        layer.telemetry.otlp_endpoint.as_deref(),
+        Some("http://127.0.0.1:4318/v1/traces")
+    );
+    assert_eq!(layer.telemetry.otlp_headers.len(), 1);
+    assert_eq!(layer.telemetry.effective_service_name(), "ka-test");
+    assert!(!layer.telemetry.effective_include_content());
+    assert_eq!(layer.metrics.local_log, Some(false));
+    assert!(!layer.metrics.effective_local_log());
+    assert_eq!(layer.external_agents.len(), 1);
+    assert_eq!(layer.external_agents[0].name, "claude");
+    assert_eq!(layer.external_agents[0].args, vec!["acp".to_string()]);
+    assert_eq!(layer.external_agents[0].effective_timeout().as_secs(), 60);
+    assert!(!layer.external_agents[0].permissions_allowed());
+    assert_eq!(layer.workspace.extra_dirs, vec!["vendor".to_string()]);
+    assert_eq!(layer.worktree.base_ref, Some(WorktreeBaseRef::Fresh));
+    assert_eq!(layer.effective_worktree_base_ref(), WorktreeBaseRef::Fresh);
+    assert_eq!(layer.tools.ast.binary.as_deref(), Some("ast-grep"));
+    assert_eq!(layer.shell.persistent, Some(true));
+    assert_eq!(layer.tui.osc_resume, Some(false));
+    assert_eq!(layer.tui.theme.as_deref(), Some("essence-light"));
+    assert_eq!(layer.context.max_active_tokens, Some(180_000));
+    assert_eq!(layer.context.prewalk, Some(true));
+    assert_eq!(layer.context.cache_firewall, Some(false));
+    assert!(!layer.effective_cache_firewall());
+    assert_eq!(layer.snapshots.mode, Some(SnapshotMode::Git));
+    assert!(layer.verify.effective_require_fresh_pass());
+    assert_eq!(layer.verify.effective_max_honesty_retries(), 2);
+
+    // Upper-layer overlay: scalar overrides win, unset values survive,
+    // maps merge by key, array pins stay specific-first.
+    let mut merged = layer;
+    merged.overlay(
+        Config::parse_layer(
+            r#"
+project_doc_fallback_filenames = ["CONTEXT.md", "CLAUDE.md"]
+
+[roles.extra]
+review = "vendor/r2@low"
+plan = "vendor/p@low"
+
+[pokes]
+max = 0
+
+[delegate]
+team_max = 8
+
+[code]
+timeout_ms = 2500
+
+[routing.escalate]
+return_on = "verify_pass"
+
+[prompt]
+identity_inline = "Be very terse."
+
+[keybindings]
+"theme.next" = "f4"
+
+[history]
+persistence = "all"
+
+[[model_pins]]
+path = "projects/other/*"
+model = "vendor/other@low"
+
+[telemetry]
+include_content = true
+
+[metrics]
+local_log = true
+
+[workspace]
+extra_dirs = ["tools", "vendor"]
+
+[worktree]
+base_ref = "head"
+
+[tools.ast]
+binary = "sg"
+
+[shell]
+persistent = false
+
+[tui]
+osc_resume = true
+
+[context]
+max_active_tokens = 96000
+
+[verify]
+max_honesty_retries = 0
+"#,
+            "project",
+        )
+        .unwrap(),
+    );
+    assert_eq!(merged.roles.resolve("@review"), Some("vendor/r2@low"));
+    assert_eq!(merged.roles.resolve("@plan"), Some("vendor/p@low"));
+    assert_eq!(
+        merged.project_doc_fallback_filenames,
+        vec![
+            "CONTEXT.md".to_string(),
+            "CLAUDE.md".to_string(),
+            ".cursorrules".to_string()
+        ]
+    );
+    assert_eq!(merged.pokes.max, Some(0));
+    assert_eq!(merged.effective_pokes_max(), 0);
+    assert_eq!(merged.effective_team_max(), 8);
+    assert_eq!(merged.code.timeout_ms, Some(2_500));
+    assert_eq!(merged.code.memory_mb, Some(8), "unset overlay key survives");
+    assert_eq!(merged.routing.effective_return_on(), "verify_pass");
+    assert!(merged.routing.doom_loop_enabled(), "overlay list survives");
+    assert_eq!(
+        merged.prompt.identity_inline.as_deref(),
+        Some("Be very terse.")
+    );
+    assert_eq!(
+        merged
+            .keybindings
+            .as_ref()
+            .and_then(|k| k.get("session.new"))
+            .map(String::as_str),
+        Some("ctrl+n"),
+        "lower keybinding survives"
+    );
+    assert_eq!(
+        merged
+            .keybindings
+            .as_ref()
+            .and_then(|k| k.get("theme.next"))
+            .map(String::as_str),
+        Some("f4")
+    );
+    assert_eq!(merged.history.persistence, Some(HistoryPersistence::All));
+    assert_eq!(merged.model_pins.len(), 2);
+    assert_eq!(
+        merged.effective_model_for(std::path::Path::new("/home/me/projects/other/x")),
+        Some("vendor/other@low".to_string())
+    );
+    assert_eq!(
+        merged.effective_model_for(std::path::Path::new("/home/me/projects/ka/sub")),
+        Some("vendor/pin@high".to_string())
+    );
+    assert!(merged.telemetry.effective_include_content());
+    assert!(merged.metrics.effective_local_log());
+    assert_eq!(
+        merged.workspace.extra_dirs,
+        vec!["tools".to_string(), "vendor".to_string()]
+    );
+    assert_eq!(merged.worktree.base_ref, Some(WorktreeBaseRef::Head));
+    assert_eq!(merged.tools.ast.binary.as_deref(), Some("sg"));
+    assert_eq!(merged.shell.persistent, Some(false));
+    assert_eq!(merged.tui.osc_resume, Some(true));
+    assert_eq!(merged.context.max_active_tokens, Some(96_000));
+    assert_eq!(merged.verify.effective_max_honesty_retries(), 0);
+
+    // Strict TOML: unknown keys in EVERY documented table hard-error.
+    for (table, body) in [
+        ("pokes", "[pokes]\nmaximum = 1\n"),
+        ("delegate", "[delegate]\nteam_cap = 1\n"),
+        ("code", "[code]\ntimeout = 1\n"),
+        ("spec", "[spec]\nfile = \"x\"\n"),
+        ("routing", "[routing]\nexplore = \"low\"\n"),
+        (
+            "routing.escalate",
+            "[routing.escalate]\ntrigger = [\"doom_loop\"]\n",
+        ),
+        ("prompt", "[prompt]\nidentity = \"x\"\n"),
+        ("history", "[history]\nkeep = true\n"),
+        ("telemetry", "[telemetry]\nendpoint = \"http://x\"\n"),
+        ("metrics", "[metrics]\nlocal = true\n"),
+        (
+            "external_agents",
+            "[[external_agents]]\nname = \"a\"\ncommand = \"c\"\nextra = 1\n",
+        ),
+        ("workspace", "[workspace]\nextra = []\n"),
+        ("worktree", "[worktree]\nbase = \"head\"\n"),
+        ("tools.ast", "[tools.ast]\ntool = \"sg\"\n"),
+        ("shell", "[shell]\npersist = true\n"),
+        ("tui", "[tui]\nosc = true\n"),
+        (
+            "model_pins",
+            "[[model_pins]]\npath = \"*\"\nmodel = \"a/b\"\nextra = 1\n",
+        ),
+    ] {
+        assert!(
+            Config::parse_layer(body, "user").is_err(),
+            "[{table}] unknown key must be a hard config error"
+        );
+    }
+
+    // Value validation fails closed too.
+    assert!(Config::parse_layer("[routing.escalate]\non = [\"vibes\"]\n", "u").is_err());
+    assert!(Config::parse_layer("[routing.escalate]\nreturn_on = \"later\"\n", "u").is_err());
+    assert!(
+        Config::parse_layer("[telemetry]\notlp_endpoint = \"ftp://example.com\"\n", "u").is_err()
+    );
+    assert!(Config::parse_layer("[context]\nmax_active_tokens = 100\n", "u").is_err());
+    assert!(Config::parse_layer("[code]\nmemory_mb = 0\n", "u").is_err());
+    assert!(
+        Config::parse_layer("[[external_agents]]\nname = \"\"\ncommand = \"x\"\n", "u").is_err()
     );
 }
 
