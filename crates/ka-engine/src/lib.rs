@@ -20,6 +20,7 @@ pub mod lsp;
 pub mod mcp;
 pub mod mcp_cache;
 pub mod mcp_oauth;
+pub mod mcp_pins;
 pub mod metrics;
 pub mod output_filter;
 pub mod readers;

@@ -5,8 +5,17 @@
 //! callback, and token caching with refresh grants.
 //!
 //! Security posture:
-//! - tokens live in `<data>/mcp-tokens/<server-hash>.json`, written
-//!   with mode 0600 (owner read/write only); the directory is 0700;
+//! - tokens live in the OS keyring (service `ka-mcp-oauth`, one entry
+//!   per server — Keychain on macOS, Credential Manager on Windows,
+//!   the kernel keyutils keyring on Linux, which the kernel clears on
+//!   reboot/logout: re-authorize afterwards, or set `bearer_token_env`
+//!   for unattended hosts). Only when the keyring cannot take them
+//!   (headless host, no usable backend) do they fall back to
+//!   `<data>/mcp-tokens/<server-hash>.json`, written with mode 0600
+//!   (owner read/write only) in a 0700 directory — a file with looser
+//!   permissions, or one that is not a regular file, is refused on
+//!   read rather than trusted, and the fallback copy is deleted as
+//!   soon as the keyring holds the tokens;
 //! - PKCE with an S256 challenge on every authorization request (no
 //!   client secret is stored for public clients);
 //! - a random per-flow `state` is matched against the callback;
@@ -121,25 +130,65 @@ impl FlowHooks {
     }
 }
 
-/// Where the token cache lives: `$XDG_DATA_HOME/ka/mcp-tokens/`
-/// (fallback `~/.local/share/ka/mcp-tokens/`). Returns `None` (fails
-/// closed) when neither is set — never falls back to `/tmp`.
+/// The OS keyring service MCP OAuth tokens are stored under.
+pub const KEYRING_SERVICE: &str = "ka-mcp-oauth";
+
+/// Where the token cache lives: `<data>/mcp-tokens/` under
+/// [`data_root`] (`KA_DATA_DIR`, else `$XDG_DATA_HOME/ka`, else
+/// `~/.local/share/ka`). Returns `None` (fails closed) when no data
+/// dir is set — never falls back to `/tmp`. A test build has no token
+/// dir unless [`test_support`] redirects one.
 fn tokens_dir() -> Option<PathBuf> {
     #[cfg(any(test, feature = "test-util"))]
-    if let Some(dir) = test_support::current_dir() {
-        return Some(dir);
+    {
+        test_support::current_dir()
     }
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| {
-                let mut p = PathBuf::from(h);
-                p.push(".local/share");
-                p
-            })
-        })?;
-    Some(base.join("ka").join("mcp-tokens"))
+    #[cfg(not(any(test, feature = "test-util")))]
+    {
+        data_root().map(|root| root.join("mcp-tokens"))
+    }
+}
+
+/// ka's user data root for credential material: `KA_DATA_DIR` (the ka
+/// data dir itself), else `$XDG_DATA_HOME/ka`, else `~/.local/share/ka`
+/// (`%LOCALAPPDATA%\ka` first on Windows, matching `ka_strand`'s data
+/// base). `None` — fail closed — when none is set: never `/tmp`.
+#[cfg_attr(any(test, feature = "test-util"), allow(dead_code))]
+pub(crate) fn data_root() -> Option<PathBuf> {
+    data_base(
+        std::env::var_os("KA_DATA_DIR"),
+        std::env::var_os("XDG_DATA_HOME"),
+        std::env::var_os("HOME"),
+        std::env::var_os("LOCALAPPDATA"),
+        cfg!(windows),
+    )
+}
+
+/// [`data_root`] as a pure seam: `KA_DATA_DIR` as-is, else the
+/// platform base + `ka`, else `None`. Empty values count as unset.
+fn data_base(
+    ka: Option<std::ffi::OsString>,
+    xdg: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    localappdata: Option<std::ffi::OsString>,
+    windows: bool,
+) -> Option<PathBuf> {
+    let non_empty = |v: &std::ffi::OsString| !v.is_empty();
+    if let Some(dir) = ka.filter(non_empty) {
+        return Some(PathBuf::from(dir));
+    }
+    let home_dir = home
+        .filter(non_empty)
+        .map(|h| PathBuf::from(h).join(".local/share"));
+    let base = if windows {
+        localappdata
+            .filter(non_empty)
+            .map(PathBuf::from)
+            .or(home_dir)
+    } else {
+        xdg.filter(non_empty).map(PathBuf::from).or(home_dir)
+    };
+    base.map(|b| b.join("ka"))
 }
 
 /// Stable cache key for a server: deterministic SHA-256 over the
@@ -156,58 +205,144 @@ pub fn server_key(cfg: &crate::mcp::McpServerConfig) -> String {
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The operations the token cache needs from the OS keyring.
+/// [`OsKeyring`] is the real store; tests inject one that is in memory
+/// or unavailable, so the fallback logic never depends on the host.
+pub(crate) trait SecretRing: Send + Sync {
+    /// The stored secret for `key`, or `NoEntry` / a platform error.
+    fn get(&self, key: &str) -> Result<String, keyring::Error>;
+    /// Store (overwriting) the secret for `key`.
+    fn set(&self, key: &str, secret: &str) -> Result<(), keyring::Error>;
+}
+
+/// The OS keyring: one entry per server under [`KEYRING_SERVICE`].
+#[cfg_attr(any(test, feature = "test-util"), allow(dead_code))]
+struct OsKeyring;
+
+impl SecretRing for OsKeyring {
+    fn get(&self, key: &str) -> Result<String, keyring::Error> {
+        keyring::Entry::new(KEYRING_SERVICE, key)?.get_password()
+    }
+
+    fn set(&self, key: &str, secret: &str) -> Result<(), keyring::Error> {
+        keyring::Entry::new(KEYRING_SERVICE, key)?.set_password(secret)
+    }
+}
+
+/// Where a token set is read from and written to.
+enum Backend {
+    /// The OS keyring first, the hardened file as fallback.
+    Keyring(std::sync::Arc<dyn SecretRing>),
+    /// The hardened file only (a test build without an injected ring).
+    #[cfg_attr(not(any(test, feature = "test-util")), allow(dead_code))]
+    File,
+}
+
+/// The store this process uses: the OS keyring, except in a test build
+/// without an injected ring (the file store under a
+/// [`test_support::tokens_guard`]).
+fn backend() -> Backend {
+    #[cfg(any(test, feature = "test-util"))]
+    {
+        match test_support::current_ring() {
+            Some(ring) => Backend::Keyring(ring),
+            None => Backend::File,
+        }
+    }
+    #[cfg(not(any(test, feature = "test-util")))]
+    {
+        Backend::Keyring(std::sync::Arc::new(OsKeyring))
+    }
+}
+
 /// The cached token set for `key`, when present and parseable.
-/// Corrupt files are misses (a bad token file must not wedge the
-/// connect path).
+/// Corrupt entries are misses (a bad token file must not wedge the
+/// connect path). The keyring is consulted first; a missing entry
+/// (never stored, cleared by a reboot or logout) or an unusable
+/// keyring falls through to the file fallback.
 pub fn load_tokens(key: &str) -> Option<TokenSet> {
-    let dir = tokens_dir()?;
-    let text = std::fs::read_to_string(dir.join(format!("{key}.json"))).ok()?;
+    load_tokens_from(&backend(), &tokens_dir(), key)
+}
+
+/// Persist `tokens` for `key`: the OS keyring when it takes them — and
+/// then the plaintext fallback copy is deleted; otherwise the hardened
+/// file (temp 0600 inside a 0700 directory, synced, renamed into
+/// place). Fails closed if no user data dir is resolvable.
+pub fn store_tokens(key: &str, tokens: &TokenSet) {
+    let Ok(text) = serde_json::to_string(tokens) else {
+        return;
+    };
+    store_text(&backend(), &tokens_dir(), key, &text);
+}
+
+fn load_tokens_from(backend: &Backend, dir: &Option<PathBuf>, key: &str) -> Option<TokenSet> {
+    match backend {
+        Backend::Keyring(ring) => match ring.get(key) {
+            Ok(text) => serde_json::from_str(&text)
+                .ok()
+                .or_else(|| read_file_tokens(dir, key)),
+            Err(_) => read_file_tokens(dir, key),
+        },
+        Backend::File => read_file_tokens(dir, key),
+    }
+}
+
+fn store_text(backend: &Backend, dir: &Option<PathBuf>, key: &str, text: &str) {
+    match backend {
+        Backend::Keyring(ring) => match ring.set(key, text) {
+            // no plaintext copy outlives the keyring entry
+            Ok(()) => remove_file_tokens(dir, key),
+            // headless host / no usable keyring backend: hardened fallback
+            Err(_) => write_file_tokens(dir, key, text),
+        },
+        Backend::File => write_file_tokens(dir, key, text),
+    }
+}
+
+fn token_path(dir: &std::path::Path, key: &str) -> PathBuf {
+    dir.join(format!("{key}.json"))
+}
+
+/// The hardened file read (the fallback store): a regular file with
+/// owner-only permissions, or nothing. A symlink or device node
+/// planted in the token dir, and a file with group/other bits (exposed,
+/// or dropped there by a careless copy) is refused rather than trusted
+/// — the next store rewrites it tight.
+fn read_file_tokens(dir: &Option<PathBuf>, key: &str) -> Option<TokenSet> {
+    let path = token_path(dir.as_ref()?, key);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return None;
+        }
+    }
+    let text = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&text).ok()
 }
 
-/// Persist `tokens` for `key` atomically: temp file created with mode
-/// 0600 inside a 0700 directory, synced, then renamed into place. Fails
-/// closed if no user data dir is resolvable.
-pub fn store_tokens(key: &str, tokens: &TokenSet) {
-    let Some(dir) = tokens_dir() else {
+fn write_file_tokens(dir: &Option<PathBuf>, key: &str, text: &str) {
+    let Some(dir) = dir else {
         return;
     };
-    if std::fs::create_dir_all(&dir).is_err() {
+    if std::fs::create_dir_all(dir).is_err() {
         return;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     }
-    let Ok(text) = serde_json::to_string(tokens) else {
-        return;
-    };
-    let path = dir.join(format!("{key}.json"));
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = dir.join(format!(".{key}.json.tmp.{}.{nanos}", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let Ok(mut f) = opts.open(&tmp) else {
-        return;
-    };
-    use std::io::Write;
-    if f.write_all(text.as_bytes()).is_ok() && f.sync_all().is_ok() {
-        drop(f);
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    } else {
-        drop(f);
-        let _ = std::fs::remove_file(&tmp);
+    crate::trust::write_private(&token_path(dir, key), text.as_bytes());
+}
+
+fn remove_file_tokens(dir: &Option<PathBuf>, key: &str) {
+    if let Some(dir) = dir {
+        let _ = std::fs::remove_file(token_path(dir, key));
     }
 }
 
@@ -1070,15 +1205,30 @@ pub mod test_support {
     use std::path::PathBuf;
 
     static DIR: parking_lot::Mutex<Option<PathBuf>> = parking_lot::Mutex::new(None);
+    static RING: parking_lot::Mutex<Option<std::sync::Arc<dyn super::SecretRing>>> =
+        parking_lot::Mutex::new(None);
     static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     pub fn current_dir() -> Option<PathBuf> {
         DIR.lock().clone()
     }
 
-    /// Redirect the token cache to a fresh temp dir until the guard
-    /// drops; usable across `.await` points.
+    pub(crate) fn current_ring() -> Option<std::sync::Arc<dyn super::SecretRing>> {
+        RING.lock().clone()
+    }
+
+    /// Redirect the token cache to a fresh temp dir on the FILE store
+    /// until the guard drops; usable across `.await` points.
     pub fn tokens_guard() -> TokensGuard {
+        tokens_guard_with(None)
+    }
+
+    /// [`tokens_guard`] on the KEYRING store backed by `ring`: the
+    /// file dir stays redirected underneath, so the fallback paths are
+    /// observable too.
+    pub(crate) fn tokens_guard_with(
+        ring: Option<std::sync::Arc<dyn super::SecretRing>>,
+    ) -> TokensGuard {
         let lock = LOCK.lock();
         let dir = std::env::temp_dir().join(format!(
             "ka-mcptokens-{}-{}",
@@ -1090,6 +1240,7 @@ pub mod test_support {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         *DIR.lock() = Some(dir.clone());
+        *RING.lock() = ring;
         TokensGuard {
             dir: Some(dir),
             _lock: Some(lock),
@@ -1104,6 +1255,7 @@ pub mod test_support {
     impl Drop for TokensGuard {
         fn drop(&mut self) {
             *DIR.lock() = None;
+            *RING.lock() = None;
             if let Some(dir) = self.dir.take() {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -1223,6 +1375,7 @@ mod tests {
             bearer_token_env: None,
             headers_helper: None,
             protocol_mode: None,
+            pin_sha256: None,
         };
         let key = server_key(&cfg);
         let tokens = TokenSet {
@@ -1253,6 +1406,229 @@ mod tests {
         assert_eq!(server_key(&cfg), key);
         cfg.url = Some("https://other.example/mcp".into());
         assert_ne!(server_key(&cfg), key);
+    }
+
+    /// An in-memory stand-in for the OS keyring.
+    struct MemoryRing(parking_lot::Mutex<std::collections::HashMap<String, String>>);
+
+    impl SecretRing for MemoryRing {
+        fn get(&self, key: &str) -> Result<String, keyring::Error> {
+            self.0
+                .lock()
+                .get(key)
+                .cloned()
+                .ok_or(keyring::Error::NoEntry)
+        }
+
+        fn set(&self, key: &str, secret: &str) -> Result<(), keyring::Error> {
+            self.0.lock().insert(key.to_string(), secret.to_string());
+            Ok(())
+        }
+    }
+
+    /// A keyring that cannot take secrets: a headless host with no
+    /// usable backend.
+    struct DownRing;
+
+    impl SecretRing for DownRing {
+        fn get(&self, _key: &str) -> Result<String, keyring::Error> {
+            Err(keyring::Error::NoEntry)
+        }
+
+        fn set(&self, _key: &str, _secret: &str) -> Result<(), keyring::Error> {
+            Err(keyring::Error::PlatformFailure(
+                std::io::Error::other("no keyring backend on this host").into(),
+            ))
+        }
+    }
+
+    fn fresh_tokens(tag: &str) -> TokenSet {
+        TokenSet {
+            access_token: format!("at-{tag}"),
+            refresh_token: Some(format!("rt-{tag}")),
+            client_id: Some("client-1".into()),
+            expires_at: Some(now_epoch_secs() + 3600),
+        }
+    }
+
+    /// WP-11: the OS keyring is the primary store — nothing lands on
+    /// disk while it takes the tokens, and a stale plaintext copy from
+    /// a keyring-less period is deleted.
+    #[test]
+    fn tokens_land_in_the_keyring_and_never_on_disk() {
+        let ring = std::sync::Arc::new(MemoryRing(parking_lot::Mutex::new(Default::default())));
+        let _g = test_support::tokens_guard_with(Some(ring.clone()));
+        let key = "keyring-primary";
+        // a plaintext fallback copy from an earlier keyring-less run
+        write_file_tokens(&tokens_dir(), key, "{\"stale\":true}");
+        assert!(token_path(tokens_dir().as_ref().unwrap(), key).exists());
+        store_tokens(key, &fresh_tokens("1"));
+        assert!(
+            !token_path(tokens_dir().as_ref().unwrap(), key).exists(),
+            "the stale plaintext copy is deleted once the keyring holds the tokens"
+        );
+        assert_eq!(
+            ring.0.lock().get(key).unwrap().as_str(),
+            serde_json::to_string(&fresh_tokens("1")).unwrap()
+        );
+        let back = load_tokens(key).unwrap();
+        assert_eq!(back.access_token, "at-1");
+        // a rotation overwrites the entry in place
+        store_tokens(key, &fresh_tokens("2"));
+        assert_eq!(
+            load_tokens(key).unwrap().refresh_token.as_deref(),
+            Some("rt-2")
+        );
+    }
+
+    /// WP-11: a keyring that cannot take the tokens falls back to the
+    /// hardened file — and reads it back through the same miss path.
+    #[cfg(unix)]
+    #[test]
+    fn an_unusable_keyring_falls_back_to_the_hardened_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = test_support::tokens_guard_with(Some(std::sync::Arc::new(DownRing)));
+        let key = "keyring-down";
+        store_tokens(key, &fresh_tokens("down"));
+        let dir = tokens_dir().unwrap();
+        let path = token_path(&dir, key);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(load_tokens(key).unwrap().access_token, "at-down");
+    }
+
+    /// WP-11: an entry the kernel cleared (reboot/logout) or one that
+    /// is unreadable falls through to the file copy.
+    #[test]
+    fn a_cleared_keyring_entry_falls_through_to_the_file_copy() {
+        let ring = std::sync::Arc::new(MemoryRing(parking_lot::Mutex::new(Default::default())));
+        let _g = test_support::tokens_guard_with(Some(ring.clone()));
+        let key = "keyring-cleared";
+        store_tokens(key, &fresh_tokens("gone"));
+        ring.0.lock().clear(); // the kernel dropped the entry
+        assert!(load_tokens(key).is_none(), "nothing on disk either");
+        write_file_tokens(
+            &tokens_dir(),
+            key,
+            &serde_json::to_string(&fresh_tokens("file")).unwrap(),
+        );
+        assert_eq!(load_tokens(key).unwrap().access_token, "at-file");
+        // a corrupt keyring entry is not trusted over a good file copy
+        ring.0.lock().insert(key.to_string(), "{not json".into());
+        assert_eq!(load_tokens(key).unwrap().access_token, "at-file");
+    }
+
+    /// WP-11: the file fallback refuses what it must not trust — loose
+    /// permissions, a symlink planted in the token dir — and the next
+    /// store rewrites the file tight.
+    #[cfg(unix)]
+    #[test]
+    fn loose_or_planted_token_files_are_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = test_support::tokens_guard();
+        let key = "loose";
+        store_tokens(key, &fresh_tokens("tight"));
+        let dir = tokens_dir().unwrap();
+        let path = token_path(&dir, key);
+        // a careless copy left it group/world readable
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            load_tokens(key).is_none(),
+            "an exposed token file is not trusted"
+        );
+        // a symlink pointing elsewhere is not a token file
+        let elsewhere = dir.join("elsewhere.json");
+        std::fs::write(
+            &elsewhere,
+            serde_json::to_string(&fresh_tokens("planted")).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        assert!(
+            load_tokens(key).is_none(),
+            "a planted symlink is not followed"
+        );
+        // the next store lands a fresh 0600 regular file over it
+        store_tokens(key, &fresh_tokens("again"));
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(load_tokens(key).unwrap().access_token, "at-again");
+    }
+
+    /// WP-11: the data root honours `KA_DATA_DIR` first, never `/tmp`,
+    /// and treats empty values as unset.
+    #[test]
+    fn data_base_prefers_ka_data_dir_then_xdg_then_home_and_never_tmp() {
+        assert_eq!(data_base(None, None, None, None, false), None);
+        assert_eq!(data_base(None, None, None, None, true), None);
+        assert_eq!(
+            data_base(
+                Some("/ka-data".into()),
+                Some("/xdg".into()),
+                Some("/home/u".into()),
+                None,
+                false
+            ),
+            Some(PathBuf::from("/ka-data"))
+        );
+        assert_eq!(
+            data_base(
+                Some(String::new().into()),
+                Some("/xdg".into()),
+                Some("/home/u".into()),
+                None,
+                false
+            ),
+            Some(PathBuf::from("/xdg/ka")),
+            "an empty KA_DATA_DIR is unset"
+        );
+        assert_eq!(
+            data_base(None, None, Some("/home/u".into()), None, false),
+            Some(PathBuf::from("/home/u/.local/share/ka"))
+        );
+        // Windows: %LOCALAPPDATA% first (HOME flips between shells)
+        assert_eq!(
+            data_base(
+                None,
+                Some("/xdg".into()),
+                Some("/home/u".into()),
+                Some("/local".into()),
+                true
+            ),
+            Some(PathBuf::from("/local/ka"))
+        );
+        assert_eq!(
+            data_base(None, Some("/xdg".into()), None, None, true),
+            None,
+            "XDG_DATA_HOME is not a Windows base"
+        );
+    }
+
+    /// WP-11: against the real OS keyring, when the host has one —
+    /// the exact service name, a round trip, and nothing on disk.
+    #[test]
+    fn real_os_keyring_round_trip_when_available() {
+        let key = format!("ka-test-{}-{}", std::process::id(), now_epoch_secs());
+        if OsKeyring.set(&key, "probe").is_err() {
+            // no usable backend here (CI container, no session keyring):
+            // the fallback path is what runs, covered above
+            return;
+        }
+        assert_eq!(OsKeyring.get(&key).unwrap(), "probe");
+        let ring = std::sync::Arc::new(OsKeyring);
+        let _g = test_support::tokens_guard_with(Some(ring));
+        let tokens = fresh_tokens("os");
+        store_tokens(&key, &tokens);
+        assert!(!token_path(tokens_dir().as_ref().unwrap(), &key).exists());
+        assert_eq!(load_tokens(&key).unwrap().access_token, "at-os");
     }
 
     #[test]
@@ -1852,6 +2228,7 @@ mod tests {
             bearer_token_env: None,
             headers_helper: None,
             protocol_mode: None,
+            pin_sha256: None,
         }
     }
 

@@ -230,6 +230,7 @@ mod tests {
                 description: description.to_string(),
                 schema: json!({}),
                 read_only_hint: false,
+                annotations: serde_json::Value::Null,
             })
             .collect();
         let shared = crate::mcp::McpShared::placeholder(
@@ -251,6 +252,7 @@ mod tests {
                 bearer_token_env: None,
                 headers_helper: None,
                 protocol_mode: None,
+                pin_sha256: None,
             },
             tools,
         );

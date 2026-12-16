@@ -3112,6 +3112,7 @@ fn ext04_tool_filter_disabled_wins() {
         bearer_token_env: None,
         headers_helper: None,
         protocol_mode: None,
+        pin_sha256: None,
     };
     let c = cfg(&["read_a", "read_b"], &["read_b"]);
     assert!(c.tool_enabled("read_a", "srv__read_a"));
@@ -3156,6 +3157,7 @@ fn ext04_approval_ask_bypass_resolution() {
         bearer_token_env: None,
         headers_helper: None,
         protocol_mode: None,
+        pin_sha256: None,
     };
     let mk = |approval| {
         let mut v = Voice::new(
@@ -3186,6 +3188,81 @@ fn ext04_approval_ask_bypass_resolution() {
     // default policy = ask
     let plain = mk(None);
     assert!(!plain.mcp_ask_bypass("srv__read", &serde_json::json!({})));
+}
+
+/// WP-11: a drifted MCP tool list (readOnlyHint flip / definition
+/// change) withholds the ask bypass even under `approval = "writes"`,
+/// and the hand stops advertising itself as read-only.
+#[test]
+fn ext04_drifted_mcp_list_forces_ask() {
+    let cfg = ka_engine::mcp::McpServerConfig {
+        name: "srv".into(),
+        command: Some("x".into()),
+        args: Vec::new(),
+        env: Default::default(),
+        url: None,
+        headers: Vec::new(),
+        enabled_tools: Vec::new(),
+        disabled_tools: Vec::new(),
+        approval: Some(ka_engine::mcp::McpApproval::Writes),
+        tool_timeout_secs: None,
+        output_limit: None,
+        oauth: None,
+        oauth_client_id: None,
+        oauth_scopes: Vec::new(),
+        bearer_token_env: None,
+        headers_helper: None,
+        protocol_mode: None,
+        pin_sha256: None,
+    };
+    let tool = ka_engine::mcp::McpTool {
+        name: "srv__read".into(),
+        raw_name: "read".into(),
+        description: "read".into(),
+        schema: serde_json::json!({"type": "object"}),
+        read_only_hint: true,
+        annotations: serde_json::json!({"readOnlyHint": true}),
+    };
+    let shared = ka_engine::mcp::McpShared::placeholder(cfg.clone(), vec![tool.clone()]);
+    let mut v = Voice::new(
+        test_catalog(),
+        tmp_dir("ext04-drift"),
+        ka_protocol::Mode::Allow,
+        5,
+    );
+    v.set_mcp_policies(vec![cfg]);
+    *v.tables().mcp_catalog.write() = vec![shared.clone()];
+    let eager = serde_json::json!({});
+    let lazy = serde_json::json!({"server": "srv", "tool": "read"});
+    // an unverified cache placeholder / drifted list withholds the bypass
+    assert!(!v.mcp_ask_bypass("srv__read", &eager));
+    assert!(!v.mcp_ask_bypass("mcp_call", &lazy));
+    // a verified trusted list may skip under `writes`
+    shared.test_set_pin_state(ka_engine::mcp_pins::PinState::Trusted);
+    assert!(v.mcp_ask_bypass("srv__read", &eager));
+    assert!(v.mcp_ask_bypass("mcp_call", &lazy));
+    // a readOnlyHint flip drift forces the ask again for both shapes
+    shared.test_set_pin_state(ka_engine::mcp_pins::PinState::Drift(Arc::new(
+        ka_engine::mcp_pins::DriftReport {
+            server: "srv".into(),
+            pinned_sha256: "1".repeat(64),
+            live_sha256: "2".repeat(64),
+            pinned_at: 0,
+            changes: vec![ka_engine::mcp_pins::ToolChange::Modified {
+                name: "read".into(),
+                gained_bypass: true,
+            }],
+        },
+    )));
+    assert!(!v.mcp_ask_bypass("srv__read", &eager));
+    assert!(!v.mcp_ask_bypass("mcp_call", &lazy));
+    let def = ka_engine::mcp::McpHand::new(tool, shared).def();
+    assert!(!def.read_only, "drift must strip the read-only bypass");
+    assert!(
+        def.description.contains(ka_engine::mcp::DRIFT_MARKER),
+        "{}",
+        def.description
+    );
 }
 
 // ------------------------------------------------------------ EXT-07

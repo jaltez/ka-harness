@@ -659,7 +659,34 @@ async fn mcp_net_check(cfg: &Config) -> Check {
         .await
         {
             Ok(Ok((_client, tools))) => {
-                results.push(format!("{} ok ({} tools)", server.name, tools.len()));
+                // WP-11: reachability plus the tools/list pin verdict — a
+                // drifted list is a warning, a configured-pin mismatch a
+                // failure
+                let mut status = "ok".to_string();
+                let verdict = match ka_engine::mcp_pins::observe(server, &tools) {
+                    ka_engine::mcp_pins::Observation::Trusted => String::new(),
+                    ka_engine::mcp_pins::Observation::Pinned { .. } => {
+                        "; tools/list pin recorded".to_string()
+                    }
+                    ka_engine::mcp_pins::Observation::Drift(report) => format!(
+                        "; SCHEMA DRIFT — changed: {} (review, then `ka mcp re-pin {}`)",
+                        ka_engine::mcp_pins::describe(&report.changes),
+                        server.name
+                    ),
+                    ka_engine::mcp_pins::Observation::Refused(refusal) => {
+                        failures += 1;
+                        status = "FAIL".to_string();
+                        format!(
+                            "; PIN MISMATCH — refused until `pin_sha256` names {}",
+                            refusal.live_sha256
+                        )
+                    }
+                };
+                results.push(format!(
+                    "{} {status} ({} tools){verdict}",
+                    server.name,
+                    tools.len()
+                ));
             }
             Ok(Err(e)) => {
                 failures += 1;

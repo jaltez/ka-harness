@@ -1121,6 +1121,10 @@ struct Ctx {
     mcp_servers_cfg: Vec<crate::mcp::McpServerConfig>,
     /// Supervisor feed sender (spawns on runtime MCP enable).
     maintenance_tx: mpsc::Sender<crate::mcp::Maintenance>,
+    /// Engine-lifetime watch sender: MCP background tasks hold a
+    /// [`crate::mcp::EngineAlive`] receiver and return when this drops
+    /// with the engine.
+    alive_tx: tokio::sync::watch::Sender<bool>,
     /// The always-constructed LSP manager + its effective config
     /// (hands start on bootstrap or runtime enable).
     lsp: std::sync::Arc<crate::lsp::LspManager>,
@@ -1520,6 +1524,7 @@ async fn run(
     };
     let agent_tasks = crate::hands::tasks::AgentTaskTable::new();
     let (maintenance_tx, maintenance_rx) = mpsc::channel(16);
+    let (alive_tx, _alive_rx) = tokio::sync::watch::channel(false);
     let tables = voice.tables().clone();
     // TUI-16: capture the pathfinder slot before `voice` moves into Ctx.
     let tangential_slot = voice.pathfinder_slot();
@@ -1551,6 +1556,7 @@ async fn run(
         debug: None,
         mcp_servers_cfg: mcp_servers.clone(),
         maintenance_tx: maintenance_tx.clone(),
+        alive_tx,
         lsp: lsp.clone(),
         lsp_cfg: lsp_cfg.clone(),
         debug_cfg: debug_cfg.clone(),
@@ -2050,6 +2056,32 @@ async fn handle_maintenance(
         }
         _ => {}
     }
+    // WP-11 fail-closed tail: a server whose live list failed its
+    // configured pin loses its eager hands; nothing of it stays
+    // callable until a restart with a matching `pin_sha256`
+    if let crate::mcp::Maintenance::McpPinRefused { server, reason } = &update {
+        ctx.voice.replace_server_hands(server, Vec::new());
+        ctx.events
+            .send(Event::Error {
+                class: ErrorClass::Protocol,
+                retryable: false,
+                message: reason.clone(),
+            })
+            .await
+            .ok();
+        rebuild_mcp_meta_hands(ctx);
+        emit_inventory(ctx).await;
+        return;
+    }
+    // a refusal whose McpPinRefused slot was full still must not keep
+    // its eager hands (the note sink carried the report)
+    for shared in ctx
+        .mcp_shared
+        .iter()
+        .filter(|s| s.pin_state().refusal().is_some())
+    {
+        ctx.voice.replace_server_hands(shared.name(), Vec::new());
+    }
     if let crate::mcp::Maintenance::McpVerified {
         server,
         tools,
@@ -2124,7 +2156,8 @@ async fn handle_maintenance(
             format!("mcp {{server}} reconnected (+{gained} tools)"),
         ),
         // handled by the if-let above; listed for exhaustiveness
-        crate::mcp::Maintenance::McpVerified { .. } => return,
+        crate::mcp::Maintenance::McpVerified { .. }
+        | crate::mcp::Maintenance::McpPinRefused { .. } => return,
         // handled by the EXT-05 match above; listed for exhaustiveness
         crate::mcp::Maintenance::McpServerRequest { .. }
         | crate::mcp::Maintenance::McpServerNotification { .. } => return,
@@ -2139,10 +2172,11 @@ async fn handle_maintenance(
         ),
         crate::mcp::Maintenance::McpGaveUp { server } => {
             ctx.events
-                .send(Event::Error {
-                    class: ErrorClass::Protocol,
-                    retryable: false,
-                    message: format!("mcp {server}: reconnect failed; tools error until restart"),
+                .send(Event::Note {
+                    message: format!(
+                        "mcp {server}: reconnect failed — its tools stay listed as \
+                         disconnected and the next call retries the connection"
+                    ),
                 })
                 .await
                 .ok();
@@ -2339,13 +2373,19 @@ async fn handle_mcp_server_notification(server: String, method: String, ctx: &mu
                 )
                 .await;
             }
+            // a pin refusal reports through McpPinRefused; anything
+            // else is worth a note
             Err(e) => {
-                ctx.events
-                    .send(Event::Note {
-                        message: format!("mcp {server}: refresh after list_changed failed: {e}"),
-                    })
-                    .await
-                    .ok();
+                if shared.pin_state().refusal().is_none() {
+                    ctx.events
+                        .send(Event::Note {
+                            message: format!(
+                                "mcp {server}: refresh after list_changed failed: {e}"
+                            ),
+                        })
+                        .await
+                        .ok();
+                }
             }
         }
         return;
@@ -2381,24 +2421,29 @@ fn apply_sandbox_policy(
 }
 
 /// Spawn + handshake + hands for one configured MCP server (bootstrap
-/// and runtime enable). Failures are per-server errors, never fatal.
+/// and runtime enable). Failures are per-server errors, never fatal —
+/// and (WP-11) never drop the server either: one that fails to connect
+/// stays registered as a disconnected shell that a lazy call or
+/// `/mcp refresh` revives.
 async fn ensure_mcp_server(ctx: &mut Ctx, cfg: crate::mcp::McpServerConfig) -> McpSummary {
     // EXT-03: HTTP-auth servers get a Note sink (the authorize URL
     // lands there) threaded into every connect — including watchdog
-    // reconnects — plus the EXT-05 inbound pump. The forwarder owns
-    // the receiver end; notes outlive the connect gate.
-    let hooks = if cfg.url.is_some() {
-        let (notes_tx, mut notes_rx) = mpsc::unbounded_channel::<String>();
-        tokio::spawn({
-            let events = ctx.events.clone();
-            async move {
-                while let Some(message) = notes_rx.recv().await {
-                    events.send(Event::Note { message }).await.ok();
-                }
+    // reconnects. WP-11: every server gets one — pin and screening
+    // verdicts reached by a background or on-demand reconnect land on
+    // it too. The forwarder owns the receiver end; notes outlive the
+    // connect gate.
+    let (notes_tx, mut notes_rx) = mpsc::unbounded_channel::<String>();
+    tokio::spawn({
+        let events = ctx.events.clone();
+        async move {
+            while let Some(message) = notes_rx.recv().await {
+                events.send(Event::Note { message }).await.ok();
             }
-        });
+        }
+    });
+    let hooks = if cfg.url.is_some() {
         crate::mcp_oauth::FlowHooks {
-            notes: Some(notes_tx),
+            notes: Some(notes_tx.clone()),
             // the browser flow is only any use where the user can see its
             // URL and finish it: a terminal on stdin
             interactive: std::io::IsTerminal::is_terminal(&std::io::stdin()),
@@ -2412,17 +2457,22 @@ async fn ensure_mcp_server(ctx: &mut Ctx, cfg: crate::mcp::McpServerConfig) -> M
             shared.clone(),
             ctx.cwd.clone(),
             ctx.maintenance_tx.clone(),
+            ctx.alive_tx.subscribe(),
         ));
     };
     // cache hit: register the remembered hands immediately — startup
     // never blocks on the handshake, the tool list stays stable across
     // runs (provider prompt-cache stability) — and verify in the
-    // background; the watchdog spawned alongside owns retries
+    // background (pin-checked); the watchdog spawned alongside owns
+    // retries, and after it gives up the list stays: the next call
+    // reconnects
     if let Some(cached) = crate::mcp_cache::load_tools(&cfg) {
         let count = cached.len();
         let shared = crate::mcp::McpShared::placeholder(cfg.clone(), cached)
             .with_auth_hooks(hooks)
-            .with_elicit_bridge(ctx.voice.elicit_ask_sender());
+            .with_elicit_bridge(ctx.voice.elicit_ask_sender())
+            .with_note_sink(notes_tx.clone())
+            .with_maintenance_tx(ctx.maintenance_tx.clone());
         if !ctx.mcp_lazy {
             for tool in shared.model_tools() {
                 ctx.voice
@@ -2440,6 +2490,7 @@ async fn ensure_mcp_server(ctx: &mut Ctx, cfg: crate::mcp::McpServerConfig) -> M
             shared,
             ctx.maintenance_tx.clone(),
             crate::mcp::WatchdogTiming::default(),
+            ctx.alive_tx.subscribe(),
         ));
         rebuild_mcp_meta_hands(ctx);
         ctx.events
@@ -2469,15 +2520,29 @@ async fn ensure_mcp_server(ctx: &mut Ctx, cfg: crate::mcp::McpServerConfig) -> M
         crate::mcp::McpClient::spawn_connect_with(&cfg, &hooks),
     )
     .await;
+    let shared = crate::mcp::McpShared::placeholder(cfg.clone(), Vec::new())
+        .with_auth_hooks(hooks)
+        .with_elicit_bridge(ctx.voice.elicit_ask_sender())
+        .with_note_sink(notes_tx.clone())
+        .with_maintenance_tx(ctx.maintenance_tx.clone());
     match connected {
         Ok(Ok((client, tools))) => {
+            // the live list passes the pin check before anything is
+            // registered; a configured-pin mismatch refuses the server
+            // (the refusal reaches the loop as McpPinRefused)
+            if let crate::mcp_pins::Observation::Refused(_) =
+                shared.adopt(client, tools.clone()).await
+            {
+                return McpSummary {
+                    name: cfg.name.clone(),
+                    ok: false,
+                    tools: 0,
+                };
+            }
             let tool_count = tools.len();
             // remember the advertised list: the next startup registers
             // from cache and never waits on this handshake
             crate::mcp_cache::store_tools(&cfg, &tools);
-            let shared = crate::mcp::McpShared::new(cfg.clone(), client, tools.clone())
-                .with_auth_hooks(hooks)
-                .with_elicit_bridge(ctx.voice.elicit_ask_sender());
             // eager mode: every policy-visible tool becomes its own
             // hand (EXT-04 enabled_tools/disabled_tools filter); lazy
             // mode fronts the server through the single mcp_call hand
@@ -2515,6 +2580,7 @@ async fn ensure_mcp_server(ctx: &mut Ctx, cfg: crate::mcp::McpServerConfig) -> M
                 shared,
                 ctx.maintenance_tx.clone(),
                 crate::mcp::WatchdogTiming::default(),
+                ctx.alive_tx.subscribe(),
             ));
             rebuild_mcp_meta_hands(ctx);
             McpSummary {
@@ -2524,14 +2590,7 @@ async fn ensure_mcp_server(ctx: &mut Ctx, cfg: crate::mcp::McpServerConfig) -> M
             }
         }
         Ok(Err(e)) => {
-            ctx.events
-                .send(Event::Error {
-                    class: ErrorClass::Protocol,
-                    retryable: false,
-                    message: format!("mcp {}: {e}", cfg.name),
-                })
-                .await
-                .ok();
+            mcp_connect_failed(ctx, &shared, format!("mcp {}: {e}", cfg.name)).await;
             McpSummary {
                 name: cfg.name.clone(),
                 ok: false,
@@ -2539,14 +2598,7 @@ async fn ensure_mcp_server(ctx: &mut Ctx, cfg: crate::mcp::McpServerConfig) -> M
             }
         }
         Err(_) => {
-            ctx.events
-                .send(Event::Error {
-                    class: ErrorClass::Protocol,
-                    retryable: false,
-                    message: format!("mcp {}: connect timed out", cfg.name),
-                })
-                .await
-                .ok();
+            mcp_connect_failed(ctx, &shared, format!("mcp {}: connect timed out", cfg.name)).await;
             McpSummary {
                 name: cfg.name.clone(),
                 ok: false,
@@ -2556,12 +2608,51 @@ async fn ensure_mcp_server(ctx: &mut Ctx, cfg: crate::mcp::McpServerConfig) -> M
     }
 }
 
+/// The startup-failure tail (WP-11): the error surfaces, and the server
+/// stays registered as a disconnected shell — no tools listed, nothing
+/// live, but addressable — so a lazy `mcp_call` or `/mcp refresh`
+/// reconnects it on demand instead of waiting for a restart.
+async fn mcp_connect_failed(ctx: &mut Ctx, shared: &crate::mcp::McpShared, message: String) {
+    ctx.events
+        .send(Event::Error {
+            class: ErrorClass::Protocol,
+            retryable: false,
+            message: format!(
+                "{message} — it stays registered as disconnected; a call or `/mcp refresh` \
+                 retries the connection"
+            ),
+        })
+        .await
+        .ok();
+    ctx.mcp_shared.push(shared.clone());
+    tokio::spawn(crate::mcp::pump_inbound(
+        shared.clone(),
+        ctx.cwd.clone(),
+        ctx.maintenance_tx.clone(),
+        ctx.alive_tx.subscribe(),
+    ));
+    rebuild_mcp_meta_hands(ctx);
+}
+
 /// The lazy `mcp_call` + meta hands front the whole connected set —
 /// rebuild both whenever that set grows, so a newly connected server
-/// appears in their listings.
+/// appears in their listings. Only a set with something to offer (a
+/// live server, or a disconnected one still listing its last tools)
+/// gets the hands: a failed-startup shell alone offers nothing, though
+/// it rides along when a sibling does — that is how a lazy call revives
+/// it.
 fn rebuild_mcp_meta_hands(ctx: &mut Ctx) {
     let slot = ctx.voice.feature_slot();
-    if ctx.mcp_lazy && !ctx.mcp_shared.is_empty() {
+    if !ctx
+        .mcp_shared
+        .iter()
+        .any(|s| s.is_live() || !s.tools().is_empty())
+    {
+        ctx.voice.replace_named_hands("mcp_call", Vec::new());
+        ctx.voice.replace_named_hands("mcp", Vec::new());
+        return;
+    }
+    if ctx.mcp_lazy {
         ctx.voice.replace_named_hands(
             "mcp_call",
             vec![std::sync::Arc::new(crate::mcp::McpCallHand::new(
@@ -2570,15 +2661,13 @@ fn rebuild_mcp_meta_hands(ctx: &mut Ctx) {
             ))],
         );
     }
-    if !ctx.mcp_shared.is_empty() {
-        ctx.voice.replace_named_hands(
-            "mcp",
-            vec![std::sync::Arc::new(crate::mcp::McpMetaHand::new(
-                ctx.mcp_shared.clone(),
-                slot,
-            ))],
-        );
-    }
+    ctx.voice.replace_named_hands(
+        "mcp",
+        vec![std::sync::Arc::new(crate::mcp::McpMetaHand::new(
+            ctx.mcp_shared.clone(),
+            slot,
+        ))],
+    );
     // `tool_search` ranks whatever is connected right now (it runs on
     // every path that grows the shared set)
     *ctx.voice.tables().mcp_catalog.write() = ctx.mcp_shared.clone();
@@ -2617,9 +2706,12 @@ async fn emit_inventory(ctx: &Ctx) {
             // CLI mode never spawns a server: it is as good as its toggle
             let cli_ok = ctx.mcp_cli && ctx.voice.feature_slot().read().server_enabled(&cfg.name);
             match ctx.mcp_shared.iter().find(|s| s.name() == cfg.name) {
+                // a disconnected shell with nothing to offer (a failed
+                // startup, a refused pin) is as good as down; a down
+                // server still listing its last tools reads as ok
                 Some(shared) => McpSummary {
                     name: cfg.name.clone(),
-                    ok: true,
+                    ok: shared.is_live() || !shared.tools().is_empty(),
                     tools: shared.tools().len(),
                 },
                 None if cli_ok => McpSummary {
@@ -3152,21 +3244,23 @@ async fn handle_command(
                 {
                     continue;
                 }
+                // `/mcp refresh` also revives a down server: the refresh
+                // reconnects once, pin-checked (WP-11)
                 match shared.refresh_and_install().await {
                     Ok((_tools, delta)) => {
-                        if delta != 0 {
-                            let hands: Vec<std::sync::Arc<dyn crate::hands::Hand>> = shared
-                                .model_tools()
-                                .iter()
-                                .map(|t| {
-                                    std::sync::Arc::new(crate::mcp::McpHand::new(
-                                        t.clone(),
-                                        shared.clone(),
-                                    )) as _
-                                })
-                                .collect();
-                            ctx.voice.replace_server_hands(shared.name(), hands);
-                        }
+                        // every refresh swaps the hands: a same-size list
+                        // may carry changed definitions (drift markers)
+                        let hands: Vec<std::sync::Arc<dyn crate::hands::Hand>> = shared
+                            .model_tools()
+                            .iter()
+                            .map(|t| {
+                                std::sync::Arc::new(crate::mcp::McpHand::new(
+                                    t.clone(),
+                                    shared.clone(),
+                                )) as _
+                            })
+                            .collect();
+                        ctx.voice.replace_server_hands(shared.name(), hands);
                         ctx.events
                             .send(Event::Note {
                                 message: format!(
@@ -3177,18 +3271,24 @@ async fn handle_command(
                             .await
                             .ok();
                     }
+                    // a pin refusal reports through McpPinRefused
                     Err(e) => {
-                        ctx.events
-                            .send(Event::Error {
-                                class: ErrorClass::Protocol,
-                                retryable: false,
-                                message: e,
-                            })
-                            .await
-                            .ok();
+                        if shared.pin_state().refusal().is_none() {
+                            ctx.events
+                                .send(Event::Error {
+                                    class: ErrorClass::Protocol,
+                                    retryable: false,
+                                    message: e,
+                                })
+                                .await
+                                .ok();
+                        }
                     }
                 }
             }
+            // a revived or newly down server changes the card
+            rebuild_mcp_meta_hands(ctx);
+            emit_inventory(ctx).await;
             ctx.events.send(Event::Idle).await.ok();
         }
         Command::CallPrompt { server, name, args } => {
@@ -9449,6 +9549,7 @@ mod tests {
                 bearer_token_env: None,
                 headers_helper: None,
                 protocol_mode: None,
+                pin_sha256: None,
             }],
             ..Config::default()
         };
@@ -9551,6 +9652,7 @@ mod tests {
             bearer_token_env: None,
             headers_helper: None,
             protocol_mode: None,
+            pin_sha256: None,
         };
         crate::mcp_cache::store_tools(
             &server,
@@ -9560,6 +9662,7 @@ mod tests {
                 description: "ping".into(),
                 schema: serde_json::json!({"type": "object"}),
                 read_only_hint: false,
+                annotations: serde_json::Value::Null,
             }],
         );
         let root = std::env::temp_dir().join(format!(

@@ -25,6 +25,10 @@ ka-sandbox = { workspace = true }
 getrandom = { workspace = true }
 sha2 = { workspace = true }
 parking_lot = { workspace = true }
+# WP-11: OS keyring behind the MCP OAuth token cache (service
+# `ka-mcp-oauth`). Already in the default binary graph through
+# ka-dialect's credential ladder — zero new crates (deps gate holds).
+keyring = { workspace = true }
 rquickjs = { workspace = true, optional = true }
 
 [dev-dependencies]

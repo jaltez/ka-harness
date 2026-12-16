@@ -585,7 +585,8 @@ enum CliCommand {
     },
     /// Restore the latest snapshot of the newest session here
     Undo,
-    /// Probe configured MCP servers, inspect tool schemas, or call a tool
+    /// Probe configured MCP servers, inspect tool schemas, call a tool, or
+    /// accept a changed tool list (`re-pin`)
     Mcp {
         #[command(subcommand)]
         cmd: Option<McpCmd>,
@@ -780,6 +781,12 @@ enum McpCmd {
         /// JSON object of tool arguments (defaults to `{}`)
         #[arg(default_value = "{}")]
         args: String,
+    },
+    /// Accept a server's current tool list as its new SHA-256 pin after
+    /// reviewing it (`ka mcp tools <server>` shows the drift first)
+    RePin {
+        /// Configured `[[mcp]]` server name
+        server: String,
     },
 }
 
@@ -4968,6 +4975,55 @@ fn session_mcp_refusal(session: Option<&str>, server: &str) -> Option<String> {
          the session allowlist or --safe-mode)"
     ))
 }
+/// Connect to `srv` (20 s gate) and check its live tool list against the
+/// pin (WP-11) — the `ka mcp` surfaces' shared front door. A first-sight
+/// pin is recorded; a configured `pin_sha256` mismatch is a hard refusal
+/// (the error is the full report).
+async fn mcp_connect_pinned(
+    srv: &ka_engine::mcp::McpServerConfig,
+) -> Result<
+    (
+        ka_engine::mcp::McpClient,
+        Vec<ka_engine::mcp::McpTool>,
+        ka_engine::mcp_pins::Observation,
+    ),
+    String,
+> {
+    let (client, tools) = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        ka_engine::mcp::McpClient::spawn_connect(srv),
+    )
+    .await
+    .map_err(|_| format!("mcp {}: connect timed out", srv.name))?
+    .map_err(|e| format!("mcp {}: {e}", srv.name))?;
+    let observation = ka_engine::mcp_pins::observe(srv, &tools);
+    if let ka_engine::mcp_pins::Observation::Refused(refusal) = &observation {
+        return Err(refusal.to_string());
+    }
+    Ok((client, tools, observation))
+}
+
+/// One line for `ka mcp` output: the pin verdict beside the live
+/// `tools/list` digest — the exact value `pin_sha256` takes.
+fn pin_line(
+    tools: &[ka_engine::mcp::McpTool],
+    observation: &ka_engine::mcp_pins::Observation,
+) -> String {
+    use ka_engine::mcp_pins::Observation;
+    let digest = ka_engine::mcp_pins::list_sha256(tools);
+    match observation {
+        Observation::Trusted => format!("tools/list sha256 {digest} — pin ok"),
+        Observation::Pinned { tools, .. } => {
+            format!("tools/list sha256 {digest} — pin recorded ({tools} tools)")
+        }
+        Observation::Drift(_) => format!(
+            "tools/list sha256 {digest} — SCHEMA DRIFT: differs from the pin; review, then \
+             `ka mcp re-pin`"
+        ),
+        Observation::Refused(_) => format!("tools/list sha256 {digest} — refused"),
+    }
+}
+
 async fn run_mcp(cmd: Option<McpCmd>) -> Result<ExitCode, String> {
     let trust = trust_for_cwd(false);
     // a session's child resolves the chain its session was built from
@@ -5009,13 +5065,9 @@ async fn run_mcp(cmd: Option<McpCmd>) -> Result<ExitCode, String> {
                         .unwrap_or_else(|| server.url.clone().unwrap_or_default()),
                     server.args.join(" ")
                 );
-                match tokio::time::timeout(
-                    std::time::Duration::from_secs(20),
-                    ka_engine::mcp::McpClient::spawn_connect(server),
-                )
-                .await
-                {
-                    Ok(Ok((_client, tools))) => {
+                match mcp_connect_pinned(server).await {
+                    Ok((_client, tools, observation)) => {
+                        println!("  {}", pin_line(&tools, &observation));
                         for t in &tools {
                             let desc: String = t.description.chars().take(60).collect();
                             println!("  {:<34} {}", t.name, desc);
@@ -5024,8 +5076,11 @@ async fn run_mcp(cmd: Option<McpCmd>) -> Result<ExitCode, String> {
                             println!("  (no tools)");
                         }
                     }
-                    Ok(Err(e)) => println!("  ✗ {e}"),
-                    Err(_) => println!("  ✗ connect timed out"),
+                    Err(e) => {
+                        for line in e.lines() {
+                            println!("  ✗ {line}");
+                        }
+                    }
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -5037,13 +5092,16 @@ async fn run_mcp(cmd: Option<McpCmd>) -> Result<ExitCode, String> {
             if let Some(reason) = mcp_policy_refusal(&cfg, &server) {
                 return Err(reason);
             }
-            let (_client, tools) = tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                ka_engine::mcp::McpClient::spawn_connect(srv),
-            )
-            .await
-            .map_err(|_| format!("mcp {server}: connect timed out"))?
-            .map_err(|e| format!("mcp {server}: {e}"))?;
+            let (_client, tools, observation) = mcp_connect_pinned(srv).await?;
+            // the digest to pin, and the pin verdict — the review step
+            // before `ka mcp re-pin` (plain output only: `--json` stays
+            // machine-readable)
+            if !json {
+                println!("{}", pin_line(&tools, &observation));
+                if let ka_engine::mcp_pins::Observation::Drift(report) = &observation {
+                    println!("  {report}");
+                }
+            }
             let visible: Vec<&ka_engine::mcp::McpTool> = tools
                 .iter()
                 .filter(|t| srv.tool_enabled(&t.raw_name, &t.name))
@@ -5114,13 +5172,15 @@ async fn run_mcp(cmd: Option<McpCmd>) -> Result<ExitCode, String> {
             if !parsed.is_object() {
                 return Err("mcp call: arguments must be a JSON object".to_string());
             }
-            let (mut client, tools) = tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                ka_engine::mcp::McpClient::spawn_connect(srv),
-            )
-            .await
-            .map_err(|_| format!("mcp {server}: connect timed out"))?
-            .map_err(|e| format!("mcp {server}: {e}"))?;
+            let (mut client, tools, observation) = mcp_connect_pinned(srv).await?;
+            // WP-11: a drifted list is not called blind — the user
+            // reviews and re-pins first (the session twin asks instead)
+            if let ka_engine::mcp_pins::Observation::Drift(report) = &observation {
+                return Err(format!(
+                    "{report}\n\nThe call was NOT run: review the change with `ka mcp tools \
+                     {server}`, then `ka mcp re-pin {server}` if it is legitimate."
+                ));
+            }
             let matched = tools
                 .iter()
                 .find(|t| t.raw_name == tool || t.name == tool)
@@ -5142,6 +5202,57 @@ async fn run_mcp(cmd: Option<McpCmd>) -> Result<ExitCode, String> {
                 }
             }
             println!("{out}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Some(McpCmd::RePin { server }) => {
+            let Some(srv) = cfg.mcp.iter().find(|s| s.name == server) else {
+                return Err(format!("no configured [[mcp]] server named {server:?}"));
+            };
+            if let Some(reason) = mcp_policy_refusal(&cfg, &server) {
+                return Err(reason);
+            }
+            let (_client, tools) = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                ka_engine::mcp::McpClient::spawn_connect(srv),
+            )
+            .await
+            .map_err(|_| format!("mcp {server}: connect timed out"))?
+            .map_err(|e| format!("mcp {server}: {e}"))?;
+            // the explicit accept: the live list becomes the pin, whatever
+            // it was before
+            let re = ka_engine::mcp_pins::re_pin(srv, &tools);
+            let digest = &re.pin.sha256;
+            if let Some(configured) = &re.configured_mismatch {
+                return Err(format!(
+                    "mcp {server}: pin store updated to {digest}, but `pin_sha256` in ka.toml \
+                     still names {configured} — set `pin_sha256 = \"{digest}\"` to accept this \
+                     list"
+                ));
+            }
+            match &re.previous {
+                Some(previous) if previous.sha256 == *digest => {
+                    println!(
+                        "mcp {server}: pin unchanged (tools/list sha256 {digest}, {} tools)",
+                        tools.len()
+                    );
+                }
+                Some(previous) => {
+                    println!(
+                        "mcp {server}: re-pinned tools/list sha256 {digest} ({} tools; was {})",
+                        tools.len(),
+                        previous.sha256
+                    );
+                    let changes = ka_engine::mcp_pins::diff(previous, &tools);
+                    if !changes.is_empty() {
+                        println!("  accepted: {}", ka_engine::mcp_pins::describe(&changes));
+                    }
+                }
+                None => println!(
+                    "mcp {server}: pinned tools/list sha256 {digest} ({} tools) — first pin",
+                    tools.len()
+                ),
+            }
+            println!("a running session picks the new pin up on `/mcp refresh`");
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -7306,6 +7417,45 @@ mod init_import_tests {
             }
             _ => panic!("expected `ka mcp call`"),
         }
+
+        let repin_cli = Cli::try_parse_from(["ka", "mcp", "re-pin", "github"]).unwrap();
+        match repin_cli.command {
+            Some(CliCommand::Mcp {
+                cmd: Some(McpCmd::RePin { server }),
+            }) => assert_eq!(server, "github"),
+            _ => panic!("expected `ka mcp re-pin`"),
+        }
+    }
+
+    /// WP-11: the `ka mcp` pin line names the live digest (the value
+    /// `pin_sha256` takes) and the verdict, without touching a server.
+    #[test]
+    fn ka_mcp_pin_line_names_digest_and_verdict() {
+        use ka_engine::mcp_pins::Observation;
+        let tools = ka_engine::mcp::parse_tools(
+            &serde_json::json!({"tools": [{"name": "echo", "description": "echo",
+                "inputSchema": {"type": "object"}}]}),
+            "srv",
+        )
+        .unwrap();
+        let digest = ka_engine::mcp_pins::list_sha256(&tools);
+        assert_eq!(
+            pin_line(&tools, &Observation::Trusted),
+            format!("tools/list sha256 {digest} — pin ok")
+        );
+        assert!(
+            pin_line(
+                &tools,
+                &Observation::Drift(ka_engine::mcp_pins::DriftReport {
+                    server: "srv".into(),
+                    pinned_sha256: "0".repeat(64),
+                    live_sha256: digest.clone(),
+                    pinned_at: 0,
+                    changes: Vec::new(),
+                })
+            )
+            .contains("SCHEMA DRIFT")
+        );
     }
 
     #[test]

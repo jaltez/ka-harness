@@ -1582,6 +1582,7 @@ async fn mcp_cache_registers_tools_without_waiting_on_the_server() {
         bearer_token_env: None,
         headers_helper: None,
         protocol_mode: None,
+        pin_sha256: None,
     };
     // legacy-shape cache: a dotted name written before sanitization —
     // load must re-derive `demo__fetch`.
@@ -1593,6 +1594,7 @@ async fn mcp_cache_registers_tools_without_waiting_on_the_server() {
             description: "fetch things".into(),
             schema: serde_json::json!({"type": "object"}),
             read_only_hint: false,
+            annotations: serde_json::Value::Null,
         }],
     );
     let cfg = ka_engine::Config {
@@ -1666,6 +1668,7 @@ async fn mcp_cache_miss_reports_the_dead_server() {
             bearer_token_env: None,
             headers_helper: None,
             protocol_mode: None,
+            pin_sha256: None,
         }],
         ..Default::default()
     };

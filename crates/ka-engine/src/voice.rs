@@ -2641,6 +2641,18 @@ impl Voice {
                 .and_then(|s| target.and_then(|t| s.find_model_tool(t)))
                 .map(|t| t.read_only_hint)
         };
+        // WP-11: a server whose live tool list drifted from its SHA-256
+        // pin — or a cache-started one not verified against the server
+        // yet — never bypasses the ask, whatever its `approval` policy
+        // says: the bypass was granted to the pinned list, not this one.
+        let withheld = |server: &str| {
+            self.tables
+                .mcp_catalog
+                .read()
+                .iter()
+                .find(|s| s.name() == server)
+                .is_some_and(|s| s.auto_approval_withheld())
+        };
         if tool == "mcp_call" {
             // lazy: the arguments name the server and (on a call) the
             // tool; a bare listing is informational, never auto-runs
@@ -2655,6 +2667,9 @@ impl Voice {
                 Some(c) => c,
                 None => return false,
             };
+            if withheld(&cfg.name) {
+                return false;
+            }
             let read_only = read_only_of(&cfg.name, target);
             return match cfg.effective_approval() {
                 McpApproval::Auto => true,
@@ -2672,6 +2687,9 @@ impl Voice {
             Some(c) => c,
             None => return false,
         };
+        if withheld(&cfg.name) {
+            return false;
+        }
         let read_only = read_only_of(&cfg.name, Some(tool));
         match cfg.effective_approval() {
             McpApproval::Auto => true,

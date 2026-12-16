@@ -344,6 +344,10 @@ pub fn reason(cwd: &Path, raw: &str) -> Option<&'static str> {
         if path_eq_ci(&path, &dir.join("trust.json")) {
             return Some("ka trust store");
         }
+        // the tool list ka registers hands from at startup
+        if path_eq_ci(&path, &dir.join("mcp-tools.json")) {
+            return Some("ka MCP tool cache (could poison the tool list)");
+        }
     }
     None
 }
@@ -386,6 +390,11 @@ fn ka_store_reason(path: &Path, home: &Path) -> Option<&'static str> {
         }
         if path_eq_ci(path, &dir.join("trust.json")) {
             return Some("ka trust store");
+        }
+        // the MCP tools/list SHA-256 pins: re-writing them is re-trusting
+        // a changed tool list, which only `ka mcp re-pin` may do
+        if path_eq_ci(path, &dir.join("mcp-pins.json")) {
+            return Some("ka MCP pin store (could re-pin a changed tool list)");
         }
     }
     None

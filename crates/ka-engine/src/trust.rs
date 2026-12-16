@@ -198,21 +198,31 @@ fn save_entries(entries: &[Entry]) {
 /// Atomic store write: serialize, write a `0600` temp file beside the
 /// store, fsync, rename over. Any failure leaves the old store in place.
 fn save_entries_at(file: &Path, entries: &[Entry]) {
-    let Some(parent) = file.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
     let raw: Vec<RawEntry> = entries.iter().map(RawEntry::from).collect();
     let Ok(json) = serde_json::to_string_pretty(&raw) else {
         return;
     };
+    write_private(file, json.as_bytes());
+}
+
+/// Atomic `0600` write of ka's own stores (trust, MCP pins, tool
+/// cache, OAuth token fallback): a temp file created beside `file` —
+/// same directory, so the rename that lands it is atomic — written,
+/// fsynced, then renamed over. Any failure leaves the old file in place
+/// and removes the temp; returns whether the new content landed.
+pub(crate) fn write_private(file: &Path, bytes: &[u8]) -> bool {
+    let Some(parent) = file.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return false;
+    }
+    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("store");
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = parent.join(format!(".trust.json.tmp.{}.{nanos}", std::process::id()));
+    let tmp = parent.join(format!(".{name}.tmp.{}.{nanos}", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -221,18 +231,16 @@ fn save_entries_at(file: &Path, entries: &[Entry]) {
         opts.mode(0o600);
     }
     let Ok(mut f) = opts.open(&tmp) else {
-        return;
+        return false;
     };
     use std::io::Write;
-    if f.write_all(json.as_bytes()).is_ok() && f.sync_all().is_ok() {
-        drop(f);
-        if std::fs::rename(&tmp, file).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    } else {
-        drop(f);
-        let _ = std::fs::remove_file(&tmp);
+    let landed = f.write_all(bytes).is_ok() && f.sync_all().is_ok();
+    drop(f);
+    if landed && std::fs::rename(&tmp, file).is_ok() {
+        return true;
     }
+    let _ = std::fs::remove_file(&tmp);
+    false
 }
 
 /// Whether `cwd` is in `dirs` (canonicalized on both sides, falling back

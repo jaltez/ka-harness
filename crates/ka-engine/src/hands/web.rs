@@ -982,6 +982,23 @@ async fn pinned_client_guarded(
     Ok((client, Some(host)))
 }
 
+/// A pinned client with NO whole-exchange timeout: transports that
+/// keep long-lived streams open (the MCP legacy-SSE GET) pace each
+/// request themselves. Same rules otherwise — validated addresses,
+/// never a redirect, control ports refused.
+pub(crate) async fn pinned_streaming_client(
+    url: &str,
+    allow_loopback: bool,
+) -> Result<reqwest::Client, GuardedError> {
+    let (host, addrs) = pinned_addrs(url, allow_loopback).await?;
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .resolve_to_addrs(&host, &addrs)
+        .build()
+        .map_err(|e| GuardedError::Send(format!("client build failed: {e}")))
+}
+
 /// Verify that `url` is a target a pinned request may be sent to:
 /// http(s), not a ka control port, and — unless `allow_loopback` — not
 /// private/local, syntactically and after DNS resolution.

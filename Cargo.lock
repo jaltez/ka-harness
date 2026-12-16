@@ -1091,6 +1091,7 @@ dependencies = [
  "ka-protocol",
  "ka-sandbox",
  "ka-strand",
+ "keyring",
  "parking_lot",
  "regex",
  "reqwest",
