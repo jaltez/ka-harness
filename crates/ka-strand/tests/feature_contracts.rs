@@ -773,6 +773,94 @@ fn age_mtime(path: &std::path::Path, days: u64) {
         .unwrap();
 }
 
+/// gc also reclaims what the other stores leave behind: `ka board`'s
+/// dead live markers and interrupted-write `.tmp` files whatever their
+/// age, the rotated hit-counter log past the threshold (the live one
+/// stays), and aged files under `mcp-cache/` with the directories they
+/// emptied — and a dry run counts exactly what the real pass removes.
+#[test]
+fn gc_sweeps_live_markers_rotated_metrics_and_the_mcp_cache() {
+    let _guard = DATA_DIR_LOCK.lock().unwrap();
+    let root = temp_data_dir("gc-stores");
+    let marker = |id: &str, pid: u32| ka_strand::presence::LiveSession {
+        strand_id: id.to_string(),
+        pid,
+        cwd: "/repo".to_string(),
+        branch: None,
+        title: String::new(),
+        model: String::new(),
+        state: ka_strand::presence::LiveState::Idle,
+        blocked_reason: None,
+        turns: 0,
+        cost_usd: 0.0,
+        serve_url: None,
+        updated_ms: 0,
+    };
+    let live = root.join("live");
+    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(
+        live.join("alive.json"),
+        serde_json::to_string(&marker("alive", std::process::id())).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        live.join("dead.json"),
+        serde_json::to_string(&marker("dead", 999_999_999)).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(live.join(".dead.999999999.tmp"), "{}").unwrap();
+
+    std::fs::write(root.join("metrics.jsonl"), "{\"ts_ms\":1}\n").unwrap();
+    std::fs::write(root.join("metrics.jsonl.1"), "{\"ts_ms\":0}\n").unwrap();
+    age_mtime(&root.join("metrics.jsonl.1"), 30);
+
+    let cache = root.join("mcp-cache");
+    std::fs::create_dir_all(cache.join("srv/a")).unwrap();
+    std::fs::write(cache.join("srv/a/old.json"), "x").unwrap();
+    age_mtime(&cache.join("srv/a/old.json"), 30);
+    std::fs::write(cache.join("srv/kept.json"), "x").unwrap();
+    std::fs::create_dir_all(cache.join("empty-old")).unwrap();
+    std::fs::write(cache.join("empty-old/aged"), "x").unwrap();
+    age_mtime(&cache.join("empty-old/aged"), 30);
+
+    let expected = ka_strand::GcReport {
+        live_markers_removed: 2, // dead.json + the dead writer's .tmp
+        metrics_rotated_removed: 1,
+        mcp_cache_removed: 2, // srv/a/old.json + empty-old/aged
+        ..ka_strand::GcReport::default()
+    };
+
+    // dry run: the same report, nothing touched
+    let dry = ka_strand::gc(&root, &[], 7, true).unwrap();
+    assert_eq!(dry, expected, "{dry:?}");
+    assert!(live.join("dead.json").exists());
+    assert!(root.join("metrics.jsonl.1").exists());
+    assert!(cache.join("srv/a/old.json").exists());
+
+    let applied = ka_strand::gc(&root, &[], 7, false).unwrap();
+    assert_eq!(applied, dry, "apply must match the dry run");
+    assert!(
+        live.join("alive.json").exists(),
+        "a live session stays on the board"
+    );
+    assert!(!live.join("dead.json").exists());
+    assert!(!live.join(".dead.999999999.tmp").exists());
+    assert!(
+        root.join("metrics.jsonl").exists(),
+        "the live hit log is never gc'd"
+    );
+    assert!(!root.join("metrics.jsonl.1").exists());
+    assert!(cache.join("srv/kept.json").exists());
+    assert!(!cache.join("srv/a").exists(), "an emptied cache dir goes");
+    assert!(!cache.join("empty-old").exists());
+    assert!(cache.join("srv").is_dir(), "a dir with a kept file stays");
+
+    // a second pass has nothing left to do
+    let again = ka_strand::gc(&root, &[], 7, false).unwrap();
+    assert_eq!(again, ka_strand::GcReport::default());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// gc reclaims spills past the threshold, orphaned snapshot dirs, and
 /// aged-or-orphaned snapshot dirs, drops empty strand dirs, reports
 /// strand bytes without ever deleting a strand — and a dry run counts
@@ -851,6 +939,7 @@ fn gc_dry_run_matches_apply_and_never_touches_strands() {
         snapshots_removed: 2,  // --code-old (aged) + -ghost (orphan)
         empty_dirs_removed: 1, // strands/-emptydir
         strand_bytes_reported: aged_strand_bytes,
+        ..ka_strand::GcReport::default()
     };
 
     // dry run: the same report, nothing touched

@@ -1,6 +1,14 @@
 //! Structured Change Receipts (`ka receipt`) — concise, deterministic,
 //! AER-1-aligned verification bundles generated from a strand and its
 //! workspace diff.
+//!
+//! The receipt describes the SESSION's work: the files its edit tools
+//! changed (successfully — a failed call changed nothing), the
+//! working-tree diff against `HEAD`, files created while it ran, and
+//! the commits that landed since it started. Dirt that was already
+//! there when the session opened (the header's `repo.dirty`) is left
+//! out unless the session touched the file too, so someone else's work
+//! in progress never contaminates the receipt.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -13,7 +21,9 @@ use sha2::{Digest, Sha256};
 /// Schema identifier for serialized change receipts.
 pub const RECEIPT_SCHEMA: &str = "ka.receipt/v1";
 
-/// Review-size budget threshold (added + removed lines).
+/// Built-in review-size budget (added + removed lines) when neither the
+/// active task contract (`max_diff_lines`) nor `[tui] diff_budget_lines`
+/// sets one.
 pub const DIFF_BUDGET_LINES: usize = 400;
 
 /// Maximum intent length in characters.
@@ -22,12 +32,17 @@ const MAX_INTENT_CHARS: usize = 240;
 /// Maximum file rows rendered in Markdown before summarizing the remainder.
 const MAX_MD_FILES: usize = 12;
 
+/// Largest untracked file whose lines are counted into the receipt
+/// (anything bigger is listed without a line count).
+const MAX_UNTRACKED_COUNT_BYTES: u64 = 1024 * 1024;
+
 /// Per-file summary included in a [`ChangeReceipt`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileChangeSummary {
     /// Relative or recorded file path.
     pub path: String,
-    /// Operations observed on this file (`read`, `edit`, `write`, `git`, ...).
+    /// Operations observed on this file (`read`, `edit`, `write`,
+    /// `rename`, `untracked`, `git`, `commit`).
     pub ops: Vec<String>,
     /// Lines added (from git numstat when available).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -46,8 +61,24 @@ pub struct DiffTotals {
     pub added: usize,
     /// Total lines removed.
     pub removed: usize,
-    /// True when `added + removed > DIFF_BUDGET_LINES`.
+    /// True when `added + removed > budget_lines`.
     pub over_budget: bool,
+    /// The review-size budget in force (contract, `[tui]
+    /// diff_budget_lines`, or the built-in default).
+    #[serde(default = "default_budget_lines")]
+    pub budget_lines: usize,
+    /// Files that were already dirty when the session opened and that
+    /// the session never touched: left out of this receipt.
+    #[serde(default)]
+    pub pre_existing_dirty_files: usize,
+    /// True when commits landed since the session started; their line
+    /// counts are folded into the per-file totals under the `commit` op.
+    #[serde(default)]
+    pub head_moved: bool,
+}
+
+fn default_budget_lines() -> usize {
+    DIFF_BUDGET_LINES
 }
 
 /// A single verification step (test, lint, build, or `x.ka.verify_run` record).
@@ -68,7 +99,7 @@ pub struct VerificationEntry {
 pub struct ReceiptUsage {
     /// Number of recorded turns.
     pub turns: usize,
-    /// Total cost in USD.
+    /// Total cost in USD (primary turns).
     pub cost_usd: f64,
     /// Total input tokens.
     pub input_tokens: u64,
@@ -76,6 +107,22 @@ pub struct ReceiptUsage {
     pub output_tokens: u64,
     /// Total cache-read tokens.
     pub cache_read_tokens: u64,
+    /// Total cache-write tokens. Additive.
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    /// Harness-side model calls (`x.ka.aux_call`: titles, digests,
+    /// recaps, classifiers…). Additive.
+    #[serde(default)]
+    pub aux_calls: usize,
+    /// USD spent by those calls. Additive.
+    #[serde(default)]
+    pub aux_cost_usd: f64,
+    /// Uncached input tokens of those calls. Additive.
+    #[serde(default)]
+    pub aux_input_tokens: u64,
+    /// Output tokens of those calls. Additive.
+    #[serde(default)]
+    pub aux_output_tokens: u64,
 }
 
 /// Deterministic, AER-1-aligned Change Receipt.
@@ -112,51 +159,113 @@ pub struct ChangeReceipt {
     pub attribution_trailer: String,
 }
 
-/// Live git diff statistics collected best-effort from the workspace.
+/// Live git statistics collected best-effort from the workspace.
 #[derive(Debug, Clone, Default)]
 pub struct GitDiffStats {
-    /// Per-path `(added, removed)` line counts from `git diff --numstat`.
+    /// Per-path `(added, removed)` line counts from `git diff --numstat`
+    /// of the working tree against `HEAD`.
     pub numstat: BTreeMap<String, (usize, usize)>,
     /// Optional SHA-256 hex of the raw numstat output for binding into the digest.
     pub diff_hash: Option<String>,
+    /// Untracked paths (`git status --porcelain` `??` entries).
+    pub untracked: Vec<String>,
+    /// Per-path line counts of the commits that landed since the session
+    /// started (`git diff --numstat <base> HEAD`).
+    pub committed: BTreeMap<String, (usize, usize)>,
+    /// SHA-256 hex of the committed numstat output, when any.
+    pub committed_hash: Option<String>,
+    /// `HEAD` moved since the session started.
+    pub head_moved: bool,
 }
 
 /// Collect best-effort git diff stats in `cwd`. Returns empty stats if `cwd` is
 /// not a git repository or `git` is unavailable.
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn collect_git_diff_stats(cwd: &Path) -> GitDiffStats {
-    let raw = run_git_numstat(cwd, &["diff", "--numstat", "HEAD"])
-        .or_else(|| run_git_numstat(cwd, &["diff", "--numstat"]));
-    let Some(text) = raw else {
-        return GitDiffStats::default();
-    };
+    collect_git_diff_stats_since(cwd, None)
+}
+
+/// [`collect_git_diff_stats`] for a session that started at `since_ts`
+/// (the strand header's RFC 3339 timestamp): when `HEAD` moved since
+/// then, the commits that landed are numstat'd from the commit `HEAD`
+/// pointed at back then. Without them a session that committed its own
+/// work (auto-commit, a `git commit` tool call) would read as "nothing
+/// changed": its diff is no longer in the working tree.
+pub fn collect_git_diff_stats_since(cwd: &Path, since_ts: Option<&str>) -> GitDiffStats {
+    let mut stats = GitDiffStats::default();
+    let working = run_git(cwd, &["diff", "--numstat", "HEAD"])
+        .or_else(|| run_git(cwd, &["diff", "--numstat"]));
+    if let Some(text) = working {
+        stats.numstat = parse_numstat(&text);
+        stats.diff_hash = (!text.trim().is_empty()).then(|| sha256_hex(text.as_bytes()));
+    }
+    if let Some(text) = run_git(cwd, &["status", "--porcelain"]) {
+        stats.untracked = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("?? "))
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    if let (Some(base), Some(head)) = (
+        since_ts.and_then(|ts| commit_at(cwd, ts)),
+        rev_parse_head(cwd),
+    ) && base != head
+    {
+        stats.head_moved = true;
+        if let Some(text) = run_git(cwd, &["diff", "--numstat", &base, &head]) {
+            stats.committed = parse_numstat(&text);
+            stats.committed_hash = (!text.trim().is_empty()).then(|| sha256_hex(text.as_bytes()));
+        }
+    }
+    stats
+}
+
+/// Parse `git diff --numstat` output; binary files report `-` and count 0.
+fn parse_numstat(text: &str) -> BTreeMap<String, (usize, usize)> {
     let mut numstat = BTreeMap::new();
     for line in text.lines() {
         let mut parts = line.split('\t');
-        let Some(added_s) = parts.next() else {
+        let (Some(added_s), Some(removed_s), Some(path)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
             continue;
         };
-        let Some(removed_s) = parts.next() else {
-            continue;
-        };
-        let Some(path) = parts.next() else {
-            continue;
-        };
-        // Binary files report `-` for added/removed; treat as 0.
         let added = added_s.parse::<usize>().unwrap_or(0);
         let removed = removed_s.parse::<usize>().unwrap_or(0);
         if !path.is_empty() {
             numstat.insert(path.to_string(), (added, removed));
         }
     }
-    let diff_hash = if text.trim().is_empty() {
-        None
-    } else {
-        Some(sha256_hex(text.as_bytes()))
-    };
-    GitDiffStats { numstat, diff_hash }
+    numstat
 }
 
-fn run_git_numstat(cwd: &Path, args: &[&str]) -> Option<String> {
+/// The review-size budget in force: the active task contract's
+/// `max_diff_lines` when `cfg` names a contract carrying one, else
+/// `[tui] diff_budget_lines`, else [`DIFF_BUDGET_LINES`].
+pub fn diff_budget_for(cfg: Option<&ka_engine::config::Config>, cwd: &Path) -> usize {
+    let configured = cfg.and_then(|cfg| {
+        cfg.spec
+            .contract
+            .as_deref()
+            .and_then(|contract| {
+                let path = Path::new(contract);
+                let path = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    cwd.join(path)
+                };
+                ka_engine::contract::load_contract(&path).ok()
+            })
+            .and_then(|contract| contract.max_diff_lines)
+            .or(cfg.tui.diff_budget_lines)
+    });
+    configured.unwrap_or(DIFF_BUDGET_LINES)
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
     let out = ProcessCommand::new("git")
         .args(args)
         .current_dir(cwd)
@@ -168,12 +277,70 @@ fn run_git_numstat(cwd: &Path, args: &[&str]) -> Option<String> {
     String::from_utf8(out.stdout).ok()
 }
 
+/// `HEAD` of the repository at `cwd`.
+fn rev_parse_head(cwd: &Path) -> Option<String> {
+    run_git(cwd, &["rev-parse", "HEAD"])
+        .map(|head| head.trim().to_string())
+        .filter(|head| !head.is_empty())
+}
+
+/// The last commit on the first-parent history made no later than the
+/// RFC 3339 instant `ts` — the commit `HEAD` pointed at around then.
+fn commit_at(cwd: &Path, ts: &str) -> Option<String> {
+    let seconds = rfc3339_to_unix(ts)?;
+    // git's internal date format: `<unix timestamp> <offset>`
+    run_git(
+        cwd,
+        &[
+            "rev-list",
+            "-1",
+            "--first-parent",
+            &format!("--before={seconds} +0000"),
+            "HEAD",
+        ],
+    )
+    .map(|sha| sha.trim().to_string())
+    .filter(|sha| !sha.is_empty())
+}
+
+/// Unix seconds of an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`,
+/// the shape `ka_strand::now_rfc3339` writes); fractional seconds and
+/// any other offset are tolerated by ignoring everything past the
+/// seconds.
+fn rfc3339_to_unix(ts: &str) -> Option<i64> {
+    let bytes = ts.as_bytes();
+    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| ts.get(range)?.parse::<i64>().ok();
+    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    // days from the civil date (Howard Hinnant's days_from_civil)
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
 /// Build a [`ChangeReceipt`] from strand records and optional workspace git diff stats.
-pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeReceipt {
+pub fn build_receipt(
+    records: &[Record],
+    git_stats: &GitDiffStats,
+    diff_budget_lines: usize,
+) -> ChangeReceipt {
     let mut strand_id = String::new();
     let mut created_ts = String::new();
     let mut cwd = String::new();
     let mut branch: Option<String> = None;
+    // paths already dirty when the session opened (the header snapshot)
+    let mut pre_session_dirty: Vec<String> = Vec::new();
     let mut models_used: Vec<String> = Vec::new();
     let mut intent = String::new();
     let mut usage = ReceiptUsage::default();
@@ -181,13 +348,36 @@ pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeRece
 
     // path -> set of ops
     let mut file_ops: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // every path a successful edit-class call named
+    let mut session_paths: BTreeSet<String> = BTreeSet::new();
     // call_id -> (command, seq)
     let mut pending_bash: HashMap<String, (String, usize)> = HashMap::new();
     // (command, passed, seq, source)
     let mut raw_verifications: Vec<(String, bool, usize, String)> = Vec::new();
 
+    // file ops wait for their call's result: a failed call changed nothing
+    let mut pending_files: HashMap<String, PendingFileOp> = HashMap::new();
+    // calls that may change the workspace without naming a file
+    // (mutating bash, `code`, `delegate`, …): call_id -> seq
+    let mut pending_mutations: HashMap<String, usize> = HashMap::new();
+
     let mut seq: usize = 0;
     let mut last_edit_seq: Option<usize> = None;
+    // `true` once a tool result landed for an op: unresolved calls at the
+    // end of the walk (a crash mid-turn) still count as their tool intended
+    let land = |op: PendingFileOp,
+                file_ops: &mut BTreeMap<String, BTreeSet<String>>,
+                session_paths: &mut BTreeSet<String>,
+                last_edit_seq: &mut Option<usize>| {
+        if op.edit {
+            session_paths.insert(op.path.clone());
+            *last_edit_seq = (*last_edit_seq).max(Some(op.seq));
+        }
+        file_ops
+            .entry(op.path)
+            .or_default()
+            .insert(op.op.to_string());
+    };
 
     for record in records {
         match record {
@@ -202,6 +392,7 @@ pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeRece
                 created_ts = ts.clone();
                 cwd = header_cwd.clone();
                 branch = repo.as_ref().map(|r| r.branch.clone());
+                pre_session_dirty = repo.as_ref().map(|r| r.dirty.clone()).unwrap_or_default();
             }
             Record::Change {
                 model: Some(model), ..
@@ -215,6 +406,7 @@ pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeRece
                 input,
                 output,
                 cache_read,
+                cache_write,
                 ..
             } => {
                 usage.turns += 1;
@@ -222,6 +414,18 @@ pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeRece
                 usage.input_tokens += *input;
                 usage.output_tokens += *output;
                 usage.cache_read_tokens += *cache_read;
+                usage.cache_write_tokens += *cache_write;
+            }
+            Record::Custom { ns, data, .. } if ns == ka_strand::AUX_CALL_NS => {
+                let count = |key: &str| data.get(key).and_then(|v| v.as_u64()).unwrap_or(0);
+                usage.aux_calls += 1;
+                usage.aux_input_tokens += count("input_tokens");
+                usage.aux_output_tokens += count("output_tokens");
+                if let Some(cost) = data.get("cost_usd").and_then(|v| v.as_f64())
+                    && cost.is_finite()
+                {
+                    usage.aux_cost_usd += cost;
+                }
             }
             Record::Message {
                 role,
@@ -242,21 +446,42 @@ pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeRece
                         let tool = call.tool.as_str();
                         if is_edit_tool(tool) {
                             if let Some(path) = extract_path(&call.arguments) {
-                                file_ops
-                                    .entry(path)
-                                    .or_default()
-                                    .insert(normalize_op(tool).to_string());
+                                pending_files.insert(
+                                    call.id.clone(),
+                                    PendingFileOp {
+                                        path,
+                                        op: normalize_op(tool),
+                                        seq,
+                                        edit: true,
+                                    },
+                                );
+                            } else {
+                                // an edit-class call with no file of its own
+                                // (`code`, `delegate`, `team`,
+                                // `external_agent`): the workspace may have moved
+                                pending_mutations.insert(call.id.clone(), seq);
                             }
-                            last_edit_seq = Some(seq);
                         } else if tool == "read" {
                             if let Some(path) = extract_path(&call.arguments) {
-                                file_ops.entry(path).or_default().insert("read".to_string());
+                                pending_files.insert(
+                                    call.id.clone(),
+                                    PendingFileOp {
+                                        path,
+                                        op: "read",
+                                        seq,
+                                        edit: false,
+                                    },
+                                );
                             }
                         } else if matches!(tool, "bash" | "shell")
                             && let Some(cmd) = extract_command(&call.arguments)
-                            && is_verification_command(&cmd)
                         {
-                            pending_bash.insert(call.id.clone(), (cmd, seq));
+                            if is_verification_command(&cmd) {
+                                pending_bash.insert(call.id.clone(), (cmd.clone(), seq));
+                            }
+                            if is_mutating_command(&cmd) {
+                                pending_mutations.insert(call.id.clone(), seq);
+                            }
                         }
                     }
                 }
@@ -264,6 +489,17 @@ pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeRece
                     for res in results {
                         if res.is_error {
                             retries_and_errors += 1;
+                        }
+                        // only a call that SUCCEEDED changed anything
+                        if let Some(op) = pending_files.remove(&res.call_id)
+                            && !res.is_error
+                        {
+                            land(op, &mut file_ops, &mut session_paths, &mut last_edit_seq);
+                        }
+                        if let Some(call_seq) = pending_mutations.remove(&res.call_id)
+                            && !res.is_error
+                        {
+                            last_edit_seq = last_edit_seq.max(Some(call_seq));
                         }
                         if let Some((cmd, call_seq)) = pending_bash.remove(&res.call_id) {
                             raw_verifications.push((
@@ -276,7 +512,7 @@ pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeRece
                     }
                 }
             }
-            Record::Custom { ns, data, .. } if ns == "x.ka.verify_run" => {
+            Record::Custom { ns, data, .. } if ns == ka_strand::VERIFY_RUN_NS => {
                 seq += 1;
                 let cmd = data
                     .get("command")
@@ -305,12 +541,52 @@ pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeRece
         }
     }
 
-    // Merge git diff numstat into file_ops.
+    // calls whose result never landed (a crash mid-turn): the tool was
+    // dispatched, so the receipt reads them as their tool intended
+    for (_, op) in pending_files {
+        land(op, &mut file_ops, &mut session_paths, &mut last_edit_seq);
+    }
+    for (_, call_seq) in pending_mutations {
+        last_edit_seq = last_edit_seq.max(Some(call_seq));
+    }
+
+    // git: the working tree against HEAD, files created while the session
+    // ran, and the commits that landed since it started. A path the
+    // header already listed as dirty stays out unless the session edited
+    // it: that dirt is someone else's work in progress.
+    let pre_existing = |path: &str| {
+        !session_paths.contains(path) && pre_session_dirty.iter().any(|d| same_path(d, path))
+    };
+    let mut pre_existing_dirty_files = 0usize;
     for path in git_stats.numstat.keys() {
-        file_ops
-            .entry(path.clone())
-            .or_default()
-            .insert("git".to_string());
+        if pre_existing(path) {
+            pre_existing_dirty_files += 1;
+        } else {
+            file_ops
+                .entry(path.clone())
+                .or_default()
+                .insert("git".to_string());
+        }
+    }
+    for path in &git_stats.untracked {
+        if pre_existing(path) {
+            pre_existing_dirty_files += 1;
+        } else {
+            file_ops
+                .entry(path.clone())
+                .or_default()
+                .insert("untracked".to_string());
+        }
+    }
+    for path in git_stats.committed.keys() {
+        if pre_existing(path) {
+            pre_existing_dirty_files += 1;
+        } else {
+            file_ops
+                .entry(path.clone())
+                .or_default()
+                .insert("commit".to_string());
+        }
     }
 
     let mut files_touched = Vec::with_capacity(file_ops.len());
@@ -320,19 +596,12 @@ pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeRece
 
     for (path, ops_set) in file_ops {
         let ops: Vec<String> = ops_set.into_iter().collect();
-        let (added_lines, removed_lines) = match git_stats.numstat.get(&path) {
-            Some(&(a, r)) => {
-                total_added += a;
-                total_removed += r;
-                (Some(a), Some(r))
-            }
-            None => (None, None),
-        };
-        let is_modified = added_lines.is_some()
-            || ops
-                .iter()
-                .any(|o| matches!(o.as_str(), "edit" | "write" | "delete" | "git"));
-        if is_modified {
+        let untracked = git_stats.untracked.iter().any(|u| same_path(u, &path))
+            && !git_stats.numstat.contains_key(&path);
+        let (added_lines, removed_lines) = line_counts(&path, &cwd, untracked, git_stats);
+        total_added += added_lines.unwrap_or(0);
+        total_removed += removed_lines.unwrap_or(0);
+        if is_modified(added_lines, &ops) {
             modified_files += 1;
         }
         files_touched.push(FileChangeSummary {
@@ -347,7 +616,10 @@ pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeRece
         files: modified_files,
         added: total_added,
         removed: total_removed,
-        over_budget: total_added.saturating_add(total_removed) > DIFF_BUDGET_LINES,
+        over_budget: total_added.saturating_add(total_removed) > diff_budget_lines,
+        budget_lines: diff_budget_lines,
+        pre_existing_dirty_files,
+        head_moved: git_stats.head_moved,
     };
 
     let verifications: Vec<VerificationEntry> = raw_verifications
@@ -372,6 +644,7 @@ pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeRece
         &files_touched,
         &verifications,
         git_stats.diff_hash.as_deref(),
+        git_stats.committed_hash.as_deref(),
     );
 
     let primary_model = models_used.first().map(String::as_str).unwrap_or("unknown");
@@ -395,6 +668,70 @@ pub fn build_receipt(records: &[Record], git_stats: &GitDiffStats) -> ChangeRece
         digest_sha256,
         attribution_trailer,
     }
+}
+
+/// A file operation waiting for its call's result.
+struct PendingFileOp {
+    path: String,
+    op: &'static str,
+    seq: usize,
+    /// An edit-class call (moves the "last edit" marker).
+    edit: bool,
+}
+
+/// `(added, removed)` of one path: the working tree against `HEAD` plus
+/// the commits since the session started; a file created while the
+/// session ran is counted off disk (text, under the size cap).
+fn line_counts(
+    path: &str,
+    cwd: &str,
+    untracked: bool,
+    git_stats: &GitDiffStats,
+) -> (Option<usize>, Option<usize>) {
+    let working = git_stats.numstat.get(path).copied();
+    let committed = git_stats.committed.get(path).copied();
+    let sum = |pick: fn((usize, usize)) -> usize| match (working, committed) {
+        (None, None) => None,
+        (a, b) => Some(a.map(pick).unwrap_or(0) + b.map(pick).unwrap_or(0)),
+    };
+    let added = sum(|(a, _)| a).or_else(|| untracked.then(|| untracked_lines(cwd, path)));
+    (added, sum(|(_, r)| r))
+}
+
+/// Lines of an untracked text file on disk; 0 for anything missing,
+/// binary, or over the size cap.
+fn untracked_lines(cwd: &str, path: &str) -> usize {
+    let Ok(bytes) = std::fs::read(Path::new(cwd).join(path)) else {
+        return 0;
+    };
+    if bytes.len() as u64 > MAX_UNTRACKED_COUNT_BYTES || bytes.contains(&0) {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines().count()
+}
+
+/// Whether two git paths name the same file across the two spellings
+/// `git status --porcelain` and `git diff --numstat` use (renames:
+/// `old -> new` and `old => new`): the name a path ENDS with is its
+/// current one.
+fn same_path(a: &str, b: &str) -> bool {
+    a == b || current_name(a) == current_name(b)
+}
+
+/// The post-rename name of a git path (`a => b`, `a -> b`), trimmed of
+/// the quotes and braces git adds around names with spaces.
+fn current_name(path: &str) -> &str {
+    let renamed = path
+        .rsplit_once(" => ")
+        .or_else(|| path.rsplit_once(" -> "))
+        .map_or(path, |(_, new)| new);
+    renamed.trim_matches(['"', '{', '}', ' '])
+}
+
+fn is_modified(added_lines: Option<usize>, ops: &[String]) -> bool {
+    const EDIT_OPS: [&str; 6] = ["edit", "write", "delete", "rename", "git", "commit"];
+    added_lines.is_some() || ops.iter().any(|o| EDIT_OPS.contains(&o.as_str()))
 }
 
 /// Render a [`ChangeReceipt`] as concise, PR-ready Markdown.
@@ -424,9 +761,12 @@ pub fn format_markdown(receipt: &ChangeReceipt) -> String {
     ));
 
     let budget_warn = if receipt.diff_totals.over_budget {
-        " — **WARNING: over 400-line review budget**"
+        format!(
+            " — **WARNING: over the {}-line review budget**",
+            receipt.diff_totals.budget_lines
+        )
     } else {
-        ""
+        String::new()
     };
     out.push_str(&format!(
         "### Files Changed ({} files, +{} / -{}){budget_warn}\n",
@@ -451,6 +791,17 @@ pub fn format_markdown(receipt: &ChangeReceipt) -> String {
             out.push_str(&format!("- _... and {extra} more files_\n"));
         }
     }
+    if receipt.diff_totals.pre_existing_dirty_files > 0 {
+        out.push_str(&format!(
+            "- _{} file(s) already dirty before the session are left out_\n",
+            receipt.diff_totals.pre_existing_dirty_files
+        ));
+    }
+    if receipt.diff_totals.head_moved {
+        out.push_str(
+            "- _commits landed during the session: their lines are folded in under `commit`_\n",
+        );
+    }
     out.push('\n');
 
     out.push_str("### Verification\n");
@@ -468,13 +819,23 @@ pub fn format_markdown(receipt: &ChangeReceipt) -> String {
         out.push('\n');
     }
 
+    let aux = if receipt.usage.aux_calls > 0 {
+        format!(
+            " · ${:.4} aux over {}",
+            receipt.usage.aux_cost_usd, receipt.usage.aux_calls
+        )
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "**Stats:** {} turns · ${:.4} · {} in / {} out ({} cached) · {} errors/retries\n\n",
+        "**Stats:** {} turns · ${:.4}{} · {} in / {} out ({} cached, {} cache-written) · {} errors/retries\n\n",
         receipt.usage.turns,
         receipt.usage.cost_usd,
+        aux,
         receipt.usage.input_tokens,
         receipt.usage.output_tokens,
         receipt.usage.cache_read_tokens,
+        receipt.usage.cache_write_tokens,
         receipt.retries_and_errors,
     ));
 
@@ -496,10 +857,24 @@ fn normalize_intent(raw: &str) -> String {
     }
 }
 
+/// Hands that change the workspace: the file editors, the LSP
+/// refactors, and the hands that drive other writers (`code` scripts,
+/// delegated children, external agents).
 fn is_edit_tool(tool: &str) -> bool {
     matches!(
         tool,
-        "edit" | "write" | "patch" | "multi_edit" | "delete" | "apply_patch"
+        "edit"
+            | "write"
+            | "patch"
+            | "multi_edit"
+            | "delete"
+            | "apply_patch"
+            | "lsp_rename"
+            | "lsp_actions"
+            | "code"
+            | "delegate"
+            | "team"
+            | "external_agent"
     )
 }
 
@@ -507,6 +882,7 @@ fn normalize_op(tool: &str) -> &'static str {
     match tool {
         "write" => "write",
         "delete" => "delete",
+        "lsp_rename" => "rename",
         _ => "edit",
     }
 }
@@ -554,6 +930,215 @@ fn is_verification_command(cmd: &str) -> bool {
     PATTERNS.iter().any(|p| lower.contains(p))
 }
 
+/// Shell openers that only read: a command segment starting with one of
+/// these (and writing nothing — see [`segment_is_mutating`]) changes no
+/// file.
+const READ_ONLY_OPENERS: &[&str] = &[
+    "cat",
+    "ls",
+    "head",
+    "tail",
+    "wc",
+    "pwd",
+    "echo",
+    "printf",
+    "grep",
+    "rg",
+    "egrep",
+    "fgrep",
+    "ag",
+    "ack",
+    "which",
+    "whereis",
+    "type",
+    "file",
+    "stat",
+    "du",
+    "df",
+    "env",
+    "printenv",
+    "whoami",
+    "id",
+    "uname",
+    "date",
+    "true",
+    "false",
+    "diff",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "awk",
+    "jq",
+    "yq",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "sha256sum",
+    "shasum",
+    "md5sum",
+    "seq",
+    "sleep",
+    "tree",
+    "less",
+    "more",
+    "man",
+    "help",
+    "pytest",
+    "tsc",
+    "eslint",
+    "mypy",
+    "ruff",
+    "vitest",
+    "jest",
+    "go",
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "make",
+    "git",
+    "sed",
+    "find",
+    "test",
+    "[",
+    "command",
+    "hash",
+    "getent",
+    "nproc",
+    "uptime",
+];
+
+/// Whether a shell command may change the workspace. A heuristic over
+/// each `&&` / `||` / `;` / `|` / newline-separated segment: a segment
+/// only reads when its opener is a known reader or verification runner
+/// AND nothing in it writes — no output redirection, `tee`, `sed -i`,
+/// `find -delete`/`-exec`, and no git/cargo/npm subcommand outside the
+/// read-only set. Anything unknown counts as mutating: the receipt
+/// would rather order a verification as stale than call a build step
+/// fresh evidence.
+fn is_mutating_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    if has_write_redirect(&lower) {
+        return true;
+    }
+    cmd.split(['&', '|', ';', '\n'])
+        .filter(|segment| !segment.trim().is_empty())
+        .any(|segment| segment_is_mutating(segment.trim()))
+}
+
+/// An output redirection that writes a file (`> out`, `>> out`,
+/// `2> err`): fd duplication (`>&1`) and `/dev/null` sinks do not
+/// count, and neither does the `->` of an arrow inside an argument.
+fn has_write_redirect(lower: &str) -> bool {
+    let mut chars = lower.chars().peekable();
+    let mut prev = ' ';
+    while let Some(c) = chars.next() {
+        if c == '>' && prev != '-' {
+            match chars.peek() {
+                Some('>') => {
+                    chars.next();
+                }
+                Some('&') => {
+                    prev = '&';
+                    continue;
+                }
+                _ => {}
+            }
+            let target: String = chars.by_ref().take_while(|c| !c.is_whitespace()).collect();
+            if target != "/dev/null" {
+                return true;
+            }
+            prev = ' ';
+            continue;
+        }
+        prev = c;
+    }
+    false
+}
+
+/// Whether one command segment can change the workspace.
+fn segment_is_mutating(segment: &str) -> bool {
+    let lower = segment.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    // a flag named exactly (`-D`, `-i`, `--delete`), or a longer
+    // spelling of a multi-character one (`-execdir` under `-exec`).
+    // Two-character flags match exactly, so `--ignore-case` never
+    // reads as `sed -i`.
+    let flag = |needles: &[&str]| {
+        words.iter().any(|w| {
+            needles
+                .iter()
+                .any(|n| *w == *n || (n.len() > 2 && w.starts_with(*n)))
+        })
+    };
+    // the opener sits past any leading `VAR=value` assignments
+    let assignment = |w: &str| {
+        w.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    let start = words.iter().take_while(|w| assignment(w)).count();
+    let Some(first) = words.get(start) else {
+        return false;
+    };
+    let opener = first
+        .trim_start_matches(['(', '{'])
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    let sub = words.get(start + 1).copied().unwrap_or("");
+    let rest: &[&str] = words.get(start + 2..).unwrap_or(&[]);
+    if !READ_ONLY_OPENERS.contains(&opener) {
+        return true;
+    }
+    match opener {
+        "sed" => flag(&["-i", "--in-place"]),
+        "find" => flag(&["-delete", "-exec", "-ok", "-fprint"]),
+        "git" => {
+            !matches!(
+                sub,
+                "status"
+                    | "log"
+                    | "diff"
+                    | "show"
+                    | "rev-parse"
+                    | "ls-files"
+                    | "blame"
+                    | "describe"
+                    | "shortlog"
+                    | "cat-file"
+                    | "ls-tree"
+                    | "grep"
+                    | "remote"
+                    | "branch"
+                    | "tag"
+            ) || flag(&["-D", "-d", "-M", "-m", "--delete", "--move"])
+        }
+        "cargo" => {
+            !matches!(
+                sub,
+                "test" | "check" | "clippy" | "nextest" | "metadata" | "fmt"
+            ) || (sub == "fmt" && !rest.contains(&"--check"))
+        }
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            !matches!(sub, "test" | "ls" | "list" | "run")
+                || (sub == "run" && !rest.iter().any(|w| matches!(*w, "test" | "lint" | "check")))
+        }
+        "make" => {
+            matches!(sub, "" | "all" | "build" | "install" | "clean") || rest.contains(&"clean")
+        }
+        "go" => !matches!(sub, "test" | "vet" | "version" | "env" | "list"),
+        "python" | "python3" => {
+            !(rest.first() == Some(&"-m")
+                && matches!(rest.get(1), Some(&("pytest" | "mypy" | "ruff"))))
+        }
+        _ => false,
+    }
+}
+
 #[derive(Serialize)]
 struct CanonicalDigestPayload<'a> {
     schema: &'static str,
@@ -562,6 +1147,9 @@ struct CanonicalDigestPayload<'a> {
     files_touched: &'a [FileChangeSummary],
     verifications: &'a [VerificationEntry],
     git_diff_hash: Option<&'a str>,
+    /// Hash of the commits that landed since the session started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    git_committed_hash: Option<&'a str>,
 }
 
 fn compute_digest(
@@ -570,6 +1158,7 @@ fn compute_digest(
     files_touched: &[FileChangeSummary],
     verifications: &[VerificationEntry],
     git_diff_hash: Option<&str>,
+    git_committed_hash: Option<&str>,
 ) -> String {
     let payload = CanonicalDigestPayload {
         schema: RECEIPT_SCHEMA,
@@ -578,6 +1167,7 @@ fn compute_digest(
         files_touched,
         verifications,
         git_diff_hash,
+        git_committed_hash,
     };
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     sha256_hex(&bytes)
@@ -587,11 +1177,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(digest.len() * 2);
     for b in digest {
-        hex.push_str(&format!("{b:02x}"));
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
     }
     hex
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,12 +1323,20 @@ mod tests {
 
     #[test]
     fn freshness_tracks_edits_after_last_verification() {
-        let fresh = build_receipt(&sample_records(false), &GitDiffStats::default());
+        let fresh = build_receipt(
+            &sample_records(false),
+            &GitDiffStats::default(),
+            DIFF_BUDGET_LINES,
+        );
         assert_eq!(fresh.verifications.len(), 2);
         assert!(fresh.verifications.iter().all(|v| v.passed));
         assert!(fresh.verifications.iter().all(|v| v.fresh_after_last_edit));
 
-        let stale = build_receipt(&sample_records(true), &GitDiffStats::default());
+        let stale = build_receipt(
+            &sample_records(true),
+            &GitDiffStats::default(),
+            DIFF_BUDGET_LINES,
+        );
         assert_eq!(stale.verifications.len(), 2);
         assert!(stale.verifications.iter().all(|v| !v.fresh_after_last_edit));
     }
@@ -746,8 +1344,8 @@ mod tests {
     #[test]
     fn digest_is_deterministic_and_sensitive_to_changes() {
         let records = sample_records(false);
-        let r1 = build_receipt(&records, &GitDiffStats::default());
-        let r2 = build_receipt(&records, &GitDiffStats::default());
+        let r1 = build_receipt(&records, &GitDiffStats::default(), DIFF_BUDGET_LINES);
+        let r2 = build_receipt(&records, &GitDiffStats::default(), DIFF_BUDGET_LINES);
         assert_eq!(r1.digest_sha256, r2.digest_sha256);
         assert_eq!(r1.digest_sha256.len(), 64);
 
@@ -756,13 +1354,17 @@ mod tests {
             .numstat
             .insert("src/receipt.rs".to_string(), (120, 0));
         git_stats.diff_hash = Some("abc123".to_string());
-        let r3 = build_receipt(&records, &git_stats);
+        let r3 = build_receipt(&records, &git_stats, DIFF_BUDGET_LINES);
         assert_ne!(r1.digest_sha256, r3.digest_sha256);
     }
 
     #[test]
     fn markdown_is_concise_and_json_has_expected_schema() -> Result<(), serde_json::Error> {
-        let receipt = build_receipt(&sample_records(false), &GitDiffStats::default());
+        let receipt = build_receipt(
+            &sample_records(false),
+            &GitDiffStats::default(),
+            DIFF_BUDGET_LINES,
+        );
         let md = format_markdown(&receipt);
         assert!(
             md.lines().count() <= 35,
@@ -794,6 +1396,7 @@ mod tests {
                 serde_json::json!({"command": "make test", "passed": true}),
             )],
             &GitDiffStats::default(),
+            DIFF_BUDGET_LINES,
         );
         assert!(legacy_passed.verifications[0].passed);
         assert_eq!(legacy_passed.retries_and_errors, 0);
@@ -803,6 +1406,7 @@ mod tests {
                 serde_json::json!({"command": "make test", "exit_code": 0}),
             )],
             &GitDiffStats::default(),
+            DIFF_BUDGET_LINES,
         );
         assert!(legacy_exit_ok.verifications[0].passed);
 
@@ -811,6 +1415,7 @@ mod tests {
                 serde_json::json!({"command": "make test", "exit_code": 2}),
             )],
             &GitDiffStats::default(),
+            DIFF_BUDGET_LINES,
         );
         assert!(!legacy_exit_fail.verifications[0].passed);
         assert_eq!(legacy_exit_fail.retries_and_errors, 1);
@@ -819,6 +1424,7 @@ mod tests {
         let unknown = build_receipt(
             &[custom(serde_json::json!({"command": "make test"}))],
             &GitDiffStats::default(),
+            DIFF_BUDGET_LINES,
         );
         assert!(!unknown.verifications[0].passed);
         assert_eq!(unknown.retries_and_errors, 1);
@@ -852,7 +1458,7 @@ mod tests {
         };
         assert_eq!(ns, "x.ka.verify_run");
 
-        let passing = build_receipt(&[pass_record], &GitDiffStats::default());
+        let passing = build_receipt(&[pass_record], &GitDiffStats::default(), DIFF_BUDGET_LINES);
         assert_eq!(passing.verifications.len(), 1);
         let entry = &passing.verifications[0];
         assert_eq!(entry.command, "cargo test -p ka-harness");
@@ -861,7 +1467,7 @@ mod tests {
         assert!(entry.fresh_after_last_edit);
         assert_eq!(passing.retries_and_errors, 0);
 
-        let failing = build_receipt(&[fail_record], &GitDiffStats::default());
+        let failing = build_receipt(&[fail_record], &GitDiffStats::default(), DIFF_BUDGET_LINES);
         assert_eq!(failing.verifications.len(), 1);
         assert!(
             !failing.verifications[0].passed,

@@ -431,7 +431,7 @@ enum CliCommand {
         turns: u32,
     },
     /// Export a strand as markdown, HTML, JSONL, or a foreign session format
-    /// (claude | codex | pi)
+    /// (claude | codex | pi | opencode)
     Export {
         /// Output path (default: stdout)
         #[arg(short, long)]
@@ -439,7 +439,7 @@ enum CliCommand {
         /// Session to export (id prefix; default: newest for this cwd)
         #[arg(long, value_name = "ID")]
         session: Option<String>,
-        /// Output format: markdown | html | jsonl | claude | codex | pi
+        /// Output format: markdown | html | jsonl | claude | codex | pi | opencode
         #[arg(long, value_name = "FMT")]
         format: Option<String>,
         /// Render a self-contained HTML page instead of markdown
@@ -913,6 +913,11 @@ mod session_import;
 mod skills;
 mod update;
 mod worktree;
+
+/// Test-only loopback model endpoint (drives real tool calls and
+/// permission asks through the engine in unit tests).
+#[cfg(test)]
+mod fake_model;
 
 /// One startup flag that shapes a session but is never written to the
 /// strand (only in-session changes are). The `/update` re-exec and the
@@ -2216,7 +2221,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             )
             .await
         }
-        Some(CliCommand::Acp { configs }) => acp::run(&configs).await,
+        Some(CliCommand::Acp { configs }) => {
+            acp::run(&configs, &cli.dialects, !cli.no_discovery).await
+        }
         #[cfg(feature = "index")]
         Some(CliCommand::Index) => {
             let db = ka_index::open_db(&ka_index::default_db_path())?;
@@ -2249,8 +2256,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             addr,
             token,
             configs,
-        }) => serve::run(&addr, token, &configs).await,
-        Some(CliCommand::Doctor { net, json, decay }) => doctor::run(net, json, decay).await,
+        }) => serve::run(&addr, token, &configs, &cli.dialects, !cli.no_discovery).await,
+        Some(CliCommand::Doctor { net, json, decay }) => {
+            doctor::run(net, json, decay, &cli.dialects, !cli.no_discovery).await
+        }
         Some(CliCommand::Update { channel, check }) => {
             let trust = trust_for_cwd(false);
             let cfg = load_config(
@@ -2902,7 +2911,7 @@ async fn run_headless(
     if opts.rpc {
         // the stdin side of the protocol IS the prompt channel: reading
         // a prompt here would swallow the host's command lines
-        return rpc_loop(handle, otel).await;
+        return rpc_loop(handle, otel, cfg_model.unwrap_or_default()).await;
     }
     let prompt = match prompt {
         Some(p) => p,
@@ -2982,9 +2991,11 @@ async fn run_headless(
             }
             _ => {}
         }
+        // every line `headless_sink` hands back is a complete NDJSON
+        // line (trailing newline included): `write!`, never `writeln!`
         for line in headless_sink(&print, &event, &mut sj, &mut final_text)? {
             use std::io::Write;
-            writeln!(stdout, "{line}").map_err(|e| format!("stdout: {e}"))?;
+            write!(stdout, "{line}").map_err(|e| format!("stdout: {e}"))?;
         }
         // text mode has no event stream: surface hard errors on stderr
         if print == "text" {
@@ -3100,10 +3111,14 @@ fn apply_run_opts(cfg: &mut Config, opts: &RunOpts) {
         cfg.max_steps = Some(turns);
     }
     if opts.ignore_rules {
-        // `--ignore-rules`: [[rules]] tables and the rule-file
-        // conventions both out (the conventions gate is set in main
-        // before the runtime spawns); hardstops are untouched
+        // `--ignore-rules`: [[rules]] tables, the active permission
+        // profile, and the rule-file conventions all out (the
+        // conventions gate is set in main before the runtime spawns);
+        // hardstops are untouched. The profile deactivates without
+        // being forgotten: its rules ride `effective_rules()` ahead of
+        // `[[rules]]` and would silently stay in force otherwise.
         cfg.rules.clear();
+        cfg.permissions.profile = None;
     }
     if opts.prewalk {
         cfg.context.prewalk = Some(true);
@@ -3303,18 +3318,17 @@ async fn run_queue(
 /// `{"Answer":{"question":"…","choice":0}}`, `{"Abort":null}`); stdout
 /// carries the Event stream (one JSON object per line). Asks are NOT
 /// auto-denied in this mode — the host decides. Ends when stdin closes
-/// and the engine settles.
+/// and the engine settles: a close while no turn is running ends the
+/// run at once (an idle engine never speaks again — waiting on it was
+/// a hang), and a close while a turn is parked on an ask aborts the
+/// turn (the host that would have answered is gone).
 async fn rpc_loop(
     handle: ka_engine::EngineHandle,
-    mut otel: Option<otel::OtelExporter>,
+    otel: Option<otel::OtelExporter>,
+    model: String,
 ) -> Result<ExitCode, String> {
-    use tokio::io::AsyncWriteExt;
     use tokio::sync::mpsc;
-    let ka_engine::EngineHandle {
-        commands,
-        mut events,
-    } = handle;
-    let (lines_tx, mut lines_rx) = mpsc::channel::<String>(64);
+    let (lines_tx, lines_rx) = mpsc::channel::<String>(64);
     tokio::task::spawn_blocking(move || {
         use std::io::BufRead;
         let stdin = std::io::stdin();
@@ -3329,10 +3343,43 @@ async fn rpc_loop(
             }
         }
     });
-    let mut stdout = tokio::io::stdout();
+    rpc_pump(handle, otel, lines_rx, tokio::io::stdout(), model).await
+}
+
+/// The `--rpc` protocol loop over a command stream and an event sink
+/// (stdio in production, in-memory duplexes in tests).
+async fn rpc_pump<W>(
+    handle: ka_engine::EngineHandle,
+    mut otel: Option<otel::OtelExporter>,
+    mut lines_rx: tokio::sync::mpsc::Receiver<String>,
+    mut out: W,
+    model: String,
+) -> Result<ExitCode, String>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let ka_engine::EngineHandle {
+        commands,
+        mut events,
+    } = handle;
+    // the run shows up on `ka board` like any other live session
+    let run_cwd = std::env::current_dir().unwrap_or_default();
+    let mut presence = board::PresenceTracker::start(
+        format!("pid-{}", std::process::id()),
+        &run_cwd,
+        String::from("rpc"),
+        model,
+        None,
+    );
     let mut final_stop: Option<Stop> = None;
     let mut idle_seen = false;
     let mut stdin_open = true;
+    // a prompt is in flight (accepted, not yet settled): stdin EOF
+    // waits for its Idle; without one, EOF ends the run at once
+    let mut turn_active = false;
+    let mut prompts_sent = 0usize;
+    let mut ask_pending = false;
     loop {
         tokio::select! {
             line = lines_rx.recv(), if stdin_open => {
@@ -3348,6 +3395,8 @@ async fn rpc_loop(
                                     if let Some(exporter) = &mut otel {
                                         exporter.record_prompt(text);
                                     }
+                                    turn_active = true;
+                                    prompts_sent += 1;
                                 }
                                 if commands.send(c).await.is_err() {
                                     break;
@@ -3356,7 +3405,17 @@ async fn rpc_loop(
                             Err(e) => eprintln!("ka rpc: bad command line: {e}"),
                         }
                     }
-                    None => stdin_open = false,
+                    None => {
+                        stdin_open = false;
+                        if !turn_active {
+                            break;
+                        }
+                        // nobody is left to answer an ask: end the turn
+                        // (it settles as aborted) instead of parking
+                        if ask_pending {
+                            let _ = commands.send(Command::Abort).await;
+                        }
+                    }
                 }
             }
             event = events.recv() => {
@@ -3364,28 +3423,41 @@ async fn rpc_loop(
                 if let Some(exporter) = &mut otel {
                     exporter.on_event(&event);
                 }
-                if let Event::TurnFinished { stop, .. } = &event {
-                    final_stop = Some(*stop);
-                }
-                if let Event::Idle = &event {
-                    idle_seen = true;
+                presence.on_event(&event);
+                match &event {
+                    Event::TurnStarted { .. } => turn_active = true,
+                    Event::Ask { .. } => ask_pending = true,
+                    Event::TurnFinished { stop, .. } => {
+                        final_stop = Some(*stop);
+                        ask_pending = false;
+                    }
+                    Event::Idle => {
+                        idle_seen = true;
+                        turn_active = false;
+                        ask_pending = false;
+                    }
+                    _ => {}
                 }
                 let line = to_line(&event).map_err(|e| format!("serialize event: {e}"))?;
-                stdout
-                    .write_all(line.as_bytes())
+                out.write_all(line.as_bytes())
                     .await
                     .map_err(|e| format!("stdout: {e}"))?;
-                stdout.flush().await.map_err(|e| format!("stdout: {e}"))?;
-                if let Event::Idle = &event {
-                    if !stdin_open {
-                        break;
-                    }
+                out.flush().await.map_err(|e| format!("stdout: {e}"))?;
+                if let Event::Idle = &event
+                    && !stdin_open
+                {
+                    break;
                 }
             }
         }
     }
     if let Some(exporter) = &mut otel {
         exporter.finish().await;
+    }
+    drop(presence);
+    // stdin closed before any prompt: nothing ran, nothing to report
+    if prompts_sent == 0 && final_stop.is_none() {
+        return Ok(ExitCode::SUCCESS);
     }
     exit_code_for(final_stop, idle_seen, idle_seen)
 }
@@ -3415,7 +3487,8 @@ fn exit_code_for(
 /// every chunk lands twice); `ndjson` emits the raw ka event as one
 /// NDJSON line, `stream-json` maps onto the Claude-Code shape, and
 /// `text` (default) emits nothing — the caller prints the collected
-/// final answer after the loop.
+/// final answer after the loop. Every returned line is COMPLETE
+/// (trailing newline included): callers `write!` them as they are.
 fn headless_sink(
     print: &str,
     event: &Event,
@@ -3429,7 +3502,14 @@ fn headless_sink(
         final_text.push_str(t);
     }
     match print {
-        "stream-json" => Ok(sj.map_event(event)),
+        "stream-json" => Ok(sj
+            .map_event(event)
+            .into_iter()
+            .map(|mut line| {
+                line.push('\n');
+                line
+            })
+            .collect()),
         "ndjson" => to_line(event)
             .map(|l| vec![l])
             .map_err(|e| format!("serialize event: {e}")),
@@ -3442,22 +3522,31 @@ fn headless_sink(
 ///
 /// - `{"type":"system","subtype":"init","model":...,"session":...}`
 /// - assistant text: `{"type":"assistant","message":{"role":"assistant",
-///   "content":[{"type":"text","text":...}]}}`
-/// - tool round-trips: an assistant `tool_use` block per CallStarted and
-///   a user `tool_result` per CallOutput
+///   "content":[{"type":"text","text":...}]}}`; reasoning deltas flush
+///   the same way as a `{"type":"thinking","thinking":...}` block
+/// - tool round-trips: an assistant `tool_use` block per CallStarted
+///   (its `input` carries the call's argument summary) and a user
+///   `tool_result` per CallOutput
 /// - terminal: `{"type":"result","subtype":"success|error|aborted",
-///   "is_error":...,"total_cost_usd":...}`
+///   "is_error":...,"total_cost_usd":...,"usage":{...}}`; an error
+///   turn's `result` names the engine error that ended it
 ///
-/// Text deltas accumulate; a buffered assistant message flushes when a
-/// tool call starts or the turn finishes. Event kinds without a mapping
-/// (inventory, meters, notes) are dropped.
+/// Text and reasoning deltas accumulate; a buffered assistant message
+/// flushes when a tool call starts or the turn finishes. Event kinds
+/// without a mapping (inventory, meters, notes) are dropped.
 #[derive(Default)]
 struct StreamJsonPrinter {
     session: Option<String>,
     model: Option<String>,
     text: String,
+    /// Reasoning deltas buffer on their own and flush as a thinking
+    /// block ahead of the text that followed them.
+    thought: String,
     finished: bool,
     total_cost: f64,
+    usage: ka_protocol::Usage,
+    /// The engine error that ended the turn, for the result record.
+    last_error: Option<String>,
 }
 
 impl StreamJsonPrinter {
@@ -3491,6 +3580,31 @@ impl StreamJsonPrinter {
         }))
     }
 
+    fn flush_thought(&mut self) -> Option<String> {
+        if self.thought.is_empty() {
+            return None;
+        }
+        let thought = std::mem::take(&mut self.thought);
+        self.emit(serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "thinking", "thinking": thought}]
+            }
+        }))
+    }
+
+    /// Flush whatever streamed so far, reasoning before text (the order
+    /// the model produced it).
+    fn flush_streamed(&mut self, out: &mut Vec<String>) {
+        if let Some(line) = self.flush_thought() {
+            out.push(line);
+        }
+        if let Some(line) = self.flush_text() {
+            out.push(line);
+        }
+    }
+
     fn map_event(&mut self, event: &Event) -> Vec<String> {
         if self.finished {
             return Vec::new();
@@ -3513,11 +3627,18 @@ impl StreamJsonPrinter {
                 self.text.push_str(t);
                 Vec::new()
             }
-            Event::CallStarted { tool, id, .. } => {
+            Event::Delta {
+                kind: ka_protocol::DeltaKind::Thought(t),
+            } => {
+                self.thought.push_str(t);
+                Vec::new()
+            }
+            Event::Delta {
+                kind: ka_protocol::DeltaKind::Call { .. },
+            } => Vec::new(),
+            Event::CallStarted { tool, id, detail } => {
                 let mut out = Vec::new();
-                if let Some(line) = self.flush_text() {
-                    out.push(line);
-                }
+                self.flush_streamed(&mut out);
                 if let Some(line) = self.emit(serde_json::json!({
                     "type": "assistant",
                     "message": {
@@ -3526,7 +3647,7 @@ impl StreamJsonPrinter {
                             "type": "tool_use",
                             "id": id,
                             "name": tool,
-                            "input": {}
+                            "input": tool_input(detail)
                         }]
                     }
                 })) {
@@ -3561,12 +3682,19 @@ impl StreamJsonPrinter {
                 self.model = Some(selector.clone());
                 Vec::new()
             }
+            Event::Error { message, .. } => {
+                // the result record names the error that ended the turn
+                self.last_error = Some(message.clone());
+                Vec::new()
+            }
             Event::TurnFinished { usage, .. } => {
                 self.total_cost += usage.cost;
+                self.usage.input += usage.input;
+                self.usage.output += usage.output;
+                self.usage.cache_read += usage.cache_read;
+                self.usage.cache_write += usage.cache_write;
                 let mut out = Vec::new();
-                if let Some(line) = self.flush_text() {
-                    out.push(line);
-                }
+                self.flush_streamed(&mut out);
                 out
             }
             _ => Vec::new(),
@@ -3576,26 +3704,50 @@ impl StreamJsonPrinter {
     fn finish(&mut self, final_stop: Option<Stop>) -> Vec<String> {
         self.finished = true;
         let mut out = Vec::new();
-        if let Some(line) = self.flush_text() {
-            out.push(line);
-        }
+        self.flush_streamed(&mut out);
         let (subtype, is_error) = match final_stop {
             Some(Stop::Aborted) => ("aborted", true),
             Some(Stop::Error) | None => ("error", true),
             _ => ("success", false),
         };
         let total_cost = self.total_cost;
-        out.push(
-            serde_json::json!({
-                "type": "result",
-                "subtype": subtype,
-                "is_error": is_error,
-                "total_cost_usd": total_cost,
-            })
-            .to_string(),
-        );
+        let usage = &self.usage;
+        let mut result = serde_json::json!({
+            "type": "result",
+            "subtype": subtype,
+            "is_error": is_error,
+            "total_cost_usd": total_cost,
+            "usage": {
+                "input_tokens": usage.input,
+                "output_tokens": usage.output,
+                "cache_read_input_tokens": usage.cache_read,
+                "cache_creation_input_tokens": usage.cache_write,
+            },
+        });
+        if is_error {
+            result["result"] = serde_json::json!(
+                self.last_error
+                    .clone()
+                    .unwrap_or_else(|| "turn failed".to_string())
+            );
+        }
+        out.push(result.to_string());
         out
     }
+}
+
+/// The `input` of a stream-json `tool_use` block: the call's argument
+/// summary (`CallStarted.detail`) as an object — verbatim when the
+/// summary already is a JSON object, else under `"detail"`.
+fn tool_input(detail: &str) -> serde_json::Value {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() {
+        return serde_json::json!({});
+    }
+    serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({ "detail": trimmed }))
 }
 
 /// Restart into the freshly installed binary after an in-TUI update:
@@ -4119,7 +4271,9 @@ fn resolve_session(cwd: &std::path::Path, id: &str) -> Result<ka_engine::StrandC
 }
 
 /// `ka gc`: reclaim spills/snapshots/empty dirs older than the age
-/// threshold via the strand store's gc API; strands are only reported.
+/// threshold via the strand store's gc API, plus `ka board`'s dead live
+/// markers, the rotated hit-counter log, and aged `mcp-cache/` files;
+/// strands are only reported.
 fn run_gc(dry_run: bool, max_age_days: u64) -> Result<ExitCode, String> {
     let root = ka_strand::data_dir();
     let spills_roots = [root.join("spills"), ka_engine::hands::spills_root()];
@@ -4131,12 +4285,15 @@ fn run_gc(dry_run: bool, max_age_days: u64) -> Result<ExitCode, String> {
         "reclaimed"
     };
     println!(
-        "gc ({}) [{}]: {} spill file(s), {} snapshot dir(s), {} empty dir(s) {}",
+        "gc ({}) [{}]: {} spill file(s), {} snapshot dir(s), {} empty dir(s), {} live marker(s), {} rotated metrics log(s), {} mcp-cache file(s) {}",
         if dry_run { "dry-run" } else { "apply" },
         root.display(),
         report.spills_removed,
         report.snapshots_removed,
         report.empty_dirs_removed,
+        report.live_markers_removed,
+        report.metrics_rotated_removed,
+        report.mcp_cache_removed,
         verb
     );
     if report.strand_bytes_reported > 0 {
@@ -5286,8 +5443,23 @@ fn run_receipt(
             _ => None,
         })
         .unwrap_or(cwd);
-    let git_stats = receipt::collect_git_diff_stats(&diff_cwd);
-    let change_receipt = receipt::build_receipt(&records, &git_stats);
+    let since_ts = records.iter().find_map(|r| match r {
+        ka_strand::Record::Header { ts, .. } if !ts.is_empty() => Some(ts.as_str()),
+        _ => None,
+    });
+    let cfg = load_config(
+        &[],
+        None,
+        None,
+        Some(diff_cwd.clone()),
+        &FeatureFlags::default(),
+        false,
+        None,
+    )
+    .ok();
+    let budget = receipt::diff_budget_for(cfg.as_ref(), &diff_cwd);
+    let git_stats = receipt::collect_git_diff_stats_since(&diff_cwd, since_ts);
+    let change_receipt = receipt::build_receipt(&records, &git_stats, budget);
     let rendered = match format {
         "json" => serde_json::to_string_pretty(&change_receipt)
             .map_err(|e| format!("serialize receipt: {e}"))?,
@@ -5591,6 +5763,121 @@ mod print_tests {
                 kind: ka_protocol::DeltaKind::Text(_)
             }
         ));
+        // exactly one terminating newline: `to_line()` already carries
+        // it, and the old `writeln!` at the call site doubled it
+        assert!(line.ends_with('\n') && !line.ends_with("\n\n"), "{line:?}");
+    }
+
+    /// Both machine modes hand back complete NDJSON lines — the caller
+    /// writes them verbatim.
+    #[test]
+    fn sink_lines_are_complete_ndjson_lines() {
+        for print in ["ndjson", "stream-json"] {
+            let mut sj = StreamJsonPrinter::default();
+            let mut final_text = String::new();
+            let events = [
+                Event::SessionInfo { id: "s9".into() },
+                Event::Delta {
+                    kind: ka_protocol::DeltaKind::Text("hi".into()),
+                },
+                Event::TurnFinished {
+                    stop: Stop::Done,
+                    usage: ka_protocol::Usage::default(),
+                },
+            ];
+            let mut count = 0;
+            for event in &events {
+                for line in headless_sink(print, event, &mut sj, &mut final_text).unwrap() {
+                    assert!(line.ends_with('\n'), "{print}: {line:?}");
+                    assert!(!line.ends_with("\n\n"), "{print}: doubled newline");
+                    assert!(line.starts_with('{'), "{print}: {line:?}");
+                    count += 1;
+                }
+            }
+            let expected = if print == "ndjson" { 3 } else { 2 };
+            assert_eq!(count, expected, "{print}: expected line count");
+        }
+    }
+
+    /// Reasoning, the tool-call argument summary, the engine error, and
+    /// the token counts all reach the stream-json surface.
+    #[test]
+    fn stream_json_emits_thinking_tool_detail_error_text_and_usage() {
+        let mut sj = StreamJsonPrinter::default();
+        assert!(
+            sj.map_event(&Event::Delta {
+                kind: ka_protocol::DeltaKind::Thought("consider".into()),
+            })
+            .is_empty()
+        );
+        sj.map_event(&Event::Delta {
+            kind: ka_protocol::DeltaKind::Text("answer".into()),
+        });
+        let lines = sj.map_event(&Event::CallStarted {
+            tool: "bash".into(),
+            id: "c1".into(),
+            detail: "cargo test -p ka".into(),
+        });
+        assert_eq!(
+            lines.len(),
+            3,
+            "thinking, text, then the tool call: {lines:?}"
+        );
+        let thinking: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(thinking["message"]["content"][0]["type"], "thinking");
+        assert_eq!(thinking["message"]["content"][0]["thinking"], "consider");
+        let tool_use: serde_json::Value = serde_json::from_str(&lines[2]).unwrap();
+        assert_eq!(
+            tool_use["message"]["content"][0]["input"],
+            serde_json::json!({ "detail": "cargo test -p ka" })
+        );
+        // a summary that already is a JSON object rides verbatim
+        let lines = sj.map_event(&Event::CallStarted {
+            tool: "read".into(),
+            id: "c2".into(),
+            detail: r#"{"path":"src/x.rs"}"#.into(),
+        });
+        let tool_use: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(
+            tool_use["message"]["content"][0]["input"]["path"],
+            "src/x.rs"
+        );
+
+        // the error that ends the turn names itself in the result record
+        sj.map_event(&Event::Error {
+            class: ka_protocol::ErrorClass::Network,
+            retryable: false,
+            message: "provider unreachable".into(),
+        });
+        sj.map_event(&Event::TurnFinished {
+            stop: Stop::Error,
+            usage: ka_protocol::Usage {
+                input: 100,
+                output: 20,
+                cache_read: 300,
+                cache_write: 50,
+                cost: 0.01,
+            },
+        });
+        let lines = sj.finish(Some(Stop::Error));
+        let result: serde_json::Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+        assert_eq!(result["subtype"], "error", "{result}");
+        assert_eq!(result["result"], "provider unreachable", "{result}");
+        assert_eq!(result["usage"]["input_tokens"], 100, "{result}");
+        assert_eq!(result["usage"]["output_tokens"], 20, "{result}");
+        assert_eq!(result["usage"]["cache_read_input_tokens"], 300, "{result}");
+        assert_eq!(
+            result["usage"]["cache_creation_input_tokens"], 50,
+            "{result}"
+        );
+        assert_eq!(result["total_cost_usd"], 0.01, "{result}");
+
+        // a clean turn carries no result text and zeroed counters
+        let mut sj = StreamJsonPrinter::default();
+        let lines = sj.finish(Some(Stop::Done));
+        let result: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert!(result.get("result").is_none(), "{result}");
+        assert_eq!(result["usage"]["input_tokens"], 0, "{result}");
     }
 }
 
@@ -5943,7 +6230,7 @@ mod completions_tests {
 
 #[cfg(test)]
 mod audit_fix_tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
     fn temp_overlay(contents: &str) -> PathBuf {
@@ -6006,6 +6293,199 @@ mod audit_fix_tests {
         assert_eq!(deny_choice(&[ask(&["allow", "deny"])]), 1);
         // degenerate ask: fall back to the historical hardcoded 2
         assert_eq!(deny_choice(&[]), 2);
+    }
+
+    /// `--ignore-rules` must switch off the active permission profile
+    /// too: its rules evaluate ahead of `[[rules]]`, so clearing only
+    /// the rule table left the profile silently in force.
+    #[test]
+    fn ignore_rules_drops_the_active_permission_profile_too() {
+        let mut cfg = Config::parse_layer(
+            "[[rules]]\ntool = \"bash\"\npattern = \"rm -rf *\"\nverdict = \"deny\"\n\
+             \n[permissions]\nprofile = \"strict\"\n\n\
+             [[permissions.profiles.strict.rules]]\ntool = \"bash\"\npattern = \"git push*\"\nverdict = \"deny\"\n",
+            "test",
+        )
+        .unwrap();
+        assert_eq!(cfg.effective_rules().len(), 2);
+        apply_run_opts(
+            &mut cfg,
+            &RunOpts {
+                ignore_rules: true,
+                ..RunOpts::default()
+            },
+        );
+        assert!(cfg.rules.is_empty());
+        assert_eq!(cfg.permissions.profile, None, "the profile deactivates");
+        assert!(cfg.effective_rules().is_empty(), "no rule stays in force");
+        // the definition itself is kept: only the activation is dropped
+        assert!(cfg.permissions.profiles.contains_key("strict"));
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ka-rpc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    async fn read_all(rx: tokio::io::DuplexStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut rx = rx;
+        let mut buf = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx.read_to_end(&mut buf))
+            .await
+            .expect("the event sink closes when the pump ends")
+            .unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    /// `--rpc` with stdin closing while the engine is idle: the run ends
+    /// at once. The old loop disabled its stdin arm and kept waiting on
+    /// an engine that had nothing left to say — a permanent hang for
+    /// `echo -n '' | ka run --rpc`.
+    #[tokio::test]
+    async fn rpc_stdin_eof_while_idle_ends_the_run() {
+        let dir = temp_dir("eof-idle");
+        ka_strand::set_data_dir_override(Some(dir.join("data")));
+        let handle = ka_engine::spawn(Config::default());
+        let (lines_tx, lines_rx) = tokio::sync::mpsc::channel::<String>(4);
+        drop(lines_tx);
+        let (out_tx, out_rx) = tokio::io::duplex(64 * 1024);
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            rpc_pump(handle, None, lines_rx, out_tx, String::new()),
+        )
+        .await
+        .expect("stdin EOF on an idle engine must not hang")
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(
+            !read_all(out_rx).await.contains("turn_finished"),
+            "no prompt was sent, so no turn ran"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        ka_strand::set_data_dir_override(None);
+    }
+
+    /// `--rpc` with stdin closing mid-turn: the run waits for the turn
+    /// to settle, then ends with the turn's own exit code.
+    #[tokio::test]
+    async fn rpc_stdin_eof_during_a_turn_waits_for_the_turn_to_settle() {
+        let dir = temp_dir("eof-turn");
+        ka_strand::set_data_dir_override(Some(dir.join("data")));
+        let handle = ka_engine::spawn(Config::default());
+        let (lines_tx, lines_rx) = tokio::sync::mpsc::channel::<String>(4);
+        lines_tx
+            .send(
+                to_line(&Command::Prompt {
+                    allowed_tools: None,
+                    model: None,
+                    text: "hello".into(),
+                    schema: None,
+                    images: Vec::new(),
+                    skills: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        drop(lines_tx);
+        let (out_tx, out_rx) = tokio::io::duplex(64 * 1024);
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            rpc_pump(handle, None, lines_rx, out_tx, String::new()),
+        )
+        .await
+        .expect("the turn must settle after stdin EOF")
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let out = read_all(out_rx).await;
+        assert!(out.contains("\"type\":\"turn_finished\""), "{out}");
+        assert!(out.contains("\"type\":\"idle\""), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+        ka_strand::set_data_dir_override(None);
+    }
+
+    /// `--rpc` with stdin closing while the turn is parked on an ask:
+    /// nobody can answer any more, so the turn is aborted (exit 2)
+    /// instead of parking forever. The run is on `ka board` meanwhile.
+    #[tokio::test]
+    async fn rpc_stdin_eof_while_parked_on_an_ask_aborts_the_turn() {
+        use tokio::io::AsyncReadExt;
+        let dir = temp_dir("eof-ask");
+        ka_strand::set_data_dir_override(Some(dir.join("data")));
+        let fake = fake_model::bash_then_text("mkdir -p .rpc-ran-dir && echo rpc-ran").await;
+        let catalog =
+            ka_dialect::dialects::Catalog::merged_embedded_with_overlays([fake.overlay.as_str()])
+                .unwrap();
+        let cfg = Config {
+            model: Some("test/m".into()),
+            mode: Some(ka_protocol::Mode::Ask),
+            ..Config::default()
+        };
+        let handle = ka_engine::spawn_full(cfg, catalog, ka_engine::StrandChoice::New);
+        let (lines_tx, lines_rx) = tokio::sync::mpsc::channel::<String>(4);
+        lines_tx
+            .send(
+                to_line(&Command::Prompt {
+                    allowed_tools: None,
+                    model: None,
+                    text: "hello".into(),
+                    schema: None,
+                    images: Vec::new(),
+                    skills: Vec::new(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (out_tx, mut out_rx) = tokio::io::duplex(64 * 1024);
+        let pump = tokio::spawn(rpc_pump(handle, None, lines_rx, out_tx, "test/m".into()));
+        // the turn parks on the exec ask
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut byte = [0u8; 4096];
+        loop {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), out_rx.read(&mut byte))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(0);
+            seen.extend_from_slice(&byte[..n]);
+            if seen.windows(12).any(|w| w == b"\"type\":\"ask\"") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the exec ask must reach the host: {}",
+                String::from_utf8_lossy(&seen)
+            );
+        }
+        let live = board::collect_sessions(&ka_strand::presence::live_dir(), false).unwrap();
+        assert_eq!(live.len(), 1, "the run registers a live marker: {live:?}");
+        assert_eq!(live[0].pid, std::process::id());
+        assert_eq!(live[0].state, ka_strand::presence::LiveState::Blocked);
+
+        drop(lines_tx);
+        let _code = tokio::time::timeout(std::time::Duration::from_secs(20), pump)
+            .await
+            .expect("EOF on a parked ask must not hang")
+            .unwrap()
+            .unwrap();
+        let mut rest = Vec::new();
+        let _ = out_rx.read_to_end(&mut rest).await;
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&seen),
+            String::from_utf8_lossy(&rest)
+        );
+        assert!(
+            out.contains("\"excerpt\":\"aborted\""),
+            "the parked ask must abort cleanly: {out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        ka_strand::set_data_dir_override(None);
     }
 }
 

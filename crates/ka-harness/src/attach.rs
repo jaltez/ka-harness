@@ -23,7 +23,7 @@ pub async fn run(
             .ok()
             .filter(|t| !t.is_empty())
     });
-    let base = format!("http://{addr}");
+    let base = base_url(addr);
     let client = reqwest::Client::new();
     let mut req = client
         .get(format!("{base}/sessions"))
@@ -77,12 +77,46 @@ pub async fn run(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Resolve the session reference against the server's listing: an exact
-/// id first, then an id prefix, then a title substring; `None` picks the
-/// newest session (the server lists oldest-first by creation order).
+/// The server base URL for `--addr`: a full `http://` or `https://` URL
+/// passes through (trailing slashes dropped), anything else is a
+/// `host:port` that gets the `http://` scheme. `ka board` hands over the
+/// live marker's `serve_url` verbatim, and an https front end needs its
+/// own scheme.
+fn base_url(addr: &str) -> String {
+    let trimmed = addr.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+/// Resolve the session reference against the server's listing: the
+/// server session id or the strand id (exact, then a unique prefix),
+/// then a title substring; `None` picks the newest session (the server
+/// lists oldest-first by creation order). `ka board` passes the strand
+/// id its live marker carries.
 fn pick_session(needle: Option<&str>, rows: &[serde_json::Value]) -> Result<String, String> {
     fn id_of(v: &serde_json::Value) -> &str {
         v.get("id").and_then(|i| i.as_str()).unwrap_or("")
+    }
+    fn strand_of(v: &serde_json::Value) -> &str {
+        v.get("strand_id").and_then(|i| i.as_str()).unwrap_or("")
+    }
+    // one row's identifying strings: the server id always, the strand
+    // id when the server announced one
+    fn keys_of(v: &serde_json::Value) -> Vec<&str> {
+        let strand = strand_of(v);
+        let mut keys = vec![id_of(v)];
+        if !strand.is_empty() {
+            keys.push(strand);
+            if let Some((_, short)) = strand.rsplit_once('_')
+                && !short.is_empty()
+            {
+                keys.push(short);
+            }
+        }
+        keys
     }
     match needle {
         None => rows
@@ -92,11 +126,13 @@ fn pick_session(needle: Option<&str>, rows: &[serde_json::Value]) -> Result<Stri
         Some(n) => {
             // exact id wins even when it is also a prefix of others
             // (`ka attach s1` must work while `s10` exists)
-            if let Some(exact) = rows.iter().find(|r| id_of(r) == n) {
+            if let Some(exact) = rows.iter().find(|r| keys_of(r).contains(&n)) {
                 return Ok(id_of(exact).to_string());
             }
-            let id_matches: Vec<&serde_json::Value> =
-                rows.iter().filter(|r| id_of(r).starts_with(n)).collect();
+            let id_matches: Vec<&serde_json::Value> = rows
+                .iter()
+                .filter(|r| keys_of(r).iter().any(|k| k.starts_with(n)))
+                .collect();
             if id_matches.len() == 1 {
                 return Ok(id_of(id_matches[0]).to_string());
             }
@@ -288,6 +324,56 @@ mod tests {
             "1a1b2c3d4e5f60718293a4b5c6d7e8f9"
         );
         assert!(super::pick_session(Some("nope"), &rows).is_err());
+    }
+
+    #[test]
+    fn base_url_accepts_full_urls_and_bare_hostports() {
+        assert_eq!(super::base_url("127.0.0.1:8417"), "http://127.0.0.1:8417");
+        assert_eq!(
+            super::base_url(" 127.0.0.1:8417/ "),
+            "http://127.0.0.1:8417"
+        );
+        assert_eq!(
+            super::base_url("http://127.0.0.1:8417/"),
+            "http://127.0.0.1:8417"
+        );
+        assert_eq!(
+            super::base_url("https://ka.example.com/"),
+            "https://ka.example.com"
+        );
+        assert_eq!(
+            super::base_url("https://ka.example.com"),
+            "https://ka.example.com"
+        );
+    }
+
+    #[test]
+    fn session_picking_matches_the_strand_id_too() {
+        // `ka board` attaches by the strand id its live marker carries
+        let rows = vec![
+            json!({"id": "0a1b2c3d4e5f60718293a4b5c6d7e8f9", "strand_id": "20261216T101010Z_abc123", "title": "one"}),
+            json!({"id": "1a1b2c3d4e5f60718293a4b5c6d7e8f9", "strand_id": "", "title": "two"}),
+        ];
+        assert_eq!(
+            super::pick_session(Some("20261216T101010Z_abc123"), &rows).unwrap(),
+            "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+        );
+        assert_eq!(
+            super::pick_session(Some("abc123"), &rows).unwrap(),
+            "0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+        );
+        // an empty strand id never matches a prefix
+        assert!(super::pick_session(Some("2026"), &rows).is_ok());
+        // a prefix shared by one server id and another row's strand id is ambiguous
+        let clash = vec![
+            json!({"id": "0a1b", "strand_id": ""}),
+            json!({"id": "ffff", "strand_id": "0a1b9"}),
+        ];
+        assert!(
+            super::pick_session(Some("0a1b"), &clash).is_ok(),
+            "exact server id still wins"
+        );
+        assert!(super::pick_session(Some("0a"), &clash).is_err());
     }
 
     #[test]

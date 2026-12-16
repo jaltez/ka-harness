@@ -37,6 +37,9 @@ clap = { workspace = true }
 tokio = { workspace = true }
 parking_lot = { workspace = true }
 ka-sandbox = { workspace = true }
+# OS CSPRNG for `ka serve` session ids on every platform (the engine's
+# MCP OAuth PKCE already links it; no new crate in the binary graph).
+getrandom = { workspace = true }
 
 [lints]
 workspace = true

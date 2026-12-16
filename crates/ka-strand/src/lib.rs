@@ -1887,6 +1887,17 @@ pub struct GcReport {
     /// Total bytes of strand files older than the threshold. Reported
     /// only — `gc` never deletes strands; `ka session delete` does.
     pub strand_bytes_reported: u64,
+    /// Live-session markers removed (or counted): sessions whose
+    /// process is gone, unreadable markers, and the `.tmp` files of
+    /// interrupted marker writes.
+    pub live_markers_removed: u64,
+    /// Rotated hit-counter logs (`metrics.jsonl.1`) removed (or
+    /// counted) past the age threshold. The live `metrics.jsonl` is
+    /// never touched.
+    pub metrics_rotated_removed: u64,
+    /// Files removed (or counted) under `mcp-cache/` past the age
+    /// threshold, with the directories they emptied.
+    pub mcp_cache_removed: u64,
 }
 
 /// A strand's header-declared creation cwd (first line only, like
@@ -1942,9 +1953,14 @@ fn is_older(now: SystemTime, mtime: SystemTime, threshold: std::time::Duration) 
 /// `strands-archived/` mirror) hold the strand files. A snapshot
 /// directory is orphaned when neither strand tree has a strand left for
 /// its cwd — matched across the snapshot store's legacy cwd encoding
-/// ([`encode_cwd_snapshots`]) and the strand store's injective one. The
-/// scan is tolerant of entries vanishing mid-pass; deletion failures
-/// propagate.
+/// ([`encode_cwd_snapshots`]) and the strand store's injective one.
+/// `<data_root>/live/` holds `ka board`'s session markers (dead
+/// sessions, unreadable markers, and interrupted-write `.tmp` files go
+/// whatever their age), `<data_root>/metrics.jsonl.1` is the rotated
+/// hit-counter log (age-based; the live `metrics.jsonl` stays), and
+/// `<data_root>/mcp-cache/` is swept age-based, files first, then the
+/// directories they emptied. The scan is tolerant of entries vanishing
+/// mid-pass; deletion failures propagate.
 pub fn gc(
     data_root: &Path,
     spills_roots: &[PathBuf],
@@ -2068,7 +2084,89 @@ pub fn gc(
         }
     }
 
+    // (e) live markers: `ka board`'s `<data_root>/live/` — dead
+    // sessions, unreadable markers, and the `.tmp` files of interrupted
+    // marker writes (age-independent: the writer is gone).
+    let (_, swept) = crate::presence::sweep(&data_root.join("live"), dry_run)?;
+    report.live_markers_removed = (swept.markers_removed + swept.tmp_removed) as u64;
+
+    // (f) the rotated hit-counter log past the threshold: the live
+    // `metrics.jsonl` keeps every hit still inside `ka doctor`'s
+    // lookback, so the demoted generation is pure history by then.
+    let rotated = data_root.join("metrics.jsonl.1");
+    if std::fs::metadata(&rotated)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .is_some_and(|m| is_older(now, m, threshold))
+    {
+        report.metrics_rotated_removed = 1;
+        if !dry_run {
+            std::fs::remove_file(store_path(&rotated))?;
+        }
+    }
+
+    // (g) `mcp-cache/`: whatever a cache left there past the threshold
+    // goes, files first, then the directories they emptied.
+    sweep_aged_tree(
+        &data_root.join("mcp-cache"),
+        now,
+        threshold,
+        dry_run,
+        &mut report.mcp_cache_removed,
+    )?;
+
     Ok(report)
+}
+
+/// Remove (or count) every regular file under `dir` older than
+/// `threshold`, then every directory the sweep emptied. Tolerant of a
+/// missing directory and of entries vanishing mid-pass.
+fn sweep_aged_tree(
+    dir: &Path,
+    now: SystemTime,
+    threshold: std::time::Duration,
+    dry_run: bool,
+    removed: &mut u64,
+) -> std::io::Result<bool> {
+    let entries = match dir_entries(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let mut kept_any = false;
+    for entry in entries {
+        let path = store_path(&entry.path());
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            // a subdirectory survives while anything inside it does
+            match sweep_aged_tree(&path, now, threshold, dry_run, removed) {
+                Ok(false) if !dry_run => {
+                    let _ = std::fs::remove_dir(&path);
+                }
+                Ok(false) => {}
+                Ok(true) => kept_any = true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            continue;
+        }
+        if meta
+            .modified()
+            .ok()
+            .is_some_and(|m| is_older(now, m, threshold))
+        {
+            *removed += 1;
+            if !dry_run {
+                std::fs::remove_file(&path)?;
+            }
+        } else {
+            kept_any = true;
+        }
+    }
+    // whether anything (a kept file, or a kept subdirectory) remains
+    Ok(kept_any)
 }
 
 /// Outcome of resolving a user-supplied session reference.

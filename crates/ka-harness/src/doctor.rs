@@ -1,8 +1,10 @@
 //! `ka doctor`: environment health checks. Pass/fail table over the
-//! build, config layers, provider keys, trust store, local data,
-//! (with `--net`) live provider + MCP reachability, and (with `--decay`)
-//! harness-decay audits (bloated `AGENTS.md`, unused skills, dead/expired
-//! rules, and untested `.ka/` rules/hooks). Any failure exits 1.
+//! build, config layers, provider keys, configured external commands
+//! (`[[mcp]]` / `[[external_agents]]` binaries), trust store, local
+//! data, (with `--net`) live provider + MCP reachability, and (with
+//! `--decay`) harness-decay audits (bloated `AGENTS.md`, unused skills,
+//! dead/expired rules and never-fired hooks, and untested `.ka/`
+//! rules/hooks). Any failure exits 1.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -10,6 +12,7 @@ use std::process::ExitCode;
 use ka_dialect::Catalog;
 use ka_engine::config::Config;
 use ka_engine::conventions::Skill;
+use ka_engine::hands::generate_image::ImageProvider;
 use ka_engine::metrics::{DEFAULT_LOOKBACK_DAYS, MetricSummary, summarize_metrics};
 
 /// Line ceiling for project instruction files (`AGENTS.md` / `CLAUDE.md`)
@@ -26,7 +29,13 @@ pub struct Check {
 }
 
 /// Run all checks; print the table (or JSON) and return the exit code.
-pub async fn run(net: bool, json: bool, decay: bool) -> Result<ExitCode, String> {
+pub async fn run(
+    net: bool,
+    json: bool,
+    decay: bool,
+    dialects: &[PathBuf],
+    discovery: bool,
+) -> Result<ExitCode, String> {
     let mut checks: Vec<Check> = Vec::new();
 
     // build identity: version + signing-pubkey presence (unsigned dev
@@ -54,15 +63,35 @@ pub async fn run(net: bool, json: bool, decay: bool) -> Result<ExitCode, String>
         detail: cfg_detail,
     });
 
-    // provider keys: every selector the config pins (model + roles) must
-    // resolve to a dialect whose key is present
-    checks.push(provider_keys_check(&cfg));
+    // the full catalog (embedded + `--dialects` overlays + local
+    // discovery): a broken overlay is its own failing row, and the key
+    // checks fall back to the embedded catalog rather than skipping
+    let (catalog, catalog_ok) = match crate::build_catalog(dialects, discovery).await {
+        Ok(catalog) => (catalog, true),
+        Err(e) => {
+            checks.push(Check {
+                name: "catalog",
+                ok: false,
+                detail: e,
+            });
+            (Catalog::embedded(), false)
+        }
+    };
+
+    // provider keys: every selector the config pins (model, roles,
+    // fallback chain, classifier, escalation target, image generation)
+    // must resolve to a keyed dialect whose key is present
+    checks.push(provider_keys_check(&cfg, &catalog));
+
+    // configured external commands: every stdio `[[mcp]]` server and
+    // `[[external_agents]]` binary must resolve on PATH
+    checks.push(commands_check(&cfg));
 
     // trust store: entry count
     checks.push(trust_check());
 
-    // local data: strand count + spills size
-    checks.push(local_data_check());
+    // local data: strand count + the size of every store under the data dir
+    checks.push(local_data_check_at(&ka_strand::data_dir()));
 
     // lsp: every configured language server command must exist on PATH
     checks.push(lsp_check(&cfg));
@@ -72,7 +101,9 @@ pub async fn run(net: bool, json: bool, decay: bool) -> Result<ExitCode, String>
     checks.push(sandbox_check(&cfg));
 
     if net {
-        checks.push(provider_net_check().await);
+        if catalog_ok {
+            checks.push(provider_net_check(&catalog).await);
+        }
         checks.push(mcp_net_check(&cfg).await);
     }
 
@@ -121,20 +152,24 @@ pub async fn run(net: bool, json: bool, decay: bool) -> Result<ExitCode, String>
     })
 }
 
+/// The config layers `ka doctor` reads: the user layer (the engine's
+/// own `user_config_path()` — `~/.config/ka/ka.toml`, XDG-aware) and,
+/// inside a project, the project layer at the root project's `.ka/`.
+fn layer_paths(cwd: Option<&Path>) -> Vec<(&'static str, PathBuf)> {
+    let mut layers = vec![("user", ka_engine::config::user_config_path())];
+    if let Some(cwd) = cwd {
+        layers.push(("project", ka_engine::project_root(cwd).join(".ka/ka.toml")));
+    }
+    layers
+}
+
 /// Parse global + project layers, reporting every failure.
 fn load_layers() -> Result<(Config, String, bool), String> {
-    let mut layers: Vec<(String, PathBuf)> = vec![(
-        "user".to_string(),
-        dirs_next()
-            .map(|d| d.join("config/ka/ka.toml"))
-            .unwrap_or_else(|| PathBuf::from("~/.config/ka/ka.toml")),
-    )];
-    if let Ok(cwd) = std::env::current_dir() {
-        layers.push((
-            "project".to_string(),
-            ka_engine::project_root(&cwd).join(".ka/ka.toml"),
-        ));
-    }
+    let cwd = std::env::current_dir().ok();
+    let layers: Vec<(String, PathBuf)> = layer_paths(cwd.as_deref())
+        .into_iter()
+        .map(|(name, path)| (name.to_string(), path))
+        .collect();
     let mut cfg = Config::default();
     let mut detail = String::new();
     let mut ok = true;
@@ -176,27 +211,32 @@ fn merge_layer(cfg: &mut Config, layer: Config, name: &str, detail: &mut String)
     }
 }
 
-fn dirs_next() -> Option<PathBuf> {
-    std::env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .ok()
-}
-
-/// Every model selector the config pins must have its provider key.
-fn provider_keys_check(cfg: &Config) -> Check {
-    let catalog = Catalog::embedded();
-    let mut selectors: Vec<&String> = Vec::new();
-    if let Some(m) = &cfg.model {
-        selectors.push(m);
+/// Every model selector the config pins must have its provider key:
+/// the model, every role (`[roles]` default/fast/extra), the fallback
+/// chain, the classifier, the escalation target, and image generation.
+/// `@role` and `virtual/<name>` selectors resolve to what they name —
+/// a role pointing at an unkeyed model is a missing key too.
+fn provider_keys_check(cfg: &Config, catalog: &Catalog) -> Check {
+    // (where it was pinned, selector)
+    let mut pinned: Vec<(String, String)> = Vec::new();
+    let mut pin = |label: String, selector: &Option<String>| {
+        if let Some(selector) = selector.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            pinned.push((label, selector.to_string()));
+        }
+    };
+    pin("model".to_string(), &cfg.model);
+    pin("roles.default".to_string(), &cfg.roles.default);
+    pin("roles.fast".to_string(), &cfg.roles.fast);
+    for (name, selector) in &cfg.roles.extra {
+        pin(format!("role @{name}"), &Some(selector.clone()));
     }
-    if let Some(f) = &cfg.roles.fast {
-        selectors.push(f);
+    for selector in &cfg.fallback.models {
+        pin("fallback".to_string(), &Some(selector.clone()));
     }
-    if let Some(d) = &cfg.roles.default {
-        selectors.push(d);
-    }
-    if selectors.is_empty() {
+    pin("classifier".to_string(), &cfg.classifier.model);
+    pin("routing.escalate.to".to_string(), &cfg.routing.escalate.to);
+    let image = generate_image_key_problem(cfg);
+    if pinned.is_empty() && image.is_none() {
         return Check {
             name: "keys",
             ok: true,
@@ -204,31 +244,21 @@ fn provider_keys_check(cfg: &Config) -> Check {
         };
     }
     let mut missing: Vec<String> = Vec::new();
-    for sel in &selectors {
-        let parsed = match ka_dialect::parse_selector(sel) {
-            Ok(p) => p,
-            Err(_) => {
-                missing.push(format!("{sel} (invalid selector)"));
-                continue;
-            }
-        };
-        let model_id = parsed.model_id();
-        let Some(dialect) = catalog.get(&model_id) else {
-            missing.push(format!("{model_id} (not in catalog)"));
-            continue;
-        };
-        let Some(env_var) = &dialect.api_key_env else {
-            continue; // local/keyless model
-        };
-        if !ka_dialect::auth::key_is_set(env_var) {
-            missing.push(format!("{model_id} needs ${env_var}"));
-        }
+    for (label, selector) in &pinned {
+        let mut concrete = Vec::new();
+        expand_selector(cfg, selector, &mut concrete, 0);
+        missing.extend(
+            concrete
+                .iter()
+                .filter_map(|sel| key_problem(catalog, label, sel)),
+        );
     }
+    missing.extend(image);
     if missing.is_empty() {
         Check {
             name: "keys",
             ok: true,
-            detail: format!("all {} configured selector(s) have keys", selectors.len()),
+            detail: format!("all {} configured selector(s) have keys", pinned.len()),
         }
     } else {
         Check {
@@ -237,6 +267,149 @@ fn provider_keys_check(cfg: &Config) -> Check {
             detail: format!("missing: {}", missing.join(", ")),
         }
     }
+}
+
+/// Every concrete model selector `selector` names: `@role` resolves
+/// through the roles table, `virtual/<name>` through its members,
+/// anything else is itself. An unresolvable alias comes back verbatim
+/// (the catalog lookup then names it); a role or router that loops
+/// stops at `depth`.
+fn expand_selector(cfg: &Config, selector: &str, out: &mut Vec<String>, depth: usize) {
+    if depth > 4 {
+        out.push(selector.to_string());
+        return;
+    }
+    if let Some(concrete) = cfg.roles.resolve(selector)
+        && concrete != selector
+    {
+        return expand_selector(cfg, concrete, out, depth + 1);
+    }
+    if let Some(name) = selector
+        .strip_prefix("@virtual/")
+        .or_else(|| selector.strip_prefix("virtual/"))
+        && let Some(router) = cfg.virtual_models.get(name)
+        && !router.models.is_empty()
+    {
+        for member in &router.models {
+            expand_selector(cfg, member, out, depth + 1);
+        }
+        return;
+    }
+    out.push(selector.to_string());
+}
+
+/// Why `sel` (pinned as `label`) cannot speak, or `None` when it can.
+fn key_problem(catalog: &Catalog, label: &str, sel: &str) -> Option<String> {
+    let model_id = match ka_dialect::parse_selector(sel) {
+        Ok(p) => p.model_id(),
+        Err(_) => return Some(format!("{label}: {sel} (invalid selector)")),
+    };
+    let Some(dialect) = catalog.get(&model_id) else {
+        return Some(format!("{label}: {model_id} (not in catalog)"));
+    };
+    let Some(env_var) = &dialect.api_key_env else {
+        return None; // keyless model
+    };
+    // Ollama / LM Studio and other loopback endpoints serve without a
+    // key whatever the dialect row declares
+    if is_local_base_url(dialect) {
+        return None;
+    }
+    (!ka_dialect::auth::key_is_set(env_var))
+        .then(|| format!("{label}: {model_id} needs ${env_var}"))
+}
+
+/// Whether a dialect's endpoint is on this machine (a local runtime
+/// such as Ollama or LM Studio): no provider key applies.
+fn is_local_base_url(dialect: &ka_dialect::dialects::Dialect) -> bool {
+    dialect
+        .base_url
+        .as_deref()
+        .and_then(|url| {
+            let rest = url
+                .trim()
+                .strip_prefix("http://")
+                .or_else(|| url.trim().strip_prefix("https://"))?;
+            rest.split('/').next()
+        })
+        .is_some_and(|authority| {
+            let host = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
+            matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "0.0.0.0" | "::")
+        })
+}
+
+/// `[generate_image]` names a provider but no key resolves for it (the
+/// override env, else the provider's own ladder) — the hand would stay
+/// unregistered.
+fn generate_image_key_problem(cfg: &Config) -> Option<String> {
+    let provider = ImageProvider::parse(cfg.generate_image.provider.as_deref()?)?;
+    let envs: Vec<String> = match cfg.generate_image.api_key_env.as_deref() {
+        Some(env) => vec![env.to_string()],
+        None => provider.key_envs().iter().map(|e| e.to_string()).collect(),
+    };
+    if envs.iter().any(|e| ka_dialect::auth::key_is_set(e)) {
+        return None;
+    }
+    let wanted = envs
+        .iter()
+        .map(|e| format!("${e}"))
+        .collect::<Vec<_>>()
+        .join("|");
+    Some(format!(
+        "generate_image: {} needs one of {wanted}",
+        provider.name()
+    ))
+}
+
+/// Every configured stdio `[[mcp]]` server and `[[external_agents]]`
+/// binary must resolve on PATH: a server whose executable is missing
+/// fails every connect at runtime.
+fn commands_check(cfg: &Config) -> Check {
+    let mut parts: Vec<(String, String, bool)> = Vec::new();
+    for server in cfg.mcp.iter().filter_map(|s| {
+        s.command
+            .as_deref()
+            .map(|command| (format!("mcp {}", s.name), command))
+    }) {
+        parts.push(command_status(server.0, server.1));
+    }
+    for agent in &cfg.external_agents {
+        parts.push(command_status(
+            format!("external_agent {}", agent.name),
+            &agent.command,
+        ));
+    }
+    if parts.is_empty() {
+        return Check {
+            name: "commands",
+            ok: true,
+            detail: "no stdio MCP servers or external agents configured".to_string(),
+        };
+    }
+    let ok = parts.iter().all(|(_, _, found)| *found);
+    Check {
+        name: "commands",
+        ok,
+        detail: parts
+            .iter()
+            .map(|(what, bin, found)| {
+                if *found {
+                    format!("{what}: {bin}")
+                } else {
+                    format!("{what}: {bin} (not on PATH)")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    }
+}
+
+/// `(label, first token of the command, on PATH)` for one configured
+/// command.
+fn command_status(what: String, command: &str) -> (String, String, bool) {
+    let bin = command.split_whitespace().next().unwrap_or("");
+    let found = !bin.is_empty() && on_path(bin);
+    (what, bin.to_string(), found)
 }
 
 /// Trust store entry count.
@@ -263,10 +436,11 @@ fn trust_check() -> Check {
     }
 }
 
-/// Strand count + spills disk usage.
-fn local_data_check() -> Check {
-    let data = ka_strand::data_dir();
-
+/// Strand count + the disk usage of every store under the data dir:
+/// spills, snapshot journals, git snapshot stores, the live-session
+/// markers, the hit-counter log (both generations), the MCP cache,
+/// and the search index — so `ka gc` decisions start from the truth.
+fn local_data_check_at(data: &Path) -> Check {
     // strands live at <data>/strands/<encoded-cwd>/<id>.jsonl: count
     // the FILES one level down (the old read_dir counted project
     // directories and called them strands)
@@ -281,20 +455,41 @@ fn local_data_check() -> Check {
                 .sum::<usize>()
         })
         .unwrap_or(0);
-    let spills_bytes = dir_size(&data.join("spills"));
+    let size = |path: PathBuf| dir_size(&path);
+    let live = data.join("live");
+    let metrics = size(ka_engine::metrics::metrics_path(data))
+        + size(ka_engine::metrics::rotated_metrics_path(data));
+    let mut parts = vec![format!(
+        "{} strand file(s), {:.1} MB spills",
+        strands,
+        size(data.join("spills")) as f64 / (1024.0 * 1024.0)
+    )];
+    for (label, bytes) in [
+        ("snapshots", size(data.join("snapshots"))),
+        ("git snapshots", size(data.join("git-snapshots"))),
+        ("live markers", dir_size(&live)),
+        ("metrics", metrics),
+        ("mcp cache", size(data.join("mcp-cache"))),
+        ("index", size(data.join("index.db"))),
+    ] {
+        if bytes > 0 {
+            let formatted = fmt_size(bytes as usize);
+            parts.push(format!("{label} {formatted}"));
+        }
+    }
     Check {
         name: "data",
         ok: true,
-        detail: format!(
-            "{} strand file(s), {:.1} MB spills at {}",
-            strands,
-            spills_bytes as f64 / (1024.0 * 1024.0),
-            data.display()
-        ),
+        detail: format!("{} at {}", parts.join(", "), data.display()),
     }
 }
 
 fn dir_size(path: &Path) -> u64 {
+    if let Ok(meta) = path.metadata()
+        && meta.is_file()
+    {
+        return meta.len();
+    }
     let mut total = 0;
     if let Ok(entries) = path.read_dir() {
         for e in entries.filter_map(|e| e.ok()) {
@@ -386,8 +581,7 @@ fn sandbox_check(cfg: &Config) -> Check {
 }
 
 /// Live `/v1/models` reachability for cloud providers with keys set.
-async fn provider_net_check() -> Check {
-    let catalog = Catalog::embedded();
+async fn provider_net_check(catalog: &Catalog) -> Check {
     let mut rows: Vec<(String, String, bool)> = Vec::new(); // vendor, base, reachable
     let mut seen = std::collections::HashSet::new();
     for dialect in catalog.dialects.values() {
@@ -649,6 +843,7 @@ fn dead_or_unjustified_rules_check(
 
     let mut expired = Vec::new();
     let mut dead = Vec::new();
+    let mut dead_hooks = Vec::new();
     let mut with_incident = 0usize;
 
     for rule in &rules {
@@ -679,17 +874,22 @@ fn dead_or_unjustified_rules_check(
                 ));
             }
         }
+        // a hook that never fired is as dead as a rule that never
+        // matched — `metrics.jsonl` counts both kinds
+        if summary.hook_hits(&hook.metric_name()) == 0 {
+            dead_hooks.push(hook.metric_name());
+        }
     }
 
-    if rules.is_empty() && expired.is_empty() {
+    if rules.is_empty() && cfg.hooks.is_empty() && expired.is_empty() {
         return Check {
             name: "dead_or_unjustified_rules",
             ok: true,
-            detail: "no rules configured".to_string(),
+            detail: "no rules or hooks configured".to_string(),
         };
     }
 
-    let ok = dead.is_empty() && expired.is_empty();
+    let ok = dead.is_empty() && dead_hooks.is_empty() && expired.is_empty();
     let rationale = format!(
         "{with_incident}/{} rule(s) carry incident rationale",
         rules.len()
@@ -714,19 +914,28 @@ fn dead_or_unjustified_rules_check(
             expired.join(", ")
         ));
     }
+    let log_note = if !cfg.metrics.effective_local_log() {
+        " ([metrics] local_log = false)"
+    } else if !summary.log_present {
+        " [no metrics.jsonl yet]"
+    } else {
+        ""
+    };
     if !dead.is_empty() {
-        let log_note = if !cfg.metrics.effective_local_log() {
-            " ([metrics] local_log = false)"
-        } else if !summary.log_present {
-            " [no metrics.jsonl yet]"
-        } else {
-            ""
-        };
         parts.push(format!(
             "{} rule(s) with 0 hits in last {}d: {}{}",
             dead.len(),
             lookback_days,
             dead.join(", "),
+            log_note
+        ));
+    }
+    if !dead_hooks.is_empty() {
+        parts.push(format!(
+            "{} hook(s) never fired in last {}d: {}{}",
+            dead_hooks.len(),
+            lookback_days,
+            dead_hooks.join(", "),
             log_note
         ));
     }
@@ -1267,5 +1476,266 @@ expect = "deny"
             "openai/gpt-5",
             "anthropic/claude-sonnet-4"
         ));
+    }
+
+    /// P0: the user layer is the engine's own `user_config_path()`. The
+    /// old hand-rolled `dirs_next().join("config/ka/ka.toml")` read
+    /// `~/.config/config/ka/ka.toml` — never the file ka actually loads —
+    /// so `ka doctor` reported a clean config on a machine whose user
+    /// layer was broken.
+    #[test]
+    fn user_layer_is_the_engine_config_path() {
+        let layers = layer_paths(None);
+        assert_eq!(layers.len(), 1, "no project: the user layer alone");
+        assert_eq!(layers[0].0, "user");
+        assert_eq!(layers[0].1, ka_engine::config::user_config_path());
+        let engine = ka_engine::config::user_config_path();
+        assert!(engine.ends_with("ka/ka.toml"), "{}", engine.display());
+        let text = engine.to_string_lossy().replace('\\', "/");
+        assert!(
+            !text.contains("/config/config/"),
+            "the doubled path is gone: {text}"
+        );
+        // inside a project the project layer rides along
+        let with_cwd = layer_paths(Some(&temp_dir("layers")));
+        assert_eq!(with_cwd.len(), 2);
+        assert_eq!(with_cwd[1].0, "project");
+        assert!(with_cwd[1].1.ends_with(".ka/ka.toml"));
+    }
+
+    /// A catalog with one keyed cloud model, one loopback (Ollama-style)
+    /// model that declares a key anyway, and one keyed by a variable
+    /// that is always set.
+    fn keyed_catalog() -> Catalog {
+        Catalog::merged_embedded_with_overlays([
+            "[dialects.\"test/keyed\"]\nwire = \"openai_chat\"\nbase_url = \"https://api.example.test\"\napi_key_env = \"KA_DOCTOR_TEST_UNSET_KEY\"\ncontext = 1000\n",
+            "[dialects.\"test/local\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:11434\"\napi_key_env = \"OLLAMA_API_KEY\"\ncontext = 1000\n",
+            "[dialects.\"test/envkey\"]\nwire = \"openai_chat\"\nbase_url = \"https://api.example.test\"\napi_key_env = \"PATH\"\ncontext = 1000\n",
+        ])
+        .unwrap()
+    }
+
+    /// The keys check follows every pinned selector — roles (`@role`
+    /// aliases included), the fallback chain, `virtual/` routers, the
+    /// classifier, the escalation target, and image generation — and it
+    /// skips the key for loopback (Ollama / LM Studio) endpoints.
+    #[test]
+    fn keys_check_follows_roles_routers_and_skips_local_models() {
+        let catalog = keyed_catalog();
+        let cfg = Config::parse_layer(
+            "model = \"test/keyed\"\n\
+             [roles]\nfast = \"test/keyed\"\n\
+             [roles.extra]\nreview = \"test/local\"\ncoder = \"@nope\"\n\
+             [fallback]\nmodels = [\"virtual/rover\", \"test/envkey\"]\n\
+             [virtual_models.rover]\nmodels = [\"test/local\", \"test/envkey\"]\n\
+             [classifier]\nmodel = \"@fast\"\n\
+             [routing.escalate]\nto = \"test/absent\"\n\
+             [generate_image]\nprovider = \"gemini\"\napi_key_env = \"KA_DOCTOR_TEST_UNSET_KEY\"\n",
+            "test",
+        )
+        .unwrap();
+        let check = provider_keys_check(&cfg, &catalog);
+        assert!(!check.ok, "{}", check.detail);
+        for want in [
+            "model: test/keyed needs $KA_DOCTOR_TEST_UNSET_KEY",
+            "roles.fast: test/keyed needs $KA_DOCTOR_TEST_UNSET_KEY",
+            // the classifier's `@fast` lands on the unkeyed fast model
+            "classifier: test/keyed needs $KA_DOCTOR_TEST_UNSET_KEY",
+            // an alias naming no role is an invalid selector
+            "role @coder: @nope (invalid selector)",
+            "routing.escalate.to: test/absent (not in catalog)",
+            "generate_image: gemini needs one of $KA_DOCTOR_TEST_UNSET_KEY",
+        ] {
+            assert!(
+                check.detail.contains(want),
+                "{} lacks {want:?}",
+                check.detail
+            );
+        }
+        // a loopback endpoint needs no key, whichever role or router
+        // names it, and the fallback's keyed member is fine
+        assert!(!check.detail.contains("test/local"), "{}", check.detail);
+        assert!(!check.detail.contains("test/envkey"), "{}", check.detail);
+
+        // everything resolvable and keyed: a pass naming the count
+        let cfg = Config::parse_layer(
+            "model = \"test/envkey\"\n[roles.extra]\nlocal = \"test/local\"\n",
+            "test",
+        )
+        .unwrap();
+        let check = provider_keys_check(&cfg, &catalog);
+        assert!(check.ok, "{}", check.detail);
+        assert!(
+            check
+                .detail
+                .starts_with("all 2 configured selector(s) have keys")
+        );
+
+        // nothing pinned at all
+        let check = provider_keys_check(&Config::default(), &catalog);
+        assert!(check.ok);
+        assert_eq!(check.detail, "no model configured (nothing needs a key)");
+
+        // `@role` and `virtual/` selectors expand, and a role or router
+        // that loops terminates on a concrete (if unusable) selector
+        let mut cfg = Config::parse_layer(
+            "[roles]\nfast = \"@fast\"\n[roles.extra]\na = \"@b\"\nb = \"@a\"\n",
+            "test",
+        )
+        .unwrap();
+        cfg.virtual_models.insert(
+            "v".into(),
+            ka_engine::config::VirtualModel {
+                models: vec!["@a".into()],
+                strategy: None,
+            },
+        );
+        cfg.virtual_models.insert(
+            "loop".into(),
+            ka_engine::config::VirtualModel {
+                models: vec!["virtual/loop".into()],
+                strategy: None,
+            },
+        );
+        let mut out = Vec::new();
+        expand_selector(&cfg, "@fast", &mut out, 0);
+        expand_selector(&cfg, "virtual/v", &mut out, 0);
+        expand_selector(&cfg, "virtual/loop", &mut out, 0);
+        assert_eq!(out, vec!["@fast", "@a", "virtual/loop"]);
+    }
+
+    /// Configured stdio `[[mcp]]` servers and `[[external_agents]]`
+    /// whose binary is not on PATH fail the `commands` check; `url`
+    /// servers spawn nothing and are not probed.
+    #[test]
+    fn commands_check_reports_binaries_off_path() {
+        let cfg = Config::parse_layer(
+            "[[mcp]]\nname = \"docs\"\ncommand = \"ka-doctor-missing-binary-xyz serve\"\n\n\
+             [[mcp]]\nname = \"remote\"\nurl = \"https://mcp.example.test\"\n\n\
+             [[external_agents]]\nname = \"claude\"\ncommand = \"ka-doctor-also-missing-xyz\"\n",
+            "test",
+        )
+        .unwrap();
+        let check = commands_check(&cfg);
+        assert_eq!(check.name, "commands");
+        assert!(!check.ok, "{}", check.detail);
+        assert!(
+            check
+                .detail
+                .contains("mcp docs: ka-doctor-missing-binary-xyz (not on PATH)"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check
+                .detail
+                .contains("external_agent claude: ka-doctor-also-missing-xyz (not on PATH)"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            !check.detail.contains("remote"),
+            "url servers spawn nothing: {}",
+            check.detail
+        );
+
+        // a resolvable binary passes; nothing configured passes vacuously
+        let shell = if cfg!(windows) { "cmd" } else { "sh" };
+        let cfg = Config::parse_layer(
+            &format!("[[mcp]]\nname = \"docs\"\ncommand = \"{shell} -c 'echo hi'\"\n"),
+            "test",
+        )
+        .unwrap();
+        let check = commands_check(&cfg);
+        assert!(check.ok, "{}", check.detail);
+        let check = commands_check(&Config::default());
+        assert!(check.ok);
+        assert!(check.detail.contains("no stdio MCP servers"));
+    }
+
+    /// `local data` reports every store under the data dir — the hit
+    /// log's two generations, the live markers, the snapshot stores, the
+    /// MCP cache, and the index — not only spills.
+    #[test]
+    fn local_data_check_reports_every_store() {
+        let data = temp_dir("data-check");
+        for (rel, bytes) in [
+            ("spills/a", 3_000usize),
+            ("snapshots/x/blobs/k", 2_048),
+            ("git-snapshots/-tmp/objects/o", 4_096),
+            ("live/abc.json", 120),
+            ("metrics.jsonl", 700),
+            ("metrics.jsonl.1", 900),
+            ("mcp-cache/old.json", 50),
+            ("index.db", 10_000),
+        ] {
+            let path = data.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![b'x'; bytes]).unwrap();
+        }
+        let check = local_data_check_at(&data);
+        assert!(check.ok);
+        for want in [
+            "0 strand file(s), 0.0 MB spills",
+            "snapshots 2.0 KiB",
+            "git snapshots 4.0 KiB",
+            "live markers 120 B",
+            "metrics 1.6 KiB",
+            "mcp cache 50 B",
+            "index 9.8 KiB",
+        ] {
+            assert!(
+                check.detail.contains(want),
+                "{} lacks {want:?}",
+                check.detail
+            );
+        }
+        // an untouched data dir still reports (and passes)
+        let empty = local_data_check_at(&temp_dir("data-empty"));
+        assert!(empty.ok);
+        assert!(
+            empty.detail.contains("0 strand file(s)"),
+            "{}",
+            empty.detail
+        );
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    /// A configured hook that never fired is as dead as a rule that
+    /// never matched: `hook_hits` joins `rule_hits` in the decay check.
+    #[test]
+    fn never_fired_hooks_are_dead_too() {
+        let root = temp_dir("hooks-root");
+        let data = temp_dir("hooks-data");
+        let cfg = Config::parse_layer(
+            "[[hooks]]\nevent = \"stop\"\ncommand = \"echo done\"\n",
+            "test",
+        )
+        .unwrap();
+        let checks = decay_checks(&cfg, &root, &data, &[], 30);
+        let check = find_check(&checks, "dead_or_unjustified_rules");
+        assert!(!check.ok, "a hook with no hits must fail: {}", check.detail);
+        assert!(
+            check
+                .detail
+                .contains("1 hook(s) never fired in last 30d: stop:*:echo done"),
+            "{}",
+            check.detail
+        );
+        // once it fires, the check passes
+        record_metric(
+            &data,
+            &MetricEntry::now(
+                MetricKind::Hook,
+                "stop:*:echo done",
+                MetricOutcome::Activated,
+                "anthropic/claude-sonnet-5",
+            ),
+        );
+        let checks = decay_checks(&cfg, &root, &data, &[], 30);
+        let check = find_check(&checks, "dead_or_unjustified_rules");
+        assert!(check.ok, "{}", check.detail);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

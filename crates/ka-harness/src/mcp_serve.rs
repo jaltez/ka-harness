@@ -8,14 +8,22 @@
 //! come back as `isError` results, and stdin EOF ends the server.
 //!
 //! Tool surface, v1: `read` (with `archive_entry`), `glob`, `grep`,
-//! `sessions_search` (full-text when the `index` feature is built,
-//! title/name/recap/id substring otherwise) and `session_info`. Every
-//! call executes with a FRESH [`HandContext`] — cwd = the server's
+//! `code_map`, `sessions_search` (full-text when the `index` feature is
+//! built, title/name/recap/id substring otherwise) and `session_info`.
+//! Every call executes with a FRESH [`HandContext`] — cwd = the server's
 //! launch directory, sandbox `Policy::Off`, inert snapshot journal,
 //! fresh ledger and spill store — so the server keeps no state between
 //! calls, and nothing the hands do can mutate the workspace: the read
-//! hands only mint ledger stamps (memory, dropped with the context)
-//! and may park oversized extracts in ka's spill directory.
+//! hands only mint ledger stamps (memory, dropped with the context).
+//!
+//! The read tier still respects the gate it has no prompt for: a path
+//! `protected::read_reason` calls sensitive (ka's own config and trust
+//! store, SSH/GPG/cloud credentials, `/proc` environment) is refused
+//! outright, every text result passes `secrets::redact`, and text a
+//! hand parked on the spill store is inlined (truncated at a cap)
+//! instead of handing the client a `spill://` pointer it cannot
+//! resolve. `[tools.read]` applies like in a session: `line_hashes`
+//! sets the default line prefix, `max_image_mb` caps image reads.
 //!
 //! Deliberately NO `bash` tool — with or without `--read-only`.
 //! Exposing arbitrary command execution over an MCP pipe hands the
@@ -24,11 +32,10 @@
 //! ask-gate that guards bash inside ka has no surface over a pipe, and
 //! the inspect-only hands already cover what an external client needs.
 //! `--read-only` is the explicit contract marker: today it selects the
-//! same set (all five tools are read-only); a future write tier would
-//! ADD hands to the default surface behind that flag, never remove
-//! them. `--tools` narrows the list further: unknown names simply
-//! match nothing, and naming `bash` is refused outright, never a
-//! grant.
+//! same set (every tool is read-only); a future write tier would ADD
+//! hands to the default surface behind that flag, never remove them.
+//! `--tools` narrows the list further: unknown names simply match
+//! nothing, and naming `bash` is refused outright, never a grant.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -148,8 +155,12 @@ fn confine_path(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
 
 use ka_engine::hands::{
     Clearance, Hand, HandContext, HandDef, Ledger, Spill, ToolOutput, glob::GlobHand,
-    grep::GrepHand, read::ReadHand,
+    grep::GrepHand, map::CodeMapHand, read::ConfiguredReadHand, read::ReadHand,
 };
+
+/// Longest inlined result (bytes) before a truncated tail is cut; the
+/// read hand's own byte cap for plain files sits below this.
+const MAX_INLINED_BYTES: usize = 64 * 1024;
 
 /// Protocol version this server negotiates (matches the client ka
 /// ships); an `initialize` request's version is echoed back when one
@@ -184,13 +195,48 @@ fn entry(hand: impl Hand + 'static) -> ToolEntry {
     }
 }
 
-/// The v1 registry: the five read hands. No bash, in either flag
+/// How `[tools.read]` reaches the server's `read` tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadPolicy {
+    /// Prefix lines with `N:hh` content hashes by default
+    /// (`[tools.read] line_hashes`, default true).
+    pub line_hashes: bool,
+    /// Image read cap in MB (`[tools.read] max_image_mb`, default 5).
+    pub max_image_mb: u32,
+}
+
+impl ReadPolicy {
+    /// The policy a merged config sets.
+    fn from_config(cfg: &ka_engine::config::Config) -> Self {
+        Self {
+            line_hashes: cfg.effective_read_line_hashes(),
+            max_image_mb: cfg.effective_max_image_mb(),
+        }
+    }
+}
+
+impl Default for ReadPolicy {
+    /// The session defaults (hashes on, 5 MB images) — what a server
+    /// runs with when no config says otherwise.
+    fn default() -> Self {
+        Self::from_config(&ka_engine::config::Config::default())
+    }
+}
+
+/// The v1 registry: the six read hands. No bash, in either flag
 /// mode — see the module docs.
-fn registry(opts: &ServeOpts) -> Vec<ToolEntry> {
+fn registry(opts: &ServeOpts, read: &ReadPolicy) -> Vec<ToolEntry> {
     let mut tools = vec![
-        entry(ReadHand),
+        {
+            if read.line_hashes {
+                entry(ConfiguredReadHand::new(true, None))
+            } else {
+                entry(ReadHand)
+            }
+        },
         entry(GlobHand),
         entry(GrepHand),
+        entry(CodeMapHand::new()),
         entry(SessionsSearchHand),
         entry(SessionInfoHand),
     ];
@@ -214,7 +260,10 @@ pub(crate) async fn run(opts: ServeOpts) -> Result<ExitCode, String> {
         return Err("ka mcp-serve: bash is never exposed by the MCP server".to_string());
     }
     let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
-    serve(tokio::io::stdin(), tokio::io::stdout(), opts, cwd).await?;
+    // strict TOML rides the surface: a broken layer fails the server
+    let cfg = crate::load_surface_config(&[], &cwd).map_err(|e| format!("config: {e}"))?;
+    let read = ReadPolicy::from_config(&cfg);
+    serve(tokio::io::stdin(), tokio::io::stdout(), opts, read, cwd).await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -226,13 +275,14 @@ pub(crate) async fn serve<R, W>(
     input: R,
     output: W,
     opts: ServeOpts,
+    read: ReadPolicy,
     cwd: PathBuf,
 ) -> Result<(), String>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let tools = registry(&opts);
+    let tools = registry(&opts, &read);
     let mut output = output;
     let mut reader = BufReader::new(input);
     loop {
@@ -291,7 +341,7 @@ where
             continue;
         };
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
-        let reply = match handle_request(method, &params, &tools, &cwd).await {
+        let reply = match handle_request(method, &params, &tools, &read, &cwd).await {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err((code, message)) => json!({"jsonrpc": "2.0", "id": id,
                                           "error": {"code": code, "message": message}}),
@@ -315,10 +365,12 @@ async fn respond<W: AsyncWrite + Unpin>(out: &mut W, payload: &Value) -> Result<
 
 /// Dispatch one JSON-RPC request: `Ok` is a result payload, `Err` a
 /// `(code, message)` JSON-RPC error.
+#[allow(clippy::too_many_arguments)]
 async fn handle_request(
     method: &str,
     params: &Value,
     tools: &[ToolEntry],
+    read: &ReadPolicy,
     cwd: &Path,
 ) -> Result<Value, (i64, String)> {
     match method {
@@ -326,7 +378,7 @@ async fn handle_request(
         "tools/list" => Ok(json!({
             "tools": tools.iter().map(tool_descriptor).collect::<Vec<_>>()
         })),
-        "tools/call" => call_tool(params, tools, cwd).await,
+        "tools/call" => call_tool(params, tools, read, cwd).await,
         // Spec'd liveness probe: an empty result, no capabilities.
         "ping" => Ok(json!({})),
         // Everything else — including resources/* and prompts/*, which
@@ -365,10 +417,12 @@ fn tool_descriptor(t: &ToolEntry) -> Value {
 
 /// Execute one `tools/call`: fresh HandContext per call, text content
 /// back, hand failures as `isError` results (model-visible, not
-/// protocol errors).
+/// protocol errors). Workspace-confinement and the protected-path gate
+/// run before the hand; redaction and spill inlining run after it.
 async fn call_tool(
     params: &Value,
     tools: &[ToolEntry],
+    read: &ReadPolicy,
     cwd: &Path,
 ) -> Result<Value, (i64, String)> {
     let name = params
@@ -386,40 +440,50 @@ async fn call_tool(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    if matches!(name, "read" | "glob" | "grep") {
-        if let Some(p) = args.get("path").and_then(Value::as_str).map(str::to_string) {
-            match confine_path(cwd, &p) {
-                Ok(resolved) => {
-                    // hand the tool the VERIFIED path: re-resolving the raw
-                    // string (the hands expand `~/`) would escape the check
-                    args["path"] = json!(resolved.to_string_lossy());
+    if matches!(name, "read" | "glob" | "grep" | "code_map")
+        && let Some(p) = args.get("path").and_then(Value::as_str).map(str::to_string)
+    {
+        match confine_path(cwd, &p) {
+            Ok(resolved) => {
+                // the gate a session would ask for: this surface has no
+                // prompt, so a sensitive path is refused outright
+                let verified = resolved.to_string_lossy().into_owned();
+                if let Some(reason) = ka_engine::hands::protected::read_reason(cwd, &verified)
+                    .or_else(|| ka_engine::hands::protected::reason(cwd, &verified))
+                {
+                    return Ok(refused(format!(
+                        "{p}: {reason} (protected path; the MCP surface cannot prompt)"
+                    )));
                 }
-                Err(msg) => {
-                    return Ok(json!({
-                        "content": [{"type": "text", "text": msg}],
-                        "isError": true,
-                    }));
-                }
+                // hand the tool the VERIFIED path: re-resolving the raw
+                // string (the hands expand `~/`) would escape the check
+                args["path"] = json!(verified);
             }
-        }
-        if name == "glob" {
-            if let Some(pat) = args.get("pattern").and_then(Value::as_str) {
-                let pat_path = Path::new(pat);
-                let escapes = pat_path.is_absolute()
-                    || pat_path
-                        .components()
-                        .any(|c| matches!(c, std::path::Component::ParentDir));
-                if escapes {
-                    return Ok(json!({
-                        "content": [{"type": "text", "text": format!("glob pattern escapes workspace root: {pat}")}],
-                        "isError": true,
-                    }));
-                }
+            Err(msg) => {
+                return Ok(refused(msg));
             }
         }
     }
-    let ctx = fresh_context(cwd);
-    let out = entry.hand.execute(&args, &ctx).await;
+    if name == "glob"
+        && let Some(pat) = args.get("pattern").and_then(Value::as_str)
+    {
+        let pat_path = Path::new(pat);
+        let escapes = pat_path.is_absolute()
+            || pat_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+        if escapes {
+            return Ok(refused(format!(
+                "glob pattern escapes workspace root: {pat}"
+            )));
+        }
+    }
+    let ctx = fresh_context(cwd, read.max_image_mb);
+    let mut out = entry.hand.execute(&args, &ctx).await;
+    out.content = inline_spill(
+        out.spill.as_deref(),
+        ka_engine::hands::secrets::redact(&out.content),
+    );
     let mut content = vec![json!({"type": "text", "text": out.content})];
     for image in &out.images {
         content.push(json!({"type": "image", "data": image.data, "mimeType": image.media_type}));
@@ -427,10 +491,49 @@ async fn call_tool(
     Ok(json!({"content": content, "isError": out.is_error}))
 }
 
+/// A refused call: the reason as an `isError` result.
+fn refused(text: impl Into<String>) -> Value {
+    json!({
+        "content": [{"type": "text", "text": text.into()}],
+        "isError": true,
+    })
+}
+
+/// Replace the `spill://` pointer a hand left for oversized text with
+/// the parked text itself, truncated at [`MAX_INLINED_BYTES`]: an MCP
+/// client has no way to resolve a pointer, so without this the excerpt
+/// ended in a dead reference. The parked file is removed once inlined.
+fn inline_spill(pointer: Option<&str>, redacted: String) -> String {
+    let Some(id) = pointer.and_then(|p| p.strip_prefix("spill://")) else {
+        return redacted;
+    };
+    let path = ka_engine::hands::spills_root().join(id);
+    let full = std::fs::read_to_string(&path).unwrap_or_default();
+    if full.is_empty() {
+        return redacted;
+    }
+    let _ = std::fs::remove_file(&path);
+    // the hand's excerpt carries a numbered window of the head plus the
+    // pointer line: start over from the full text
+    let mut out = String::new();
+    for (i, line) in full.lines().enumerate() {
+        let row = format!("{}\t{line}\n", i + 1);
+        if out.len() + row.len() > MAX_INLINED_BYTES {
+            out.push_str(&format!(
+                "[… truncated at {MAX_INLINED_BYTES} bytes; {} more bytes not shown]\n",
+                full.len() - out.len()
+            ));
+            break;
+        }
+        out.push_str(&row);
+    }
+    ka_engine::hands::secrets::redact(&out)
+}
+
 /// A fresh, stateless per-call context: cwd pinned to the server's
 /// launch directory, sandbox off, snapshots inert, ledger and spill
 /// store brand new (dropped when the call returns).
-fn fresh_context(cwd: &Path) -> HandContext {
+fn fresh_context(cwd: &Path, max_image_mb: u32) -> HandContext {
     HandContext {
         cwd: cwd.to_path_buf(),
         ledger: Arc::new(parking_lot::Mutex::new(Ledger::default())),
@@ -441,7 +544,7 @@ fn fresh_context(cwd: &Path) -> HandContext {
         jobs: Arc::new(ka_engine::hands::jobs::JobTable::new()),
         bash_background_ms: 0,
         bash_output_filter: true,
-        max_image_mb: 5,
+        max_image_mb,
         web_allow_private: false,
         sandbox: ka_sandbox::Policy::Off,
         shell_env: Default::default(),
@@ -727,9 +830,18 @@ mod tests {
             opts: ServeOpts,
             cwd: PathBuf,
         ) -> (Self, tokio::task::JoinHandle<Result<(), String>>) {
+            Self::open_with(opts, ReadPolicy::default(), cwd).await
+        }
+
+        /// `open` over an explicit `[tools.read]` policy.
+        async fn open_with(
+            opts: ServeOpts,
+            read: ReadPolicy,
+            cwd: PathBuf,
+        ) -> (Self, tokio::task::JoinHandle<Result<(), String>>) {
             let (client, server) = duplex(64 * 1024);
             let (server_read, server_write) = tokio::io::split(server);
-            let handle = tokio::spawn(serve(server_read, server_write, opts, cwd));
+            let handle = tokio::spawn(serve(server_read, server_write, opts, read, cwd));
             let (client_read, client_write) = tokio::io::split(client);
             let mut c = Self {
                 writer: client_write,
@@ -815,7 +927,13 @@ mod tests {
         let cwd = temp_dir("parse");
         let (client, server) = duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server);
-        let handle = tokio::spawn(serve(server_read, server_write, ServeOpts::default(), cwd));
+        let handle = tokio::spawn(serve(
+            server_read,
+            server_write,
+            ServeOpts::default(),
+            ReadPolicy::default(),
+            cwd,
+        ));
         let (client_read, client_write) = tokio::io::split(client);
         let mut writer = client_write;
         let mut reader = BufReader::new(client_read).lines();
@@ -841,8 +959,15 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            vec!["read", "glob", "grep", "sessions_search", "session_info"],
-            "the v1 surface is exactly the five read hands"
+            vec![
+                "read",
+                "glob",
+                "grep",
+                "code_map",
+                "sessions_search",
+                "session_info"
+            ],
+            "the v1 surface is exactly the six read hands"
         );
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "{}", t["name"]);
@@ -873,6 +998,230 @@ mod tests {
                 .unwrap()
                 .contains("archive_entry")
         );
+        assert!(
+            by_name("code_map")["inputSchema"]["properties"]["symbol"].is_object(),
+            "code_map exposes its blast-radius mode"
+        );
+    }
+
+    /// The read tier keeps the gate a session would ask for: ka's own
+    /// configuration is refused outright, and every text that does come
+    /// back is secret-redacted — an MCP client must never lift a key.
+    #[tokio::test]
+    async fn read_refuses_protected_paths_and_redacts_secrets() {
+        let cwd = temp_dir("protected");
+        std::fs::create_dir_all(cwd.join(".ka")).unwrap();
+        std::fs::write(
+            cwd.join(".ka/ka.toml"),
+            "[telemetry]\notlp_headers = [[\"Authorization\", \"Bearer sk-ant-api03-FAKE0000000000000000\"]]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cwd.join("note.txt"),
+            "deploy with sk-ant-api03-FAKE0000000000000000 and AKIAIOSFODNN7EXAMPLE\n",
+        )
+        .unwrap();
+        let (mut c, _handle) = TestClient::open(ServeOpts::default(), cwd.clone()).await;
+
+        // the project config could grant itself permissions: refused
+        let resp = c
+            .request(
+                20,
+                "tools/call",
+                json!({"name": "read", "arguments": {"path": ".ka/ka.toml"}}),
+            )
+            .await;
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("ka configuration"), "{text}");
+        assert!(text.contains("protected path"), "{text}");
+        assert!(
+            !text.contains("Bearer"),
+            "the config body never leaves: {text}"
+        );
+        // grep at the same path is refused the same way
+        let resp = c
+            .request(
+                21,
+                "tools/call",
+                json!({"name": "grep", "arguments": {"pattern": "Authorization", "path": ".ka/ka.toml"}}),
+            )
+            .await;
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+
+        // an ordinary file comes back with its secrets redacted
+        let resp = c
+            .request(
+                22,
+                "tools/call",
+                json!({"name": "read", "arguments": {"path": "note.txt"}}),
+            )
+            .await;
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("deploy with"), "{text}");
+        assert!(text.contains("[redacted:anthropic-key]"), "{text}");
+        assert!(text.contains("[redacted:aws-key]"), "{text}");
+        assert!(!text.contains("sk-ant-api03"), "raw key leaked: {text}");
+        assert!(
+            !text.contains("AKIAIOSFODNN7EXAMPLE"),
+            "raw key leaked: {text}"
+        );
+
+        // code_map is exposed, read-only, and confined like the rest
+        std::fs::write(cwd.join("lib.rs"), "pub fn alpha() {}\npub struct Beta;\n").unwrap();
+        let resp = c
+            .request(
+                23,
+                "tools/call",
+                json!({"name": "code_map", "arguments": {"symbol": "alpha"}}),
+            )
+            .await;
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("alpha"),
+            "{}",
+            resp
+        );
+        let resp = c
+            .request(
+                24,
+                "tools/call",
+                json!({"name": "code_map", "arguments": {"path": "/etc"}}),
+            )
+            .await;
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// Text a hand parks on the spill store (an extract over 32 KiB) is
+    /// inlined and truncated at a cap: the old result ended in a
+    /// `spill://` pointer no MCP client can resolve.
+    #[tokio::test]
+    async fn oversized_extracts_are_inlined_instead_of_spilled() {
+        use std::io::Write;
+        let cwd = temp_dir("spill");
+        let text: String = (0..2_000)
+            .map(|i| format!("line {i} of a long extracted payload marker-{i}\n"))
+            .collect();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(text.as_bytes()).unwrap();
+        std::fs::write(cwd.join("big.txt.gz"), encoder.finish().unwrap()).unwrap();
+        let (mut c, _handle) = TestClient::open(ServeOpts::default(), cwd.clone()).await;
+
+        let resp = c
+            .request(
+                25,
+                "tools/call",
+                json!({"name": "read", "arguments": {"path": "big.txt.gz"}}),
+            )
+            .await;
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let out = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!out.contains("spill://"), "no dead pointer: {out}");
+        assert!(
+            out.contains("marker-0"),
+            "the head of the text is there: {out}"
+        );
+        assert!(out.contains("truncated"), "the cut is announced: {out}");
+        assert!(out.len() <= 70 * 1024, "bounded: {} bytes", out.len());
+        // the parked copy is gone — nothing of the file lingers on disk
+        assert!(
+            !ka_engine::hands::spills_root()
+                .read_dir()
+                .map(|entries| entries.flatten().any(|e| {
+                    std::fs::read_to_string(e.path()).is_ok_and(|t| t.contains("marker-1999"))
+                }))
+                .unwrap_or(false),
+            "the inlined spill file must be removed"
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    /// `[tools.read]` rides the surface: `line_hashes` sets the default
+    /// line prefix of `read`, and `max_image_mb` caps image reads.
+    #[tokio::test]
+    async fn read_policy_follows_tools_read_config() {
+        let cwd = temp_dir("policy");
+        std::fs::write(cwd.join("note.txt"), "hello\nworld\n").unwrap();
+        let png = cwd.join("tiny.png");
+        std::fs::write(
+            &png,
+            [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0],
+        )
+        .unwrap();
+
+        // hashes on (the `[tools.read] line_hashes` default): `N:hh<TAB>`
+        let (mut c, _handle) = TestClient::open(ServeOpts::default(), cwd.clone()).await;
+        let resp = c
+            .request(
+                26,
+                "tools/call",
+                json!({"name": "read", "arguments": {"path": "note.txt"}}),
+            )
+            .await;
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("1:"), "hashed prefix by default: {text}");
+        assert!(text.contains("\thello"), "{text}");
+        // images ride as image content under the default cap
+        let resp = c
+            .request(
+                27,
+                "tools/call",
+                json!({"name": "read", "arguments": {"path": "tiny.png"}}),
+            )
+            .await;
+        assert_eq!(resp["result"]["content"][1]["type"], "image", "{resp}");
+        drop(c);
+
+        // hashes off and a 1 MB image cap: the configured policy wins
+        let policy = ReadPolicy {
+            line_hashes: false,
+            max_image_mb: 1,
+        };
+        assert_eq!(
+            ReadPolicy::from_config(
+                &ka_engine::config::Config::parse_layer(
+                    "[tools.read]\nline_hashes = false\nmax_image_mb = 1\n",
+                    "test"
+                )
+                .unwrap()
+            ),
+            policy
+        );
+        let mut big = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        big.extend(std::iter::repeat_n(0u8, 1024 * 1024 + 16));
+        std::fs::write(cwd.join("big.png"), &big).unwrap();
+        let (mut c, _handle) =
+            TestClient::open_with(ServeOpts::default(), policy, cwd.clone()).await;
+        let resp = c
+            .request(
+                28,
+                "tools/call",
+                json!({"name": "read", "arguments": {"path": "note.txt"}}),
+            )
+            .await;
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with("1\thello"), "plain numbering: {text}");
+        let resp = c
+            .request(
+                29,
+                "tools/call",
+                json!({"name": "read", "arguments": {"path": "big.png"}}),
+            )
+            .await;
+        assert_eq!(resp["result"]["isError"], true, "over the 1 MB cap: {resp}");
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("cap"),
+            "{resp}"
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[tokio::test]
@@ -1097,8 +1446,8 @@ mod tests {
     #[tokio::test]
     async fn fresh_context_has_no_shared_state() {
         let cwd = temp_dir("ctx");
-        let a = fresh_context(&cwd);
-        let b = fresh_context(&cwd);
+        let a = fresh_context(&cwd, 5);
+        let b = fresh_context(&cwd, 5);
         assert!(!Arc::ptr_eq(&a.ledger, &b.ledger), "ledgers are per-call");
         assert!(!Arc::ptr_eq(&a.spill, &b.spill), "spills are per-call");
         assert_eq!(a.cwd, cwd);
@@ -1107,13 +1456,16 @@ mod tests {
 
     #[test]
     fn registry_honors_the_tool_filter() {
-        let all = registry(&ServeOpts::default());
-        assert_eq!(all.len(), 5);
+        let all = registry(&ServeOpts::default(), &ReadPolicy::default());
+        assert_eq!(all.len(), 6);
         assert!(all.iter().all(|t| t.def.read_only), "v1 is read-only");
-        let narrowed = registry(&ServeOpts {
-            tools: vec!["grep".to_string(), "nope".to_string()],
-            read_only: false,
-        });
+        let narrowed = registry(
+            &ServeOpts {
+                tools: vec!["grep".to_string(), "nope".to_string()],
+                read_only: false,
+            },
+            &ReadPolicy::default(),
+        );
         let names: Vec<String> = narrowed.iter().map(|t| t.def.name.clone()).collect();
         assert_eq!(names, vec!["grep".to_string()]);
     }

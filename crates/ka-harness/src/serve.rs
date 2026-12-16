@@ -4,13 +4,26 @@
 //!
 //! - `GET /health` → `{"ok":true}`
 //! - `POST /sessions` → spawn an engine → `{"id":"<32 hex chars>"}`;
-//!   optional body `{"resume":"latest"}` or `{"resume":"<strand id/prefix>"}`
+//!   optional body `{"resume":"latest"}` or `{"resume":"<strand id/prefix/name>"}`
 //!   attaches to a strand on disk (replayed over SSE)
-//! - `GET /sessions` → `[{"id","busy","attached","title"}, …]`
-//! - `GET /sessions/{id}` → `{"id","busy","attached","title"}`
+//! - `GET /sessions` → `[{"id","busy","attached","title","name",
+//!   "strand_id","pending_ask"}, …]`
+//! - `GET /sessions/{id}` → `{"id","busy","attached","title","name",
+//!   "strand_id","pending_ask"}` — `pending_ask` is the permission
+//!   ask the engine is parked on (`{"id","questions"}`), or `null`
 //! - `POST /sessions/{id}/prompt` `{"text":...,"schema":...}` → queues
 //!   the turn → `{"ok":true}` (the single writer path — observers have
 //!   no write route)
+//! - `POST /sessions/{id}/answer` `{"id":"<ask id>","choice":<usize>}`
+//!   (or `{"id":...,"answer":"allow"}`) → answers the pending ask →
+//!   `{"ok":true}`; 409 when nothing is pending or the id is stale,
+//!   400 for an out-of-bounds choice or unknown answer
+//! - `POST /sessions/{id}/steer` `{"text":...}` → queues the text for
+//!   the next tool-batch boundary (`Command::Steer`) → `{"ok":true}`
+//! - `POST /sessions/{id}/abort` → aborts the turn → `{"ok":true}`
+//! - `DELETE /sessions/{id}` → retires an idle session (409 while a
+//!   turn runs): the engine ends, subscribers drop, and the
+//!   `MAX_SESSIONS` slot is free again
 //! - `GET /sessions/{id}/events` → SSE stream of ka events as
 //!   `data:` NDJSON lines, each with an `id:` sequence number. Up to
 //!   `MAX_SUBSCRIBERS_PER_SESSION` concurrent subscribers per session
@@ -21,20 +34,29 @@
 //!
 //! Every POST body must carry `Content-Type: application/json`
 //! (415 otherwise) — the header is what forces a CORS preflight, so a
-//! web page cannot drive the loopback server. Session creation is
+//! web page cannot drive the loopback server. `Host`, `Origin`, and
+//! `Content-Length` may appear at most once (400 otherwise): two of
+//! any of them is a request-smuggling shape. Session creation is
 //! capped at `MAX_SESSIONS` (429) and concurrent connections at
 //! `MAX_CONCURRENT_CONNECTIONS` (503).
+//!
+//! Every session registers a `ka board` live marker carrying its
+//! `serve_url`, so `ka board` lists serve sessions and Enter attaches
+//! to them read-only.
 //!
 //! `--token T` enables bearer-token auth on every route; without it the
 //! server binds loopback only (refused otherwise). Both ends honor the
 //! `KA_SERVE_TOKEN` env var as the token fallback.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use ka_dialect::Catalog;
 use ka_engine::{StrandChoice, spawn_full};
-use ka_protocol::{Command, ErrorClass, Event};
+use ka_protocol::{AskId, AskQuestion, Command, ErrorClass, Event};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Mutex, mpsc};
@@ -58,36 +80,15 @@ const MAX_SUBSCRIBERS_PER_SESSION: usize = 16;
 /// session IDs themselves are CSPRNG hex strings, never sequential.
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Generate a 128-bit random hex session ID (32 lowercase hex chars).
-/// Uses `/dev/urandom` on Unix and OS-seeded `RandomState` + SHA-256 as a
-/// portable fallback (e.g. Windows).
-fn new_session_id() -> String {
+/// Generate a 128-bit random hex session ID (32 lowercase hex chars)
+/// from the OS CSPRNG — on every platform, Windows included (the old
+/// fallback hashed `RandomState`, which is not a CSPRNG). `None` when
+/// the OS refuses entropy: a session id must never be predictable, so
+/// creation fails instead.
+fn new_session_id() -> Option<String> {
     let mut bytes = [0u8; 16];
-    let filled = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
-        .is_ok();
-    if !filled {
-        use sha2::{Digest, Sha256};
-        use std::hash::{BuildHasher, Hasher};
-        let mut h = Sha256::new();
-        for _ in 0..4 {
-            let state = std::collections::hash_map::RandomState::new();
-            h.update(state.build_hasher().finish().to_le_bytes());
-        }
-        h.update(
-            SESSION_COUNTER
-                .fetch_add(1, Ordering::Relaxed)
-                .to_le_bytes(),
-        );
-        let digest = h.finalize();
-        bytes.copy_from_slice(&digest[..16]);
-    }
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Constant-time byte slice equality (prevents timing leaks on bearer tokens).
@@ -179,9 +180,21 @@ fn check_unauth_loopback_request(
     Ok(())
 }
 
+/// The permission ask a session's engine is parked on.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct PendingAsk {
+    /// Engine ask id — what `POST /sessions/{id}/answer` must echo.
+    id: String,
+    /// The questions posed (options are index-referenced by `choice`).
+    questions: Vec<AskQuestion>,
+}
+
 struct Session {
     created_order: u64,
-    commands: mpsc::Sender<Command>,
+    /// The engine's command sender. `None` once the session was
+    /// deleted: the channel closes when the last in-flight handler
+    /// drops its clone, and the engine ends with it.
+    commands: Mutex<Option<mpsc::Sender<Command>>>,
     /// Fan-out to every SSE subscriber (plus the ring buffer writer);
     /// each payload carries the event's own seq.
     broadcast: tokio::sync::broadcast::Sender<(u64, Event)>,
@@ -195,6 +208,17 @@ struct Session {
     busy: AtomicBool,
     /// Last known title (for `GET /sessions` listings).
     title: Mutex<String>,
+    /// Memorable strand name (`ka --session <name>`), when the session
+    /// resumed a named strand.
+    name: String,
+    /// Strand id the engine announced at bootstrap (`Event::SessionInfo`).
+    strand_id: Mutex<String>,
+    /// The ask the engine is parked on, if any.
+    pending_ask: Mutex<Option<PendingAsk>>,
+    /// Prompts accepted since the forwarder's last poll → `record_prompt`.
+    prompts: mpsc::UnboundedSender<String>,
+    /// Set by `DELETE`: subscribers drop after the next event.
+    closed: AtomicBool,
 }
 
 impl Session {
@@ -203,6 +227,26 @@ impl Session {
             self.busy.load(Ordering::Relaxed),
             self.attached.load(Ordering::Relaxed),
         )
+    }
+
+    /// A clone of the engine's command sender; `None` once the session
+    /// was deleted.
+    async fn commands(&self) -> Option<mpsc::Sender<Command>> {
+        self.commands.lock().await.clone()
+    }
+
+    /// The public view of one session (`GET /sessions` items and
+    /// `GET /sessions/{id}`).
+    async fn info(&self, id: &str) -> Value {
+        json!({
+            "id": id,
+            "busy": self.busy.load(Ordering::Relaxed),
+            "attached": self.attached.load(Ordering::Relaxed),
+            "title": *self.title.lock().await,
+            "name": self.name,
+            "strand_id": *self.strand_id.lock().await,
+            "pending_ask": *self.pending_ask.lock().await,
+        })
     }
 
     fn broadcast_presence(&self) {
@@ -218,6 +262,24 @@ impl Session {
             self.broadcast_presence();
         }
     }
+
+    /// `DELETE /sessions/{id}`: close the engine's command channel (the
+    /// engine runs `session_end` and its event stream ends, which ends
+    /// the forwarder and drops the live marker), then tell every
+    /// subscriber to drop after this last event.
+    async fn retire(&self) {
+        self.commands.lock().await.take();
+        self.closed.store(true, Ordering::Relaxed);
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.broadcast.send((
+            seq,
+            Event::Error {
+                class: ErrorClass::Internal,
+                retryable: false,
+                message: "session deleted".to_string(),
+            },
+        ));
+    }
 }
 
 /// The synthetic presence event (roadmap 9.6). Additive on the wire;
@@ -230,7 +292,9 @@ fn presence_event(busy: bool, attached: usize) -> Event {
 pub async fn run(
     addr: &str,
     token: Option<String>,
-    configs: &[std::path::PathBuf],
+    configs: &[PathBuf],
+    dialects: &[PathBuf],
+    discovery: bool,
 ) -> Result<ExitCode, String> {
     // env fallback, mirroring `ka attach` so KA_SERVE_TOKEN works on
     // both ends of the connection
@@ -247,6 +311,10 @@ pub async fn run(
              (or set KA_SERVE_TOKEN) to serve on a non-loopback address"
         ));
     }
+    // the full catalog — embedded + `--dialects` overlays (+ local
+    // discovery) — built before binding: a broken overlay fails the
+    // command instead of every session silently defaulting
+    let catalog = crate::build_catalog(dialects, discovery).await?;
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("bind {addr}: {e}"))?;
@@ -254,7 +322,7 @@ pub async fn run(
         ka_sandbox::register_control_port(local.port());
     }
     eprintln!("ka serve listening on {addr}");
-    serve(listener, token, configs.to_vec(), None).await;
+    serve(listener, token, configs.to_vec(), Arc::new(catalog), None).await;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -271,7 +339,8 @@ fn binds_loopback(addr: &str) -> Result<bool, String> {
 async fn serve(
     listener: tokio::net::TcpListener,
     token: Option<String>,
-    configs: Vec<std::path::PathBuf>,
+    configs: Vec<PathBuf>,
+    catalog: Arc<Catalog>,
     base: Option<ka_engine::config::Config>,
 ) {
     // CVE-2026-82533: record the bound control-plane port so sandboxed
@@ -279,6 +348,12 @@ async fn serve(
     if let Ok(local) = listener.local_addr() {
         ka_sandbox::register_control_port(local.port());
     }
+    // what `ka board` attaches to: the live markers carry this URL
+    let serve_url = listener
+        .local_addr()
+        .map(|local| format!("http://{local}"))
+        .ok();
+    let serve_url = Arc::new(serve_url);
     let configs = Arc::new(configs);
     let base = Arc::new(base);
     let sessions: Arc<Mutex<std::collections::HashMap<String, Arc<Session>>>> = Arc::default();
@@ -309,7 +384,9 @@ async fn serve(
             Arc::clone(&sessions),
             token.clone(),
             Arc::clone(&configs),
+            Arc::clone(&catalog),
             Arc::clone(&base),
+            Arc::clone(&serve_url),
             next_id,
             permit,
         ));
@@ -327,8 +404,18 @@ struct Request {
     body: Vec<u8>,
 }
 
+/// Why a request was refused before routing.
+enum Refused {
+    /// The peer went away, stalled, or sent an unreadable request:
+    /// nothing to answer.
+    Drop,
+    /// A readable request this server will not parse leniently:
+    /// answer 400 with the reason.
+    BadRequest(&'static str),
+}
+
 /// Case-insensitive RFC 9110 header lookup in the request head (skipping
-/// the request line).
+/// the request line): the value of the FIRST matching line.
 fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     head.lines().skip(1).find_map(|l| {
         let (k, v) = l.split_once(':')?;
@@ -336,10 +423,31 @@ fn header_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+/// How many header lines carry `name` (case-insensitive).
+fn header_count(head: &str, name: &str) -> usize {
+    head.lines()
+        .skip(1)
+        .filter(|l| {
+            l.split_once(':')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(name))
+        })
+        .count()
+}
+
+/// The headers a request may carry at most once. Two `Host`s, two
+/// `Origin`s, or two `Content-Length`s are request-smuggling shapes: a
+/// front proxy and this server could disagree on which one applies, so
+/// the request is refused whole rather than parsed first-match.
+fn duplicated_header(head: &str) -> Option<&'static str> {
+    ["Host", "Origin", "Content-Length"]
+        .into_iter()
+        .find(|name| header_count(head, name) > 1)
+}
+
 /// Read one request: bounded (1 MB), total-deadline-guarded (15 s across
 /// all reads), UTF-8 tolerant in the body, Content-Length parsed from
-/// the head only.
-async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Request> {
+/// the head only, duplicate `Host`/`Origin`/`Content-Length` refused.
+async fn read_request(socket: &mut tokio::net::TcpStream) -> Result<Request, Refused> {
     use tokio::io::AsyncReadExt;
     /// One request (headers + body) may not exceed this.
     const MAX_REQUEST: usize = 1024 * 1024;
@@ -354,11 +462,11 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Request> {
     let mut tmp = [0u8; 8192];
     loop {
         if buf.len() > MAX_REQUEST {
-            return None;
+            return Err(Refused::Drop);
         }
         let n = match tokio::time::timeout_at(deadline, socket.read(&mut tmp)).await {
-            Err(_) => return None, // total read deadline exceeded
-            Ok(Ok(0)) | Ok(Err(_)) => return None,
+            Err(_) => return Err(Refused::Drop), // total read deadline exceeded
+            Ok(Ok(0)) | Ok(Err(_)) => return Err(Refused::Drop),
             Ok(Ok(n)) => n,
         };
         buf.extend_from_slice(&tmp[..n]);
@@ -370,11 +478,18 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Request> {
         // Content-Length is taken from the HEAD only — a body line
         // containing `content-length:` must not stall the read
         let head = String::from_utf8_lossy(&buf[..head_end]);
+        if let Some(name) = duplicated_header(&head) {
+            return Err(Refused::BadRequest(match name {
+                "Host" => "duplicate Host header",
+                "Origin" => "duplicate Origin header",
+                _ => "duplicate Content-Length header",
+            }));
+        }
         let cl = header_value(&head, "content-length")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(0);
         if cl > MAX_REQUEST {
-            return None;
+            return Err(Refused::Drop);
         }
         if buf.len() >= head_end + 4 + cl {
             break;
@@ -383,10 +498,13 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Request> {
     let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
     let body = buf[head_end + 4..].to_vec();
     let mut lines = head.lines();
-    let request_line = lines.next()?;
+    let Some(request_line) = lines.next() else {
+        return Err(Refused::Drop);
+    };
     let mut parts = request_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let path = parts.next()?.to_string();
+    let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
+        return Err(Refused::Drop);
+    };
     let last_event_id = header_value(&head, "last-event-id").and_then(|v| v.parse::<u64>().ok());
     let bearer = header_value(&head, "authorization").and_then(|v| {
         let (scheme, tok) = v.split_once(char::is_whitespace)?;
@@ -397,9 +515,9 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<Request> {
     let origin = header_value(&head, "origin").map(str::to_string);
     let host = header_value(&head, "host").map(str::to_string);
     let content_type = header_value(&head, "content-type").map(str::to_string);
-    Some(Request {
-        method,
-        path,
+    Ok(Request {
+        method: method.to_string(),
+        path: path.to_string(),
         last_event_id,
         bearer,
         origin,
@@ -415,13 +533,20 @@ async fn handle_connection(
     peer_addr: std::net::SocketAddr,
     sessions: Arc<Mutex<std::collections::HashMap<String, Arc<Session>>>>,
     token: Option<String>,
-    configs: Arc<Vec<std::path::PathBuf>>,
+    configs: Arc<Vec<PathBuf>>,
+    catalog: Arc<Catalog>,
     base: Arc<Option<ka_engine::config::Config>>,
+    serve_url: Arc<Option<String>>,
     _conn_id: u64,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
-    let Some(req) = read_request(&mut socket).await else {
-        return;
+    let req = match read_request(&mut socket).await {
+        Ok(req) => req,
+        Err(Refused::Drop) => return,
+        Err(Refused::BadRequest(reason)) => {
+            respond(&mut socket, 400, &json!({ "error": reason }).to_string()).await;
+            return;
+        }
     };
 
     // bearer token gate (constant-time comparison)
@@ -448,27 +573,33 @@ async fn handle_connection(
         }
     }
 
-    let is_json_content_type = || {
-        req.content_type.as_deref().is_some_and(|ct| {
-            ct.trim()
-                .to_ascii_lowercase()
-                .starts_with("application/json")
-        })
-    };
+    let json_ok = req.content_type.as_deref().is_some_and(|ct| {
+        ct.trim()
+            .to_ascii_lowercase()
+            .starts_with("application/json")
+    });
 
     if req.path == "/sessions" {
         match req.method.as_str() {
+            "POST" if json_ok => {
+                create_session(
+                    &mut socket,
+                    &sessions,
+                    &req.body,
+                    &configs,
+                    &catalog,
+                    &base,
+                    &serve_url,
+                )
+                .await;
+            }
             "POST" => {
-                if !is_json_content_type() {
-                    respond(
-                        &mut socket,
-                        415,
-                        r#"{"error":"content-type must be application/json"}"#,
-                    )
-                    .await;
-                    return;
-                }
-                create_session(&mut socket, &sessions, &req.body, &configs, &base).await;
+                respond(
+                    &mut socket,
+                    415,
+                    r#"{"error":"content-type must be application/json"}"#,
+                )
+                .await;
             }
             "GET" => list_sessions(&mut socket, &sessions).await,
             _ => respond(&mut socket, 404, r#"{"error":"not found"}"#).await,
@@ -483,28 +614,22 @@ async fn handle_connection(
             return;
         };
         match (req.method.as_str(), action) {
-            ("POST", "prompt") => {
-                if !is_json_content_type() {
-                    respond(
-                        &mut socket,
-                        415,
-                        r#"{"error":"content-type must be application/json"}"#,
-                    )
-                    .await;
-                    return;
-                }
-                prompt(&mut socket, &session, &req.body).await;
+            ("POST", "prompt" | "answer" | "steer" | "abort") if !json_ok => {
+                respond(
+                    &mut socket,
+                    415,
+                    r#"{"error":"content-type must be application/json"}"#,
+                )
+                .await;
             }
+            ("POST", "prompt") => prompt(&mut socket, &session, &req.body).await,
+            ("POST", "answer") => answer(&mut socket, &session, &req.body).await,
+            ("POST", "steer") => steer(&mut socket, &session, &req.body).await,
+            ("POST", "abort") => abort(&mut socket, &session).await,
+            ("DELETE", "") => delete(&mut socket, &sessions, id, &session).await,
             ("GET", "events") => stream_events(socket, &session, req.last_event_id).await,
             ("GET", "") => {
-                let (busy, attached) = session.snapshot();
-                let body = json!({
-                    "id": id,
-                    "busy": busy,
-                    "attached": attached,
-                    "title": *session.title.lock().await,
-                })
-                .to_string();
+                let body = session.info(id).await.to_string();
                 respond(&mut socket, 200, &body).await;
             }
             _ => respond(&mut socket, 404, r#"{"error":"not found"}"#).await,
@@ -518,14 +643,17 @@ async fn handle_connection(
 }
 
 /// `POST /sessions`: spawn an engine, start the forwarder, respond id.
+#[allow(clippy::too_many_arguments)]
 async fn create_session(
     socket: &mut tokio::net::TcpStream,
     sessions: &Arc<Mutex<std::collections::HashMap<String, Arc<Session>>>>,
     body: &[u8],
-    configs: &[std::path::PathBuf],
+    configs: &[PathBuf],
+    catalog: &Catalog,
     base: &Option<ka_engine::config::Config>,
+    serve_url: &Option<String>,
 ) {
-    // optional body: {"resume": "latest" | "<strand id/prefix>"}
+    // optional body: {"resume": "latest" | "<strand id/prefix/name>"}
     // (absent = fresh session, today's behavior)
     let resume = std::str::from_utf8(body)
         .ok()
@@ -540,17 +668,23 @@ async fn create_session(
     let resume = match resume {
         Ok(r) => r,
         Err(e) => {
-            respond(socket, 400, &json!({"error": e}).to_string()).await;
+            respond(socket, 400, &json!({ "error": e }).to_string()).await;
             return;
         }
     };
-    let choice = match resume.as_deref() {
-        None => StrandChoice::New,
-        Some("latest") => StrandChoice::Latest,
+    let (choice, name) = match resume.as_deref() {
+        None => (StrandChoice::New, None),
+        Some("latest") => {
+            let name = std::env::current_dir()
+                .ok()
+                .and_then(|cwd| ka_strand::latest(&cwd).ok().flatten())
+                .and_then(|s| s.name);
+            (StrandChoice::Latest, name)
+        }
         Some(id) => match resolve_strand(id) {
-            Ok(choice) => choice,
+            Ok(resolved) => resolved,
             Err(e) => {
-                respond(socket, 400, &json!({"error": e}).to_string()).await;
+                respond(socket, 400, &json!({ "error": e }).to_string()).await;
                 return;
             }
         },
@@ -580,12 +714,18 @@ async fn create_session(
         respond(socket, 429, r#"{"error":"too many sessions"}"#).await;
         return;
     }
+    let Some(id) = new_session_id() else {
+        respond(socket, 503, r#"{"error":"entropy unavailable"}"#).await;
+        return;
+    };
     let mut otel =
         crate::otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), false);
+    let presence_model = cfg.model.clone().unwrap_or_default();
     let ka_engine::EngineHandle {
         commands, events, ..
-    } = spawn_full(cfg, ka_dialect::Catalog::embedded(), choice);
+    } = spawn_full(cfg, catalog.clone(), choice);
     let (broadcast, _) = tokio::sync::broadcast::channel::<(u64, Event)>(256);
+    let (prompts, prompts_rx) = mpsc::unbounded_channel::<String>();
     let mut sessions = sessions.lock().await;
     if sessions.len() >= MAX_SESSIONS {
         drop(sessions);
@@ -593,34 +733,85 @@ async fn create_session(
         return;
     }
     let order = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-    let id = new_session_id();
+    let presence_title = name.clone().unwrap_or_default();
     let session = Arc::new(Session {
         created_order: order,
-        commands,
+        commands: Mutex::new(Some(commands)),
         broadcast: broadcast.clone(),
         ring: Mutex::new(Vec::new()),
         seq: AtomicU64::new(0),
         attached: AtomicUsize::new(0),
         busy: AtomicBool::new(false),
         title: Mutex::new(String::new()),
+        name: name.unwrap_or_default(),
+        strand_id: Mutex::new(String::new()),
+        pending_ask: Mutex::new(None),
+        prompts,
+        closed: AtomicBool::new(false),
     });
     sessions.insert(id.clone(), session.clone());
     drop(sessions);
-    // forwarder: engine mpsc → (ring buffer + broadcast + busy/title
-    // tracking). Runs until the engine's event stream closes.
+    // forwarder: engine mpsc → (ring buffer + broadcast + busy/title/
+    // pending-ask tracking + live marker + telemetry). Runs until the
+    // engine's event stream closes.
+    let presence_cwd = std::env::current_dir().unwrap_or_default();
+    let presence_url = serve_url.clone();
+    let presence_id = id.clone();
     tokio::spawn(async move {
+        // the `ka board` marker starts under the session id; the
+        // engine's bootstrap `SessionInfo` migrates it to the strand id
+        let mut presence = crate::board::PresenceTracker::start(
+            presence_id,
+            &presence_cwd,
+            presence_title,
+            presence_model,
+            presence_url,
+        );
         let mut events = events;
-        while let Some(evt) = events.recv().await {
+        let mut prompts = prompts_rx;
+        loop {
+            let evt = tokio::select! {
+                biased;
+                Some(prompt) = prompts.recv() => {
+                    if let Some(exporter) = &mut otel {
+                        exporter.record_prompt(&prompt);
+                    }
+                    continue;
+                }
+                evt = events.recv() => match evt {
+                    Some(evt) => evt,
+                    None => break,
+                },
+            };
+            while let Ok(prompt) = prompts.try_recv() {
+                if let Some(exporter) = &mut otel {
+                    exporter.record_prompt(&prompt);
+                }
+            }
+            presence.on_event(&evt);
             if let Some(exporter) = &mut otel {
                 exporter.on_event(&evt);
             }
             match &evt {
-                Event::TurnStarted { .. } => session.busy.store(true, Ordering::Relaxed),
+                Event::TurnStarted { .. } => {
+                    session.busy.store(true, Ordering::Relaxed);
+                    *session.pending_ask.lock().await = None;
+                }
                 Event::Idle => {
                     session.busy.store(false, Ordering::Relaxed);
+                    *session.pending_ask.lock().await = None;
                 }
                 Event::Title { title } => {
                     *session.title.lock().await = title.clone();
+                }
+                Event::SessionInfo { id } if !id.is_empty() => {
+                    *session.strand_id.lock().await = id.clone();
+                }
+                Event::Ask { id, questions } => {
+                    *session.pending_ask.lock().await = Some(PendingAsk {
+                        id: id.0.clone(),
+                        questions: questions.clone(),
+                    });
                 }
                 _ => {}
             }
@@ -660,16 +851,7 @@ async fn list_sessions(
     {
         let sessions = sessions.lock().await;
         for (id, s) in sessions.iter() {
-            let (busy, attached) = s.snapshot();
-            rows.push((
-                s.created_order,
-                json!({
-                    "id": id,
-                    "busy": busy,
-                    "attached": attached,
-                    "title": *s.title.lock().await,
-                }),
-            ));
+            rows.push((s.created_order, s.info(id).await));
         }
     }
     rows.sort_by_key(|(order, _)| *order);
@@ -680,28 +862,40 @@ async fn list_sessions(
 
 /// `POST /sessions/{id}/prompt` — the single writer path.
 async fn prompt(socket: &mut tokio::net::TcpStream, session: &Session, body: &[u8]) {
-    let Ok(text) = std::str::from_utf8(body) else {
-        respond(socket, 400, r#"{"error":"bad body"}"#).await;
+    let (text, schema) = match parse_prompt(body) {
+        Ok(parsed) => parsed,
+        Err(status) => {
+            respond(
+                socket,
+                status,
+                match status {
+                    400 => r#"{"error":"bad body"}"#,
+                    _ => r#"{"error":"bad JSON"}"#,
+                },
+            )
+            .await;
+            return;
+        }
+    };
+    let Some(commands) = session.commands().await else {
+        respond(socket, 503, r#"{"error":"engine closed"}"#).await;
         return;
     };
-    let Ok(v) = serde_json::from_str::<Value>(text) else {
-        respond(socket, 400, r#"{"error":"bad JSON"}"#).await;
-        return;
-    };
-    let prompt = v["text"].as_str().unwrap_or_default().to_string();
-    let schema = v.get("schema").cloned();
-    let sent = session
-        .commands
+    // telemetry: record before dispatching to the engine so a fast echo
+    // turn never emits TurnFinished ahead of the prompt text
+    let _ = session.prompts.send(text.clone());
+    if commands
         .send(Command::Prompt {
             allowed_tools: None,
             model: None,
-            text: prompt,
+            text,
             schema,
             images: Vec::new(),
             skills: Vec::new(),
         })
-        .await;
-    if sent.is_err() {
+        .await
+        .is_err()
+    {
         // the engine task is gone (crashed or shut down); a 200 here
         // would silently drop the turn
         respond(socket, 503, r#"{"error":"engine closed"}"#).await;
@@ -710,10 +904,154 @@ async fn prompt(socket: &mut tokio::net::TcpStream, session: &Session, body: &[u
     respond(socket, 200, r#"{"ok":true}"#).await;
 }
 
+/// `{"text": "...", "schema": {...}}` → `(text, schema)`; `Err(status)`.
+fn parse_prompt(body: &[u8]) -> Result<(String, Option<Value>), u16> {
+    let text = std::str::from_utf8(body).map_err(|_| 400u16)?;
+    let v: Value = serde_json::from_str(text).map_err(|_| 400u16)?;
+    let prompt = v["text"].as_str().unwrap_or_default().to_string();
+    Ok((prompt, v.get("schema").cloned()))
+}
+
+/// `POST /sessions/{id}/answer`: answer the ask the engine is parked on.
+/// Body `{"id":"<ask id>","choice":<usize>}` or
+/// `{"id":"<ask id>","answer":"<option label>"}`.
+async fn answer(socket: &mut tokio::net::TcpStream, session: &Session, body: &[u8]) {
+    let Some(v) = parse_json_object(body) else {
+        respond(socket, 400, r#"{"error":"bad body"}"#).await;
+        return;
+    };
+    let Some(ask_id) = v.get("id").and_then(Value::as_str).map(str::to_string) else {
+        respond(socket, 400, r#"{"error":"answer needs the ask \"id\""}"#).await;
+        return;
+    };
+    let pending = session.pending_ask.lock().await.clone();
+    let Some(ask) = pending else {
+        respond(socket, 409, r#"{"error":"no pending ask"}"#).await;
+        return;
+    };
+    if ask.id != ask_id {
+        let body = json!({ "error": format!("ask {ask_id:?} is no longer pending") }).to_string();
+        respond(socket, 409, &body).await;
+        return;
+    }
+    let options = ask
+        .questions
+        .first()
+        .map(|q| q.options.as_slice())
+        .unwrap_or(&[]);
+    let choice = match (
+        v.get("choice").and_then(Value::as_u64),
+        v.get("answer").and_then(Value::as_str),
+    ) {
+        (Some(choice), _) => choice as usize,
+        (None, Some(label)) => match options
+            .iter()
+            .position(|option| option.eq_ignore_ascii_case(label.trim()))
+        {
+            Some(index) => index,
+            None => {
+                let body = json!({ "error": format!("unknown answer {label:?}") }).to_string();
+                respond(socket, 400, &body).await;
+                return;
+            }
+        },
+        (None, None) => {
+            respond(
+                socket,
+                400,
+                r#"{"error":"answer needs \"choice\" or \"answer\""}"#,
+            )
+            .await;
+            return;
+        }
+    };
+    if choice >= options.len() {
+        let body = json!({ "error": format!("choice {choice} out of bounds ({} options)", options.len()) })
+            .to_string();
+        respond(socket, 400, &body).await;
+        return;
+    }
+    let Some(commands) = session.commands().await else {
+        respond(socket, 503, r#"{"error":"engine closed"}"#).await;
+        return;
+    };
+    if commands
+        .send(Command::Answer {
+            question: AskId(ask_id),
+            choice,
+        })
+        .await
+        .is_err()
+    {
+        respond(socket, 503, r#"{"error":"engine closed"}"#).await;
+        return;
+    }
+    *session.pending_ask.lock().await = None;
+    respond(socket, 200, r#"{"ok":true}"#).await;
+}
+
+/// `POST /sessions/{id}/steer`: text for the next tool-batch boundary.
+async fn steer(socket: &mut tokio::net::TcpStream, session: &Session, body: &[u8]) {
+    let Some(text) = parse_json_object(body)
+        .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_string))
+        .filter(|t| !t.trim().is_empty())
+    else {
+        respond(socket, 400, r#"{"error":"steer needs non-empty \"text\""}"#).await;
+        return;
+    };
+    let Some(commands) = session.commands().await else {
+        respond(socket, 503, r#"{"error":"engine closed"}"#).await;
+        return;
+    };
+    if commands.send(Command::Steer { text }).await.is_err() {
+        respond(socket, 503, r#"{"error":"engine closed"}"#).await;
+        return;
+    }
+    respond(socket, 200, r#"{"ok":true}"#).await;
+}
+
+/// `POST /sessions/{id}/abort`: abort the running turn.
+async fn abort(socket: &mut tokio::net::TcpStream, session: &Session) {
+    let Some(commands) = session.commands().await else {
+        respond(socket, 503, r#"{"error":"engine closed"}"#).await;
+        return;
+    };
+    if commands.send(Command::Abort).await.is_err() {
+        respond(socket, 503, r#"{"error":"engine closed"}"#).await;
+        return;
+    }
+    respond(socket, 200, r#"{"ok":true}"#).await;
+}
+
+/// `DELETE /sessions/{id}`: retire an idle session. A running turn is
+/// refused (abort it first): dropping a busy engine would strand the
+/// prompt that is waiting on its response.
+async fn delete(
+    socket: &mut tokio::net::TcpStream,
+    sessions: &Arc<Mutex<std::collections::HashMap<String, Arc<Session>>>>,
+    id: &str,
+    session: &Session,
+) {
+    if session.busy.load(Ordering::Relaxed) {
+        respond(socket, 409, r#"{"error":"session busy — abort it first"}"#).await;
+        return;
+    }
+    sessions.lock().await.remove(id);
+    session.retire().await;
+    respond(socket, 200, r#"{"ok":true}"#).await;
+}
+
+/// A JSON object body, or `None`.
+fn parse_json_object(body: &[u8]) -> Option<Value> {
+    let v: Value = serde_json::from_slice(body).ok()?;
+    v.is_object().then_some(v)
+}
+
 /// Resolve a strand reference (id, prefix, or memorable name) against
-/// the server's cwd, exactly like `ka --session`. `Err` = 400
-/// material.
-fn resolve_strand(id: &str) -> Result<StrandChoice, String> {
+/// the server's cwd, exactly like `ka --session`, to the engine's
+/// strand choice plus the strand's memorable name when it has one.
+/// `Err` = 400 material.
+fn resolve_strand(id: &str) -> Result<(StrandChoice, Option<String>), String> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let matched =
         match ka_strand::resolve_id(&cwd, id).map_err(|e| format!("session lookup: {e}"))? {
@@ -723,7 +1061,10 @@ fn resolve_strand(id: &str) -> Result<StrandChoice, String> {
             other => other,
         };
     match matched {
-        ka_strand::IdMatch::Unique(summary) => Ok(StrandChoice::Path(summary.path)),
+        ka_strand::IdMatch::Unique(summary) => {
+            let name = summary.name.clone();
+            Ok((StrandChoice::Path(summary.path), name))
+        }
         ka_strand::IdMatch::None => Err(format!("no session matches '{id}'")),
         ka_strand::IdMatch::Ambiguous(candidates) => {
             let ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
@@ -739,6 +1080,8 @@ async fn respond(socket: &mut tokio::net::TcpStream, status: u16, body: &str) {
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
+        410 => "Gone",
         415 => "Unsupported Media Type",
         429 => "Too Many Requests",
         503 => "Service Unavailable",
@@ -773,13 +1116,18 @@ async fn sse_write(socket: &mut tokio::net::tcp::OwnedWriteHalf, bytes: &[u8]) -
 /// (skipping at/below `Last-Event-ID`), then the live broadcast; a
 /// presence guard bumps the attached count and broadcasts presence on
 /// arrive/leave. A comment ping keeps idle proxies from dropping the
-/// stream mid-turn.
+/// stream mid-turn. A deleted session tells its subscribers to leave
+/// with one final `session deleted` event.
 async fn stream_events(
     mut socket: tokio::net::TcpStream,
     session: &Arc<Session>,
     last_event_id: Option<u64>,
 ) {
     use tokio::io::AsyncReadExt;
+    if session.closed.load(Ordering::Relaxed) {
+        respond(&mut socket, 410, r#"{"error":"session deleted"}"#).await;
+        return;
+    }
     if session.attached.load(Ordering::Relaxed) >= MAX_SUBSCRIBERS_PER_SESSION {
         respond(&mut socket, 429, r#"{"error":"too many subscribers"}"#).await;
         return;
@@ -883,6 +1231,10 @@ async fn stream_events(
                     // Session Arc, whose sender keeps the channel open
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
+                // a deleted session: the event just sent was the last
+                if session.closed.load(Ordering::Relaxed) {
+                    break;
+                }
             }
         }
     }
@@ -910,21 +1262,43 @@ mod tests {
     // them: `std::env::set_var` is unsafe in edition 2024 and racy
     // across parallel tests in one process.
 
-    use tokio::io::AsyncReadExt;
+    use super::*;
+    use ka_engine::config::{Config, TelemetryConfig};
+    use ka_protocol::Mode;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use tokio::io::AsyncWriteExt;
+    fn embedded() -> Arc<Catalog> {
+        Arc::new(Catalog::embedded())
+    }
 
-    async fn http_get(
+    /// One raw HTTP/1.1 request over a fresh connection: `headers` are
+    /// appended verbatim after `Host` (extra or duplicated headers).
+    async fn http(
         addr: std::net::SocketAddr,
+        method: &str,
         path: &str,
         token: Option<&str>,
+        body: Option<&str>,
+        headers: &str,
     ) -> (u16, String) {
         let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
         let auth = token
             .map(|t| format!("Authorization: Bearer {t}\r\n"))
             .unwrap_or_default();
-        let req =
-            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Connection: close\r\n\r\n");
+        let (content, body) = match body {
+            Some(body) => (
+                format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    body.len()
+                ),
+                body.to_string(),
+            ),
+            None => (String::new(), String::new()),
+        };
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}{content}{headers}Connection: close\r\n\r\n{body}"
+        );
         sock.write_all(req.as_bytes()).await.unwrap();
         let mut buf = Vec::new();
         sock.read_to_end(&mut buf).await.unwrap();
@@ -946,39 +1320,109 @@ mod tests {
         (status, body)
     }
 
+    async fn http_get(
+        addr: std::net::SocketAddr,
+        path: &str,
+        token: Option<&str>,
+    ) -> (u16, String) {
+        http(addr, "GET", path, token, None, "").await
+    }
+
     async fn http_post(
         addr: std::net::SocketAddr,
         path: &str,
         token: Option<&str>,
         body: &str,
     ) -> (u16, String) {
-        let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let auth = token
-            .map(|t| format!("Authorization: Bearer {t}\r\n"))
-            .unwrap_or_default();
-        let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
+        http(addr, "POST", path, token, Some(body), "").await
+    }
+
+    async fn http_delete(addr: std::net::SocketAddr, path: &str) -> (u16, String) {
+        http(addr, "DELETE", path, None, None, "").await
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ka-serve-{tag}-{}-{}",
+            std::process::id(),
+            ka_strand::now_rfc3339().replace(':', "")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Start the server over a forced base config; returns its address.
+    async fn start(base: Option<Config>, catalog: Arc<Catalog>) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(super::serve(listener, None, Vec::new(), catalog, base));
+        addr
+    }
+
+    async fn new_session(addr: std::net::SocketAddr) -> String {
+        let (status, body) = http_post(addr, "/sessions", None, "{}").await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .into()
+    }
+
+    /// Poll `GET /sessions/{id}` until `pred` holds (20 s bound).
+    async fn wait_session(
+        addr: std::net::SocketAddr,
+        id: &str,
+        pred: impl Fn(&Value) -> bool,
+    ) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let (status, body) = http_get(addr, &format!("/sessions/{id}"), None).await;
+            assert_eq!(status, 200, "{body}");
+            let v: Value = serde_json::from_str(&body).unwrap();
+            if pred(&v) {
+                return v;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "session never reached the expected state: {body}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A server whose engine asks before it runs a tool: a scripted
+    /// model whose every other reply is a `bash` tool call, under
+    /// `mode = "ask"`. Strands and live markers land in a temp data dir.
+    async fn asking_server(tag: &str) -> (std::net::SocketAddr, PathBuf) {
+        let dir = temp_dir(tag);
+        ka_strand::set_data_dir_override(Some(dir.join("data")));
+        let call = crate::fake_model::call(
+            "bash",
+            serde_json::json!({"command": "mkdir -p .ka-srv-test && printf '%s%s' serve -ran"}),
         );
-        sock.write_all(req.as_bytes()).await.unwrap();
-        let mut buf = Vec::new();
-        sock.read_to_end(&mut buf).await.unwrap();
-        let text = String::from_utf8_lossy(&buf).into_owned();
-        let status: u16 = text
-            .lines()
-            .next()
-            .unwrap()
-            .split_whitespace()
-            .nth(1)
-            .unwrap()
-            .parse()
-            .unwrap();
-        let body = text
-            .split("\r\n\r\n")
-            .nth(1)
-            .unwrap_or_default()
-            .to_string();
-        (status, body)
+        let done = crate::fake_model::text("all done");
+        let fake = crate::fake_model::start(&[call.clone(), done.clone(), call, done]).await;
+        let catalog =
+            Arc::new(Catalog::merged_embedded_with_overlays([fake.overlay.as_str()]).unwrap());
+        let base = Config {
+            model: Some("test/m".into()),
+            mode: Some(Mode::Ask),
+            ..Config::default()
+        };
+        let addr = start(Some(base), catalog).await;
+        (addr, dir)
+    }
+
+    async fn prompt(addr: std::net::SocketAddr, id: &str, text: &str) {
+        let (status, body) = http_post(
+            addr,
+            &format!("/sessions/{id}/prompt"),
+            None,
+            &json!({ "text": text }).to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
     }
 
     /// Open one SSE stream that reads until aborted; the shared buffer
@@ -1080,6 +1524,10 @@ mod tests {
         }
     }
 
+    async fn live_sessions() -> Vec<ka_strand::presence::LiveSession> {
+        crate::board::collect_sessions(&ka_strand::presence::live_dir(), false).unwrap()
+    }
+
     #[tokio::test]
     async fn serve_routes_health_sessions_prompt_and_auth() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1088,7 +1536,8 @@ mod tests {
             listener,
             Some("sekrit".into()),
             Vec::new(),
-            Some(ka_engine::config::Config::default()),
+            embedded(),
+            Some(Config::default()),
         ));
 
         // health (token required)
@@ -1114,7 +1563,7 @@ mod tests {
         assert_eq!(status, 404);
 
         // prompt a real session (canned engine, no model)
-        let id: String = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
+        let id: String = serde_json::from_str::<Value>(&body).unwrap()["id"]
             .as_str()
             .unwrap()
             .into();
@@ -1141,21 +1590,9 @@ mod tests {
     /// write path stays the one POST route.
     #[tokio::test]
     async fn concurrent_observers_presence_and_listings() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(super::serve(
-            listener,
-            None,
-            Vec::new(),
-            Some(ka_engine::config::Config::default()),
-        ));
+        let addr = start(Some(Config::default()), embedded()).await;
 
-        let (status, body) = http_post(addr, "/sessions", None, "{}").await;
-        assert_eq!(status, 200, "{body}");
-        let id: String = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .into();
+        let id = new_session(addr).await;
 
         // one live observer
         let (first, first_buf) = open_stream(addr, &format!("/sessions/{id}/events"), None).await;
@@ -1163,7 +1600,7 @@ mod tests {
         let _ = wait_contains(&first_buf, "presence", 5).await;
         let (status, body) = http_get(addr, &format!("/sessions/{id}"), None).await;
         assert_eq!(status, 200);
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["attached"].as_u64().unwrap(), 1, "{body}");
 
         // a second concurrent observer streams the same history — the
@@ -1176,7 +1613,7 @@ mod tests {
             "late observer gets history: {second_text}"
         );
         let (_status, body) = http_get(addr, &format!("/sessions/{id}"), None).await;
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["attached"].as_u64().unwrap(), 2, "{body}");
 
         // the first observer also saw replay + presence events
@@ -1196,7 +1633,7 @@ mod tests {
         second.abort();
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
         let (_status, body) = http_get(addr, &format!("/sessions/{id}"), None).await;
-        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["attached"].as_u64().unwrap(), 1, "{body}");
         first.abort();
     }
@@ -1221,45 +1658,18 @@ mod tests {
     /// missing, no duplicated, no mislabeled events.
     #[tokio::test]
     async fn last_event_id_reconnect_replays_from_next_seq() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(super::serve(
-            listener,
-            None,
-            Vec::new(),
-            Some(ka_engine::config::Config::default()),
-        ));
-
-        let (status, body) = http_post(addr, "/sessions", None, "{}").await;
-        assert_eq!(status, 200, "{body}");
-        let id: String = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .into();
+        let addr = start(Some(Config::default()), embedded()).await;
+        let id = new_session(addr).await;
 
         // observer 1: sees turn 1 live
         let (first, first_buf) = open_stream(addr, &format!("/sessions/{id}/events"), None).await;
-        let (status, body) = http_post(
-            addr,
-            &format!("/sessions/{id}/prompt"),
-            None,
-            r#"{"text":"hello"}"#,
-        )
-        .await;
-        assert_eq!(status, 200, "{body}");
+        prompt(addr, &id, "hello").await;
         let text = wait_contains(&first_buf, "turn_finished", 5).await;
         let last_id = sse_pairs(&text).last().map(|(i, _)| *i).unwrap();
 
         // drive a second turn while observer 1 stays live (its events
         // land in the ring + observer 1's stream)
-        let (status, body) = http_post(
-            addr,
-            &format!("/sessions/{id}/prompt"),
-            None,
-            r#"{"text":"again"}"#,
-        )
-        .await;
-        assert_eq!(status, 200, "{body}");
+        prompt(addr, &id, "again").await;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let text = loop {
             let t = String::from_utf8_lossy(&first_buf.lock().await.clone()).into_owned();
@@ -1313,21 +1723,8 @@ mod tests {
     /// wedged/OOM'd the task).
     #[tokio::test]
     async fn huge_last_event_id_does_not_wedge_the_stream() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(super::serve(
-            listener,
-            None,
-            Vec::new(),
-            Some(ka_engine::config::Config::default()),
-        ));
-
-        let (status, body) = http_post(addr, "/sessions", None, "{}").await;
-        assert_eq!(status, 200, "{body}");
-        let id: String = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .into();
+        let addr = start(Some(Config::default()), embedded()).await;
+        let id = new_session(addr).await;
 
         let (task, collected) =
             open_stream_with_last_id(addr, &format!("/sessions/{id}/events"), None, u64::MAX).await;
@@ -1354,14 +1751,7 @@ mod tests {
     /// still routes when the junk byte sits in an unused header).
     #[tokio::test]
     async fn invalid_utf8_in_head_is_handled_cleanly() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(super::serve(
-            listener,
-            None,
-            Vec::new(),
-            Some(ka_engine::config::Config::default()),
-        ));
+        let addr = start(Some(Config::default()), embedded()).await;
 
         // mangled path → clean 404 error, not a panic/reset
         let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1405,26 +1795,446 @@ mod tests {
 
     #[tokio::test]
     async fn non_loopback_bind_without_token_is_refused() {
-        let err = super::run("0.0.0.0:0", None, &[]).await.unwrap_err();
+        let err = super::run("0.0.0.0:0", None, &[], &[], true)
+            .await
+            .unwrap_err();
         assert!(
             err.contains("--token"),
             "error must tell the operator to pass --token: {err}"
         );
     }
 
+    /// Session ids come from the OS CSPRNG on every platform: 32
+    /// lowercase hex chars, never repeated.
+    #[test]
+    fn new_session_ids_are_random_hex_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let id = new_session_id().unwrap();
+            assert_eq!(id.len(), 32, "{id}");
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{id}"
+            );
+            assert!(seen.insert(id), "session ids never repeat");
+        }
+    }
+
+    /// HTTP smuggling defense: a request head carrying `Host`,
+    /// `Origin`, or `Content-Length` twice is refused whole (400) — a
+    /// front proxy and this server must never disagree on which applies.
+    #[tokio::test]
+    async fn duplicate_host_origin_and_content_length_headers_are_rejected() {
+        let addr = start(Some(Config::default()), embedded()).await;
+        for (method, path, body, headers, want) in [
+            (
+                "GET",
+                "/health",
+                None,
+                "Host: evil.example\r\n",
+                "duplicate Host header",
+            ),
+            (
+                "GET",
+                "/health",
+                None,
+                "Origin: http://127.0.0.1\r\nOrigin: http://127.0.0.1\r\n",
+                "duplicate Origin header",
+            ),
+            (
+                "POST",
+                "/sessions",
+                Some("{}"),
+                "Content-Length: 2\r\n",
+                "duplicate Content-Length header",
+            ),
+        ] {
+            let (status, body) = http(addr, method, path, None, body, headers).await;
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&body).unwrap()["error"],
+                want,
+                "{body}"
+            );
+        }
+        // case-insensitive names count too
+        let (status, body) = http(addr, "GET", "/health", None, None, "HOST: 127.0.0.1\r\n").await;
+        assert_eq!(status, 400, "{body}");
+        // one of each is the normal shape
+        let (status, body) = http(
+            addr,
+            "GET",
+            "/health",
+            None,
+            None,
+            "X-Trace: a\r\nX-Trace: b\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "unrelated repeats stay legal: {body}");
+    }
+
+    /// The P0 ask deadlock: a serve session that asks used to park
+    /// forever with no route to answer it. `/answer` resolves the ask
+    /// (by index or by option label), and the session view shows what
+    /// is pending.
+    #[tokio::test]
+    async fn answer_route_resolves_the_pending_ask() {
+        let (addr, dir) = asking_server("answer").await;
+        let id = new_session(addr).await;
+        let idle = wait_session(addr, &id, |v| v["pending_ask"].is_null()).await;
+        assert!(idle["busy"] == false, "{idle}");
+        let (stream, buf) = open_stream(addr, &format!("/sessions/{id}/events"), None).await;
+
+        prompt(addr, &id, "run it").await;
+        let parked = wait_session(addr, &id, |v| !v["pending_ask"].is_null()).await;
+        assert_eq!(parked["busy"], true, "{parked}");
+        assert_eq!(
+            parked["pending_ask"]["questions"][0]["options"],
+            json!(["allow", "always", "deny"])
+        );
+        let ask_id = parked["pending_ask"]["id"].as_str().unwrap().to_string();
+
+        // malformed and stale attempts change nothing
+        let (status, _) = http_post(
+            addr,
+            &format!("/sessions/{id}/answer"),
+            None,
+            r#"{"choice":0}"#,
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _) = http_post(
+            addr,
+            &format!("/sessions/{id}/answer"),
+            None,
+            r#"{"id":"stale","choice":0}"#,
+        )
+        .await;
+        assert_eq!(status, 409);
+        let (status, _) = http_post(
+            addr,
+            &format!("/sessions/{id}/answer"),
+            None,
+            &format!(r#"{{"id":"{ask_id}","choice":9}}"#),
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, _) = http_post(
+            addr,
+            &format!("/sessions/{id}/answer"),
+            None,
+            &format!(r#"{{"id":"{ask_id}","answer":"yolo"}}"#),
+        )
+        .await;
+        assert_eq!(status, 400);
+        let still = wait_session(addr, &id, |v| !v["pending_ask"].is_null()).await;
+        assert_eq!(still["pending_ask"]["id"], ask_id, "{still}");
+
+        // the answer: index form
+        let (status, body) = http_post(
+            addr,
+            &format!("/sessions/{id}/answer"),
+            None,
+            &json!({ "id": ask_id, "choice": 0 }).to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, r#"{"ok":true}"#);
+        let settled = wait_session(addr, &id, |v| {
+            v["busy"] == false && v["pending_ask"].is_null()
+        })
+        .await;
+        assert!(settled["pending_ask"].is_null(), "{settled}");
+        let text = wait_contains(&buf, "serve-ran", 10).await;
+        assert!(
+            text.contains("serve-ran"),
+            "allowing the ask runs the tool: {text}"
+        );
+        // a second answer for the same ask is stale now
+        let (status, _) = http_post(
+            addr,
+            &format!("/sessions/{id}/answer"),
+            None,
+            &json!({ "id": ask_id, "choice": 0 }).to_string(),
+        )
+        .await;
+        assert_eq!(status, 409);
+
+        // the label form denies: the tool never runs this turn
+        prompt(addr, &id, "again").await;
+        let parked = wait_session(addr, &id, |v| !v["pending_ask"].is_null()).await;
+        let ask_id = parked["pending_ask"]["id"].as_str().unwrap().to_string();
+        let (status, body) = http_post(
+            addr,
+            &format!("/sessions/{id}/answer"),
+            None,
+            &json!({ "id": ask_id, "answer": "Deny" }).to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        wait_session(addr, &id, |v| {
+            v["busy"] == false && v["pending_ask"].is_null()
+        })
+        .await;
+        let text = wait_contains(&buf, "turn_finished", 10).await;
+        assert_eq!(
+            text.matches("serve-ran").count(),
+            1,
+            "one allowed run; the denied turn never ran the tool: {text}"
+        );
+        stream.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        ka_strand::set_data_dir_override(None);
+    }
+
+    /// `/abort` ends a turn parked on an ask (pending ask cleared, busy
+    /// cleared); `/steer` forwards non-empty text to the engine.
+    #[tokio::test]
+    async fn abort_clears_a_parked_ask_and_steer_is_forwarded() {
+        let (addr, dir) = asking_server("abort").await;
+        let id = new_session(addr).await;
+        let (stream, buf) = open_stream(addr, &format!("/sessions/{id}/events"), None).await;
+
+        // steer needs text; with text it is accepted
+        let (status, _) = http_post(
+            addr,
+            &format!("/sessions/{id}/steer"),
+            None,
+            r#"{"text":"  "}"#,
+        )
+        .await;
+        assert_eq!(status, 400);
+        let (status, body) = http_post(
+            addr,
+            &format!("/sessions/{id}/steer"),
+            None,
+            r#"{"text":"also check the docs"}"#,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, r#"{"ok":true}"#);
+
+        prompt(addr, &id, "run it").await;
+        wait_session(addr, &id, |v| !v["pending_ask"].is_null()).await;
+        // abort while busy: DELETE is refused until the turn ends
+        let (status, _) = http_delete(addr, &format!("/sessions/{id}")).await;
+        assert_eq!(status, 409);
+        let (status, body) = http_post(addr, &format!("/sessions/{id}/abort"), None, "{}").await;
+        assert_eq!(status, 200, "{body}");
+        let settled = wait_session(addr, &id, |v| {
+            v["busy"] == false && v["pending_ask"].is_null()
+        })
+        .await;
+        assert!(settled["pending_ask"].is_null(), "{settled}");
+        let text = wait_contains(&buf, "turn_finished", 10).await;
+        assert!(
+            !text.contains("serve-ran"),
+            "an aborted ask never runs the tool: {text}"
+        );
+        stream.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        ka_strand::set_data_dir_override(None);
+    }
+
+    /// `DELETE /sessions/{id}` retires an idle session: the table slot
+    /// frees (`MAX_SESSIONS` is no longer a one-way cap), the engine
+    /// and its live marker go away, and subscribers are let go.
+    #[tokio::test]
+    async fn delete_retires_an_idle_session_and_frees_the_slot() {
+        let dir = temp_dir("delete");
+        ka_strand::set_data_dir_override(Some(dir.join("data")));
+        let addr = start(Some(Config::default()), embedded()).await;
+        let id = new_session(addr).await;
+        let (stream, buf) = open_stream(addr, &format!("/sessions/{id}/events"), None).await;
+        let _ = wait_contains(&buf, "replay", 5).await;
+
+        let (status, body) = http_delete(addr, &format!("/sessions/{id}")).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body, r#"{"ok":true}"#);
+        let (_status, body) = http_get(addr, "/sessions", None).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!([]),
+            "{body}"
+        );
+        let (status, _) = http_get(addr, &format!("/sessions/{id}"), None).await;
+        assert_eq!(status, 404);
+        let (status, _) = http_delete(addr, &format!("/sessions/{id}")).await;
+        assert_eq!(status, 404);
+        let (status, _) = http_post(
+            addr,
+            &format!("/sessions/{id}/prompt"),
+            None,
+            r#"{"text":"hi"}"#,
+        )
+        .await;
+        assert_eq!(status, 404);
+
+        // the subscriber gets one final event and the stream ends
+        let text = wait_contains(&buf, "session deleted", 10).await;
+        assert!(text.contains("session deleted"), "{text}");
+        tokio::time::timeout(std::time::Duration::from_secs(10), stream)
+            .await
+            .expect("the subscriber stream ends after a delete")
+            .unwrap();
+        // a fresh subscribe is told the session is gone
+        let (late, _) = open_stream(addr, &format!("/sessions/{id}/events"), None).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), late)
+            .await
+            .expect("a late subscriber is refused")
+            .unwrap();
+        // the engine ended: its live marker is gone
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !live_sessions().await.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the deleted session's live marker must go: {:?}",
+                live_sessions().await
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        // and the slot is free: a new session is created
+        let fresh = new_session(addr).await;
+        assert_ne!(fresh, id);
+        let _ = std::fs::remove_dir_all(&dir);
+        ka_strand::set_data_dir_override(None);
+    }
+
+    /// `GET /sessions` carries the strand's memorable name and id (so
+    /// `ka queue --session <name>` and `ka attach <strand prefix>`
+    /// resolve serve sessions), and every session registers a
+    /// `ka board` live marker carrying the server's URL.
+    #[tokio::test]
+    async fn listing_carries_the_strand_name_and_live_presence_has_the_serve_url() {
+        let dir = temp_dir("name");
+        ka_strand::set_data_dir_override(Some(dir.join("data")));
+        let strand_cwd = std::env::current_dir().unwrap();
+        let mut strand = ka_strand::StrandFile::create(&strand_cwd, None).unwrap();
+        for record in [
+            ka_strand::Record::Name {
+                id: ka_strand::new_record_id(),
+                name: "fix-parser".to_string(),
+            },
+            ka_strand::Record::Message {
+                id: ka_strand::new_record_id(),
+                role: ka_strand::Role::User,
+                content: "fix the parser".to_string(),
+                calls: Vec::new(),
+                results: Vec::new(),
+                thinking: None,
+                images: Vec::new(),
+            },
+        ] {
+            strand.append(record).unwrap();
+        }
+        let strand_id = ka_strand::list(&strand_cwd).unwrap().remove(0).id;
+        let addr = start(Some(Config::default()), embedded()).await;
+
+        let (status, body) = http_post(addr, "/sessions", None, r#"{"resume":"fix-parser"}"#).await;
+        assert_eq!(status, 200, "{body}");
+        let id = serde_json::from_str::<Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let want = json!({
+            "id": id,
+            "busy": false,
+            "attached": 0,
+            "title": "fix the parser",
+            "name": "fix-parser",
+            "strand_id": strand_id,
+            "pending_ask": null,
+        });
+        let v = wait_session(addr, &id, |v| v["strand_id"] == strand_id).await;
+        assert_eq!(v, want, "{v}");
+        let (_status, body) = http_get(addr, "/sessions", None).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!([want]),
+            "{body}"
+        );
+
+        // the live marker: this pid, the strand id, and the server URL
+        // (what `ka board` attaches to)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let live = loop {
+            let live = live_sessions().await;
+            if live.iter().any(|s| s.strand_id == strand_id) {
+                break live;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the serve session must register a live marker: {live:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert_eq!(live.len(), 1, "{live:?}");
+        assert_eq!(live[0].pid, std::process::id());
+        assert_eq!(
+            live[0].serve_url.as_deref(),
+            Some(format!("http://{addr}").as_str())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        ka_strand::set_data_dir_override(None);
+    }
+
+    /// A prompt accepted over HTTP reaches the telemetry exporter
+    /// (`record_prompt`): with content export on, the turn span carries
+    /// the prompt text.
+    #[tokio::test]
+    async fn accepted_prompt_rides_the_telemetry_turn_span() {
+        let dir = temp_dir("otel");
+        ka_strand::set_data_dir_override(Some(dir.join("data")));
+        let sink = dir.join("otel.jsonl");
+        let base = Config {
+            telemetry: TelemetryConfig {
+                file: Some(sink.clone()),
+                include_content: Some(true),
+                ..TelemetryConfig::default()
+            },
+            ..Config::default()
+        };
+        let addr = start(Some(base), embedded()).await;
+        let id = new_session(addr).await;
+        prompt(addr, &id, "telemetry-prompt-marker").await;
+        wait_session(addr, &id, |v| v["busy"] == false).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let text = std::fs::read_to_string(&sink).unwrap_or_default();
+            if text.contains("telemetry-prompt-marker") {
+                assert!(text.contains("gen_ai.input.messages"), "{text}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the prompt must reach the telemetry file: {text}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        ka_strand::set_data_dir_override(None);
+    }
+
     #[tokio::test]
     async fn engine_stream_end_clears_busy_and_broadcasts_presence() {
         let (commands, _rx) = tokio::sync::mpsc::channel(1);
         let (broadcast, mut brx) = tokio::sync::broadcast::channel(4);
+        let (prompts, _prompts_rx) = mpsc::unbounded_channel();
         let session = super::Session {
             created_order: 1,
-            commands,
+            commands: Mutex::new(Some(commands)),
             broadcast,
             ring: tokio::sync::Mutex::new(Vec::new()),
             seq: std::sync::atomic::AtomicU64::new(0),
             attached: std::sync::atomic::AtomicUsize::new(1),
             busy: std::sync::atomic::AtomicBool::new(true),
             title: tokio::sync::Mutex::new(String::new()),
+            name: String::new(),
+            strand_id: tokio::sync::Mutex::new(String::new()),
+            pending_ask: tokio::sync::Mutex::new(None),
+            prompts,
+            closed: std::sync::atomic::AtomicBool::new(false),
         };
         session.close_fixup();
         let (busy, _) = session.snapshot();
@@ -1442,14 +2252,12 @@ mod tests {
     /// creation with the parse error instead of silently defaulting.
     #[tokio::test]
     async fn invalid_config_fails_session_creation() {
-        let dir = std::env::temp_dir().join(format!("ka-serve-cfg-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("cfg");
         let bad = dir.join("bad.toml");
         std::fs::write(&bad, "[tui]\nunknown_key = 1\n").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(super::serve(listener, None, vec![bad], None));
+        tokio::spawn(super::serve(listener, None, vec![bad], embedded(), None));
         let (status, body) = http_post(addr, "/sessions", None, "{}").await;
         assert_eq!(status, 500, "{body}");
         assert!(body.contains("config"), "{body}");
@@ -1460,20 +2268,13 @@ mod tests {
     /// bootstrap Inventory reports the disabled spec.
     #[tokio::test]
     async fn config_features_ride_the_inventory() {
-        let dir = std::env::temp_dir().join(format!("ka-serve-feat-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_dir("feat");
         let good = dir.join("ka.toml");
         std::fs::write(&good, "[features]\ndisable = [\"mcp\"]\n").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(super::serve(listener, None, vec![good], None));
-        let (status, body) = http_post(addr, "/sessions", None, "{}").await;
-        assert_eq!(status, 200, "{body}");
-        let id: String = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .into();
+        tokio::spawn(super::serve(listener, None, vec![good], embedded(), None));
+        let id = new_session(addr).await;
         let (task, collected) = open_stream(addr, &format!("/sessions/{id}/events"), None).await;
         let text = wait_contains(&collected, "disabled", 5).await;
         task.abort();
@@ -1557,7 +2358,8 @@ mod tests {
             listener,
             None,
             Vec::new(),
-            Some(ka_engine::config::Config::default()),
+            embedded(),
+            Some(Config::default()),
         ));
         let (status, _) = http_get(addr, "/health", None).await;
         assert_eq!(status, 200);

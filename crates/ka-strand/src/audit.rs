@@ -25,9 +25,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Record, Role};
 
-/// Hands that spawn a nested voice: a child agent with its own prompt
-/// prefix and its own, separately billed context.
-const SUBAGENT_TOOLS: [&str; 4] = ["delegate", "team", "pathfinder", "tan"];
+/// Hands that spawn a nested voice or a separately billed helper: a
+/// child agent with its own prompt prefix and its own context, or the
+/// `code` hand's classifier round.
+const SUBAGENT_TOOLS: [&str; 6] = [
+    "delegate",
+    "team",
+    "pathfinder",
+    "tan",
+    "external_agent",
+    "code",
+];
 
 /// Tool label for a result whose call id matches no recorded call.
 const UNMATCHED_CALL: &str = "(unmatched)";
@@ -64,6 +72,10 @@ const NO_ACTION_MIN_PCT: f64 = 25.0;
 /// tool calls).
 const ERRORS_MIN: usize = 3;
 const ERRORS_MIN_PCT: f64 = 20.0;
+
+/// Cache churn: strictly more than this share (%, of the cache tokens)
+/// written rather than read, over more turns than [`CACHE_MIN_TURNS`].
+const CACHE_CHURN_MAX_PCT: f64 = 50.0;
 
 /// Every metric the audit derives, shared by one strand's report and by
 /// the fold over several strands. Counts are plain sums; the `_pct`
@@ -121,6 +133,42 @@ pub struct AuditMetrics {
     pub digest_count: usize,
     /// Calls to a [`SUBAGENT_TOOLS`] hand.
     pub subagent_calls: usize,
+    /// Auxiliary model calls the harness made on its own (titles,
+    /// digests, recaps, classifiers, commit subjects…), summed from the
+    /// `x.ka.aux_call` records. Additive on the wire.
+    #[serde(default)]
+    pub aux_calls: usize,
+    /// USD spent by those auxiliary calls (the usage records above are
+    /// primary turns only).
+    #[serde(default)]
+    pub aux_cost_usd: f64,
+    /// Uncached input tokens of the auxiliary calls.
+    #[serde(default)]
+    pub aux_input_tokens: u64,
+    /// Output tokens of the auxiliary calls.
+    #[serde(default)]
+    pub aux_output_tokens: u64,
+    /// Prompt-cache read tokens of the auxiliary calls.
+    #[serde(default)]
+    pub aux_cache_read: u64,
+    /// Tool-argument repairs the harness applied (`x.ka.tool_repair`):
+    /// a malformed call the model had to make again.
+    #[serde(default)]
+    pub tool_repairs: usize,
+    /// Post-edit verification runs recorded (`x.ka.verify_run`).
+    #[serde(default)]
+    pub verify_runs: usize,
+    /// Of those, the ones that failed.
+    #[serde(default)]
+    pub verify_failures: usize,
+    /// Tool calls a crash or an abort cut off, resolved by recovery
+    /// (`x.ka.tool_intent` phase `aborted`).
+    #[serde(default)]
+    pub tool_intents_aborted: usize,
+    /// Tool calls whose `started` intent never closed — the session
+    /// died while they ran.
+    #[serde(default)]
+    pub tool_intents_crashed: usize,
     /// User prompt text in tokens (chars / 4).
     pub est_user_tokens: u64,
     /// Estimated share (0–100) of the prompt tokens that were NOT
@@ -130,6 +178,12 @@ pub struct AuditMetrics {
     /// (the text sizes are chars/4 estimates and can overrun). 0 with
     /// no usage records.
     pub est_scaffold_tax_pct: f64,
+    /// [`AuditMetrics::total_cache_write`] as a share (0–100) of the
+    /// cache tokens; the rest was read back. High churn means the
+    /// prompt cache is rewritten faster than it pays off. 0 with no
+    /// cache traffic. Additive on the wire.
+    #[serde(default)]
+    pub cache_churn_pct: f64,
     /// Data-driven flags, each naming the knobs that address it. Empty
     /// when nothing crossed a threshold.
     pub recommendations: Vec<String>,
@@ -206,6 +260,8 @@ impl AuditMetrics {
     fn finalize(&mut self) {
         let prompt = self.prompt_tokens();
         self.cache_hit_pct = pct(self.total_cache_read, prompt);
+        let cache_traffic = self.total_cache_read.saturating_add(self.total_cache_write);
+        self.cache_churn_pct = pct(self.total_cache_write, cache_traffic);
         let billed_again = prompt.saturating_sub(self.first_sight_tokens());
         self.est_scaffold_tax_pct = pct(billed_again, prompt);
         self.top_bloated_tools = ranked(&self.tool_output_bytes_by_name, TOP_BLOATED);
@@ -239,6 +295,18 @@ impl AuditMetrics {
         self.retry_loops += other.retry_loops;
         self.digest_count += other.digest_count;
         self.subagent_calls += other.subagent_calls;
+        self.aux_calls += other.aux_calls;
+        self.aux_cost_usd += other.aux_cost_usd;
+        self.aux_input_tokens = self.aux_input_tokens.saturating_add(other.aux_input_tokens);
+        self.aux_output_tokens = self
+            .aux_output_tokens
+            .saturating_add(other.aux_output_tokens);
+        self.aux_cache_read = self.aux_cache_read.saturating_add(other.aux_cache_read);
+        self.tool_repairs += other.tool_repairs;
+        self.verify_runs += other.verify_runs;
+        self.verify_failures += other.verify_failures;
+        self.tool_intents_aborted += other.tool_intents_aborted;
+        self.tool_intents_crashed += other.tool_intents_crashed;
         for (tool, calls) in &other.tool_calls_by_name {
             add(&mut self.tool_calls_by_name, tool, *calls);
         }
@@ -265,6 +333,21 @@ impl AuditMetrics {
                 self.cache_hit_pct,
                 self.turns,
                 thousands(self.total_input_tokens),
+            ));
+        }
+
+        if self.turns > CACHE_MIN_TURNS
+            && self.total_cache_write > 0
+            && self.cache_churn_pct > CACHE_CHURN_MAX_PCT
+        {
+            out.push(format!(
+                "cache churn {:.1}% — {} tok written into the cache against {} read: the prompt \
+                 prefix is rewritten faster than it pays off. `[context] cache_firewall` (on by \
+                 default) keeps it cache-stable; `[context] cache_warming = \"idle\"` refreshes \
+                 it between spaced-out turns",
+                self.cache_churn_pct,
+                thousands(self.total_cache_write),
+                thousands(self.total_cache_read),
             ));
         }
 
@@ -303,10 +386,10 @@ impl AuditMetrics {
 
         if self.subagent_calls >= SUBAGENT_MIN_CALLS {
             out.push(format!(
-                "{} (delegate/team/pathfinder/tan) — each child pays its own prompt prefix \
-                 and re-reads files on its own; HarnessTax measured subagents lifting cost \
-                 3.0× with no success-rate gain. Their tokens are not recorded in this \
-                 strand's usage",
+                "{} (delegate/team/pathfinder/tan/external_agent/code) — each child pays its \
+                 own prompt prefix and re-reads files on its own; HarnessTax measured \
+                 subagents lifting cost 3.0× with no success-rate gain. Their tokens are \
+                 not recorded in this strand's usage",
                 tally(self.subagent_calls, "subagent call"),
             ));
         }
@@ -362,11 +445,24 @@ pub fn analyze_records(strand_id: &str, records: &[Record]) -> AuditReport {
     // do reuse ids across turns).
     let mut slots: Vec<Slot<'_>> = Vec::new();
     let mut pending: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    // tool intents opened but never closed: the session died mid-call
+    let mut open_intents: Vec<&str> = Vec::new();
     let (mut user_chars, mut tool_chars) = (0usize, 0usize);
 
     for record in records {
         match record {
-            Record::Digest { .. } => m.digest_count += 1,
+            Record::Digest { .. } => {
+                m.digest_count += 1;
+                open_intents.clear();
+            }
+            Record::Boundary { .. } | Record::Rewind { .. } => open_intents.clear(),
+            Record::Custom { ns, data, .. } => match ns.as_str() {
+                crate::AUX_CALL_NS => fold_aux_call(&mut m, data),
+                crate::TOOL_REPAIR_NS => m.tool_repairs += 1,
+                crate::VERIFY_RUN_NS => fold_verify_run(&mut m, data),
+                crate::NS_TOOL_INTENT => fold_tool_intent(&mut m, data, &mut open_intents),
+                _ => {}
+            },
             Record::Usage {
                 cost,
                 input,
@@ -416,6 +512,9 @@ pub fn analyze_records(strand_id: &str, records: &[Record]) -> AuditReport {
                     }
                 }
                 Role::Tool => {
+                    // a landed result closes its call's intent, the way
+                    // `unfinished_tool_intents` reads it
+                    open_intents.retain(|id| !results.iter().any(|r| r.call_id == *id));
                     for result in results {
                         let answered = pending
                             .get_mut(result.call_id.as_str())
@@ -443,6 +542,8 @@ pub fn analyze_records(strand_id: &str, records: &[Record]) -> AuditReport {
             _ => {}
         }
     }
+
+    m.tool_intents_crashed = open_intents.len();
 
     for slot in &slots {
         if slot.bytes > 0 {
@@ -476,6 +577,76 @@ pub fn analyze_records(strand_id: &str, records: &[Record]) -> AuditReport {
     AuditReport {
         strand_id,
         metrics: m,
+    }
+}
+
+/// Sum one `x.ka.aux_call` record (a `CallLedgerEntry`: kind, model,
+/// tokens, cost) onto the auxiliary totals.
+fn fold_aux_call(m: &mut AuditMetrics, data: &serde_json::Value) {
+    let count = |key: &str| {
+        data.get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    m.aux_calls += 1;
+    m.aux_input_tokens = m.aux_input_tokens.saturating_add(count("input_tokens"));
+    m.aux_output_tokens = m.aux_output_tokens.saturating_add(count("output_tokens"));
+    m.aux_cache_read = m.aux_cache_read.saturating_add(count("cache_read"));
+    if let Some(cost) = data.get("cost_usd").and_then(serde_json::Value::as_f64)
+        && cost.is_finite()
+    {
+        m.aux_cost_usd += cost;
+    }
+}
+
+/// Count one `x.ka.verify_run` record; `ok` is the producer's field,
+/// `passed`/`exit_code` the legacy spellings (the receipt reads the
+/// same ladder).
+fn fold_verify_run(m: &mut AuditMetrics, data: &serde_json::Value) {
+    m.verify_runs += 1;
+    let passed = data
+        .get("ok")
+        .and_then(serde_json::Value::as_bool)
+        .or_else(|| data.get("passed").and_then(serde_json::Value::as_bool))
+        .or_else(|| {
+            data.get("exit_code")
+                .and_then(serde_json::Value::as_i64)
+                .map(|code| code == 0)
+        })
+        .unwrap_or(false);
+    if !passed {
+        m.verify_failures += 1;
+    }
+}
+
+/// Fold one `x.ka.tool_intent` record: `aborted` counts outright; a
+/// `started` intent joins the open set until a `finished` record or a
+/// matching tool result closes it — whatever stays open crashed.
+fn fold_tool_intent<'a>(
+    m: &mut AuditMetrics,
+    data: &'a serde_json::Value,
+    open: &mut Vec<&'a str>,
+) {
+    let phase = data
+        .get("phase")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let id = data
+        .get("call_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    match phase {
+        "aborted" => {
+            m.tool_intents_aborted += 1;
+            open.retain(|open_id| *open_id != id);
+        }
+        "started" => {
+            if !id.is_empty() && !open.contains(&id) {
+                open.push(id);
+            }
+        }
+        "finished" => open.retain(|open_id| *open_id != id),
+        _ => {}
     }
 }
 
@@ -576,14 +747,30 @@ fn rows(m: &AuditMetrics) -> Vec<(&'static str, String)> {
                 tally(m.digest_count, "digest"),
             ]),
         ),
-        ("cost", format!("${:.4}", m.total_cost_usd)),
+        (
+            "cost",
+            if m.aux_calls > 0 {
+                format!(
+                    "${:.4} + ${:.4} aux over {}",
+                    m.total_cost_usd,
+                    m.aux_cost_usd,
+                    tally(m.aux_calls, "harness call")
+                )
+            } else {
+                format!("${:.4}", m.total_cost_usd)
+            },
+        ),
         ("prompt", format!("{} tok", thousands(prompt))),
         (
             "",
             dotted([
                 format!("input {}", thousands(m.total_input_tokens)),
                 format!("cache read {}", thousands(m.total_cache_read)),
-                format!("cache write {}", thousands(m.total_cache_write)),
+                format!(
+                    "cache write {} (churn {:.1}%)",
+                    thousands(m.total_cache_write),
+                    m.cache_churn_pct
+                ),
             ]),
         ),
         (
@@ -667,6 +854,21 @@ fn friction(m: &AuditMetrics) -> String {
     }
     if m.subagent_calls > 0 {
         parts.push(tally(m.subagent_calls, "subagent call"));
+    }
+    if m.tool_repairs > 0 {
+        parts.push(tally(m.tool_repairs, "tool repair"));
+    }
+    if m.tool_intents_aborted > 0 {
+        parts.push(tally(m.tool_intents_aborted, "aborted tool call"));
+    }
+    if m.tool_intents_crashed > 0 {
+        parts.push(tally(m.tool_intents_crashed, "crashed tool call"));
+    }
+    if m.verify_failures > 0 {
+        parts.push(format!(
+            "{} of {} verifications failed",
+            m.verify_failures, m.verify_runs
+        ));
     }
     if parts.is_empty() {
         "none".to_string()
@@ -793,7 +995,9 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
-    use crate::{StoredCall, StoredResult};
+    use crate::{
+        AUX_CALL_NS, NS_TOOL_INTENT, StoredCall, StoredResult, TOOL_REPAIR_NS, VERIFY_RUN_NS,
+    };
     use serde_json::json;
 
     const RID: &str = "r";
@@ -951,6 +1155,8 @@ mod tests {
         assert_eq!(m.prompt_tokens(), 30200);
         // 15000 / 30200, rounded to two decimals
         assert_eq!(m.cache_hit_pct, 49.67);
+        // 10000 of the 25000 cache tokens were written rather than read
+        assert_eq!(m.cache_churn_pct, 40.0);
         // 104,000 bytes of tool text = 26,000 tok; 19 user chars = 4 tok
         assert_eq!(m.tool_calls_total, 2);
         assert_eq!(m.tool_errors, 0);
@@ -1133,6 +1339,163 @@ mod tests {
         assert_eq!(m.tool_errors_by_name["bash"], 3);
     }
 
+    /// The extension records the engine writes beside the transcript:
+    /// auxiliary model calls (tokens and USD), tool-argument repairs,
+    /// verification runs, and the tool intents a crash or abort cut off.
+    #[test]
+    fn custom_records_fold_into_aux_repair_verify_and_intent_counters() {
+        let custom = |ns: &str, data: serde_json::Value| Record::Custom {
+            id: ka_protocol::RecordId(RID.into()),
+            ns: ns.into(),
+            data,
+        };
+        let intent = |call_id: &str, phase: &str| {
+            custom(NS_TOOL_INTENT, json!({"call_id": call_id, "phase": phase}))
+        };
+        let records = [
+            header("s"),
+            // two harness calls: a title and a digest
+            custom(
+                AUX_CALL_NS,
+                json!({"kind": "title", "model": "m", "input_tokens": 900, "output_tokens": 12,
+                       "cache_read": 100, "cost_usd": 0.002, "ts_ms": 1}),
+            ),
+            custom(
+                AUX_CALL_NS,
+                json!({"kind": "digest", "model": "m", "input_tokens": 100, "output_tokens": 500,
+                       "cache_read": 0, "cost_usd": 0.003, "ts_ms": 2}),
+            ),
+            // a malformed call the harness repaired, then a rerun
+            custom(TOOL_REPAIR_NS, json!({"tool": "edit", "repairs": ["old"]})),
+            // three verifications: two pass (producer + legacy field), one fails
+            custom(VERIFY_RUN_NS, json!({"command": "cargo test", "ok": true})),
+            custom(
+                VERIFY_RUN_NS,
+                json!({"command": "make test", "exit_code": 0}),
+            ),
+            custom(VERIFY_RUN_NS, json!({"command": "pytest", "ok": false})),
+            // one call aborted by a crash recovery, one closed cleanly,
+            // and one that was still running when the session died
+            intent("c-aborted", "started"),
+            intent("c-aborted", "aborted"),
+            intent("c-finished", "started"),
+            intent("c-finished", "finished"),
+            intent("c-result", "started"),
+            intent("c-crashed", "started"),
+            assistant("", vec![call("c-result", "bash", json!({"command": "ls"}))]),
+            tool(vec![ok("c-result", "a")]),
+        ];
+        let m = audit(&records).metrics;
+        assert_eq!(m.aux_calls, 2);
+        assert!((m.aux_cost_usd - 0.005).abs() < 1e-9, "{}", m.aux_cost_usd);
+        assert_eq!(m.aux_input_tokens, 1_000);
+        assert_eq!(m.aux_output_tokens, 512);
+        assert_eq!(m.aux_cache_read, 100);
+        // the auxiliary spend never mixes into the turn usage
+        assert_eq!(m.total_cost_usd, 0.0);
+        assert_eq!(m.tool_repairs, 1);
+        assert_eq!((m.verify_runs, m.verify_failures), (3, 1));
+        assert_eq!(m.tool_intents_aborted, 1);
+        // `c-result` closed through its tool result; `c-crashed` never did
+        assert_eq!(m.tool_intents_crashed, 1);
+        // the card shows the harness spend and the friction
+        let text = format_report(&AuditReport {
+            strand_id: "s".into(),
+            metrics: m.clone(),
+        });
+        assert!(
+            text.contains("$0.0000 + $0.0050 aux over 2 harness calls"),
+            "{text}"
+        );
+        assert!(
+            text.contains("1 tool repair · 1 aborted tool call · 1 crashed tool call"),
+            "{text}"
+        );
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("· 1 of 3 verifications failed"), "{text}");
+
+        // a rewind or digest drops the open intents: nothing before it crashed
+        let mut rewound = records.to_vec();
+        rewound.push(Record::Rewind {
+            id: ka_protocol::RecordId(RID.into()),
+            kept_from: ka_protocol::RecordId(RID.into()),
+        });
+        let m = audit(&rewound).metrics;
+        assert_eq!(m.tool_intents_crashed, 0);
+        assert_eq!(m.tool_intents_aborted, 1, "an explicit abort still counts");
+
+        // the fold sums the new counters like every other count
+        let one = audit(&records);
+        let twice = aggregate(&[one.clone(), one]).metrics;
+        assert_eq!(twice.aux_calls, 4);
+        assert_eq!(twice.tool_repairs, 2);
+        assert_eq!(twice.verify_failures, 2);
+        assert_eq!(twice.tool_intents_aborted, 2);
+        assert_eq!(twice.tool_intents_crashed, 2);
+        assert_eq!(twice.aux_input_tokens, 2_000);
+    }
+
+    /// The subagent count follows the hands that spawn separately
+    /// billed work, `external_agent` and the `code` hand included.
+    #[test]
+    fn external_agents_and_code_count_as_subagent_calls() {
+        let records = [
+            header("s"),
+            assistant(
+                "",
+                vec![
+                    call("c1", "external_agent", json!({"agent": "claude"})),
+                    call("c2", "code", json!({"script": "ka.read('a')"})),
+                    call("c3", "read", json!({"path": "a"})),
+                ],
+            ),
+        ];
+        let m = audit(&records).metrics;
+        assert_eq!(m.subagent_calls, 2);
+        assert_eq!(m.tool_calls_total, 3);
+    }
+
+    /// Cache churn — writes against reads — flags on its own, naming
+    /// the knobs that stabilize the prefix.
+    #[test]
+    fn cache_churn_flags_when_writes_rival_reads() {
+        let churn_flag = |m: &AuditMetrics| {
+            flags_of(m)
+                .into_iter()
+                .find(|f| f.starts_with("cache churn"))
+        };
+        let mut m = quiet();
+        m.total_cache_read = 10_000;
+        m.total_cache_write = 10_000;
+        // exactly half written: under the bound
+        assert!(churn_flag(&m).is_none(), "{:?}", flags_of(&m));
+        // twice as much written as read
+        m.total_cache_write = 20_000;
+        m.finalize();
+        assert_eq!(m.cache_churn_pct, 66.67);
+        let flag = churn_flag(&m).unwrap_or_else(|| panic!("{:?}", flags_of(&m)));
+        assert!(
+            flag.starts_with(
+                "cache churn 66.7% — 20,000 tok written into the cache against 10,000 read"
+            ),
+            "{flag}"
+        );
+        assert!(flag.contains("[context] cache_firewall"), "{flag}");
+        assert!(
+            flag.contains("[context] cache_warming = \"idle\""),
+            "{flag}"
+        );
+        // too few turns, or no writes at all: silence
+        m.turns = CACHE_MIN_TURNS;
+        assert!(churn_flag(&m).is_none());
+        m.turns = 10;
+        m.total_cache_write = 0;
+        m.total_cache_read = 0;
+        m.finalize();
+        assert!(churn_flag(&m).is_none());
+        assert_eq!(m.cache_churn_pct, 0.0);
+    }
+
     #[test]
     fn results_pair_with_the_oldest_call_still_waiting_on_their_id() {
         // providers reuse call ids across turns: each result must land
@@ -1292,7 +1655,8 @@ mod tests {
         let flags = flags_of(&m);
         assert_eq!(flags.len(), 1, "{flags:?}");
         assert!(
-            flags[0].starts_with("3 subagent calls (delegate/team/pathfinder/tan)"),
+            flags[0]
+                .starts_with("3 subagent calls (delegate/team/pathfinder/tan/external_agent/code)"),
             "{flags:?}"
         );
         assert!(flags[0].contains("3.0×"), "{flags:?}");
@@ -1419,7 +1783,7 @@ mod tests {
             "  turns        2 user turns · 4 assistant steps · 0 digests",
             "  cost         $0.0150",
             "  prompt       30,200 tok",
-            "               input 5,200 · cache read 15,000 · cache write 10,000",
+            "               input 5,200 · cache read 15,000 · cache write 10,000 (churn\n               40.0%)",
             "  cache hit    49.7% of the prompt read from cache",
             "  scaffold tax ~13.4% of the prompt was re-sent, not first-sight content",
             "  tools        2 calls · 0 errored · 104.0 kB output (~26,000 tok)",

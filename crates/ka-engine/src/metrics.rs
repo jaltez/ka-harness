@@ -183,23 +183,38 @@ fn record_metric_capped(data_dir: &Path, entry: &MetricEntry, cap: u64) {
     let _ = file.write_all(line.as_bytes());
 }
 
+/// The rotated previous generation of the log (`metrics.jsonl.1`).
+pub fn rotated_metrics_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(format!("{METRICS_FILE}.1"))
+}
+
 /// Summarize rule, hook, and skill hit counts in `<data_dir>/metrics.jsonl`
-/// over the last `lookback_days` days.
+/// (and its rotated previous generation `metrics.jsonl.1`) over the last
+/// `lookback_days` days.
 pub fn summarize_metrics(data_dir: &Path, lookback_days: u64) -> MetricSummary {
     summarize_metrics_at(data_dir, lookback_days, now_ms())
 }
 
 /// [`summarize_metrics`] with an explicit reference timestamp (deterministic tests).
+///
+/// Reads BOTH generations: once the 5 MiB rotation demotes the log to
+/// `metrics.jsonl.1`, those hits are still inside the lookback window,
+/// and reading only the primary file made every rule, hook, and skill
+/// look dead on the far side of a rotation.
 pub fn summarize_metrics_at(data_dir: &Path, lookback_days: u64, now_ms: u64) -> MetricSummary {
-    let path = metrics_path(data_dir);
-    let Ok(file) = File::open(&path) else {
-        return MetricSummary::default();
-    };
-    let mut summary = MetricSummary {
-        log_present: true,
-        ..MetricSummary::default()
-    };
     let cutoff_ms = now_ms.saturating_sub(lookback_days.saturating_mul(MS_PER_DAY));
+    let mut summary = MetricSummary::default();
+    summary.log_present = fold_file(&rotated_metrics_path(data_dir), cutoff_ms, &mut summary);
+    summary.log_present |= fold_file(&metrics_path(data_dir), cutoff_ms, &mut summary);
+    summary
+}
+
+/// Add one generation's entries past `cutoff_ms` onto `summary`;
+/// whether the file existed and opened.
+fn fold_file(path: &Path, cutoff_ms: u64, summary: &mut MetricSummary) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
     let reader = BufReader::new(file);
     for line_res in reader.lines() {
         let Ok(line) = line_res else {
@@ -225,7 +240,7 @@ pub fn summarize_metrics_at(data_dir: &Path, lookback_days: u64, now_ms: u64) ->
         };
         *bucket.entry(entry.name).or_insert(0) += 1;
     }
-    summary
+    true
 }
 
 #[cfg(test)]
@@ -418,16 +433,82 @@ mod tests {
             "rotated-off data must leave the primary log: {current}"
         );
 
-        // summarize_metrics_at keeps working over the rotated layout
+        // summarize_metrics_at keeps working over the rotated layout —
+        // and still counts the demoted generation, which is inside the
+        // lookback window like any other recent hit
         let summary = summarize_metrics_at(&dir, 30, now_ms());
         assert!(summary.log_present);
         assert_eq!(summary.rule_hits("bash:gen4"), 1);
-        assert_eq!(
-            summary.rule_hits("bash:gen0"),
-            0,
-            "demoted generation is outside the primary log"
-        );
+        assert_eq!(summary.rule_hits("bash:gen0"), 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Both generations fold into one summary: hits demoted to
+    /// `metrics.jsonl.1` by the 5 MiB rotation still count toward the
+    /// lookback window instead of vanishing from `ka doctor --decay`.
+    #[test]
+    fn summarize_reads_the_rotated_generation_too() {
+        let dir = temp_dir("both-generations");
+        let now = 1_800_000_000_000u64;
+        let entry = |ts_ms: u64, kind: MetricKind, name: &str| {
+            serde_json::to_string(&MetricEntry {
+                ts_ms,
+                kind,
+                name: name.into(),
+                outcome: MetricOutcome::Activated,
+                model: String::new(),
+            })
+            .unwrap()
+        };
+        // the demoted generation: a recent hit, a stale hit, a corrupt line
+        std::fs::write(
+            rotated_metrics_path(&dir),
+            [
+                entry(
+                    now - 3 * MS_PER_DAY,
+                    MetricKind::Rule,
+                    "bash:git push --force*",
+                ),
+                entry(now - 60 * MS_PER_DAY, MetricKind::Rule, "bash:ancient*"),
+                "not json".to_string(),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        // the live log: one more hit on the same rule
+        std::fs::write(
+            metrics_path(&dir),
+            entry(now - MS_PER_DAY, MetricKind::Rule, "bash:git push --force*") + "\n",
+        )
+        .unwrap();
+
+        let summary = summarize_metrics_at(&dir, 30, now);
+        assert!(summary.log_present);
+        assert_eq!(
+            summary.rule_hits("bash:git push --force*"),
+            2,
+            "the rotated hit and the live hit both count"
+        );
+        assert_eq!(
+            summary.rule_hits("bash:ancient*"),
+            0,
+            "lookback still filters"
+        );
+        assert_eq!(summary.corrupt_lines, 1);
+        assert_eq!(summary.total_entries, 2);
+
+        // a rotated generation alone is still a log
+        std::fs::remove_file(metrics_path(&dir)).unwrap();
+        std::fs::write(
+            rotated_metrics_path(&dir),
+            entry(now, MetricKind::Skill, "deploy") + "\n",
+        )
+        .unwrap();
+        let only_rotated = summarize_metrics_at(&dir, 30, now);
+        assert!(only_rotated.log_present);
+        assert_eq!(only_rotated.skill_hits("deploy"), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

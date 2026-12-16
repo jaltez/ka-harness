@@ -1,17 +1,18 @@
 //! The observe-only TUI behind `ka attach` (roadmap 9.6). Renders a
 //! live `ka serve` session over SSE: title bar (session · title),
-//! streaming transcript rows, and a footer with presence chips
-//! (`busy · N attached`) — the ka chrome vocabulary, one file, no
-//! input path to the engine. Prompting stays on the server's HTTP API;
-//! this surface exists to watch.
+//! streaming transcript rows (text, reasoning, tool calls and their
+//! results), a todos side panel, and a footer with presence chips
+//! (`busy · N attached · model · mode · ctx`) — the ka chrome
+//! vocabulary, one file, no input path to the engine. Prompting stays
+//! on the server's HTTP API; this surface exists to watch.
 
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
-use ka_protocol::Event;
+use ka_protocol::{DeltaKind, Event, TodoItem};
 use ratatui::layout::Constraint;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{List, ListItem, Paragraph, Wrap};
 use tokio::sync::mpsc;
 
 /// One rendered transcript row (already display-shaped).
@@ -25,6 +26,13 @@ pub struct Row {
 /// Rows retained before the oldest are drained (unbounded growth guard).
 const MAX_ROWS: usize = 10_000;
 
+/// Width of the todos side panel.
+const TODOS_WIDTH: u16 = 30;
+
+/// The body only splits into transcript + todos once the terminal is
+/// this wide; narrower screens keep the whole body for the transcript.
+const TODOS_MIN_WIDTH: u16 = 72;
+
 /// The observer's whole state — kept pure so the event → row mapping
 /// is testable without a terminal.
 #[derive(Debug, Default)]
@@ -33,11 +41,25 @@ pub struct ObserverState {
     /// Assistant text still being streamed (flushed into rows when the
     /// next tool call / turn boundary arrives).
     pending: String,
+    /// Reasoning still being streamed (flushed into dim rows when the
+    /// next non-thought event arrives).
+    pending_thought: String,
     pub busy: bool,
     pub attached: usize,
     pub session: String,
     pub title: String,
     pub model: String,
+    /// Active permission mode (`Event::ModeChanged`); empty until the
+    /// engine announces one.
+    pub mode: String,
+    /// Last context meter: tokens in context, and the window (0 = unknown).
+    pub context_used: u64,
+    pub context_window: u64,
+    /// The model's live todo list (`Event::Todos`).
+    pub todos: Vec<TodoItem>,
+    /// Row of the newest tool-call header — `CallFinished` marks it red
+    /// when the call failed.
+    last_call_row: Option<usize>,
     /// False once the stream closed (footer shows it).
     pub ended: bool,
 }
@@ -59,9 +81,26 @@ impl ObserverState {
         }
     }
 
-    /// Stream closed: flush the last partial assistant text — it must
-    /// not vanish — and mark the state ended.
+    /// Land the reasoning streamed so far as dim rows under the ✻ head.
+    fn flush_thought(&mut self) {
+        if self.pending_thought.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.pending_thought);
+        for (i, line) in text.lines().enumerate() {
+            let head = if i == 0 {
+                format!("{} ", crate::icons::thought())
+            } else {
+                "  ".to_string()
+            };
+            self.push(format!("{head}{}", cap_width(line)), true, None);
+        }
+    }
+
+    /// Stream closed: flush the last partial assistant text and
+    /// reasoning — neither may vanish — and mark the state ended.
     fn close(&mut self) {
+        self.flush_thought();
         self.flush_pending();
         self.ended = true;
     }
@@ -71,15 +110,35 @@ impl ObserverState {
         if self.rows.len() > MAX_ROWS {
             let excess = self.rows.len() - MAX_ROWS;
             self.rows.drain(..excess);
+            // the marked call row moved with the drain, or fell off
+            self.last_call_row = self.last_call_row.and_then(|i| i.checked_sub(excess));
         }
+    }
+
+    /// Context use as a whole percent of the window; `None` without a
+    /// known window.
+    fn context_pct(&self) -> Option<u64> {
+        (self.context_window > 0)
+            .then(|| self.context_used.saturating_mul(100) / self.context_window)
     }
 }
 
 /// Fold one engine event into observer state (pure; testable).
 pub fn apply_event(state: &mut ObserverState, evt: &Event) {
+    // a thought stream ends at the next non-thought event, the way text
+    // ends at a tool call or a turn boundary
+    if !matches!(
+        evt,
+        Event::Delta {
+            kind: DeltaKind::Thought(_)
+        }
+    ) {
+        state.flush_thought();
+    }
     match evt {
         Event::Replay { messages } => {
             state.rows.clear();
+            state.last_call_row = None;
             for m in messages {
                 if m.digest {
                     state.push("⋯ digest ⋯".to_string(), true, None);
@@ -92,6 +151,18 @@ pub fn apply_event(state: &mut ObserverState, evt: &Event) {
                         Some(Color::Blue),
                     ),
                     "assistant" => {
+                        if let Some(thinking) = &m.thinking
+                            && !thinking.is_empty()
+                        {
+                            for (i, line) in thinking.lines().enumerate() {
+                                let head = if i == 0 {
+                                    format!("{} ", crate::icons::thought())
+                                } else {
+                                    "  ".to_string()
+                                };
+                                state.push(format!("{head}{}", cap_width(line)), true, None);
+                            }
+                        }
                         for line in m.content.lines() {
                             state.push(cap_width(line), false, None);
                         }
@@ -123,6 +194,14 @@ pub fn apply_event(state: &mut ObserverState, evt: &Event) {
         Event::SessionInfo { id } => state.session = id.clone(),
         Event::Title { title } if !title.is_empty() => state.title = title.clone(),
         Event::ModelChanged { selector } => state.model = selector.clone(),
+        Event::ModeChanged { mode } => {
+            state.mode = crate::icons::mode_word(*mode).to_string();
+        }
+        Event::ContextMeter { used, window } => {
+            state.context_used = *used;
+            state.context_window = *window;
+        }
+        Event::Todos { items } => state.todos = items.clone(),
         Event::TurnStarted { .. } => state.busy = true,
         Event::Idle => state.busy = false,
         Event::Presence { busy, attached } => {
@@ -130,8 +209,14 @@ pub fn apply_event(state: &mut ObserverState, evt: &Event) {
             state.attached = *attached;
         }
         Event::Delta {
-            kind: ka_protocol::DeltaKind::Text(t),
+            kind: DeltaKind::Text(t),
         } => state.pending.push_str(t),
+        Event::Delta {
+            kind: DeltaKind::Thought(t),
+        } => state.pending_thought.push_str(t),
+        Event::Delta {
+            kind: DeltaKind::Call { .. },
+        } => {}
         Event::CallStarted { tool, detail, .. } => {
             state.flush_pending();
             state.push(
@@ -139,6 +224,16 @@ pub fn apply_event(state: &mut ObserverState, evt: &Event) {
                 true,
                 None,
             );
+            state.last_call_row = Some(state.rows.len() - 1);
+        }
+        Event::CallFinished { ok, .. } => {
+            // a failed call marks its header; a clean one just forgets it
+            if let Some(row) = state.last_call_row.take()
+                && !*ok
+                && let Some(header) = state.rows.get_mut(row)
+            {
+                header.accent = Some(Color::Red);
+            }
         }
         Event::CallOutput {
             excerpt, is_error, ..
@@ -172,6 +267,7 @@ pub fn apply_event(state: &mut ObserverState, evt: &Event) {
             state.push(format!("✗ {message}"), false, Some(Color::Red));
         }
         Event::DigestStarted => state.push("⋯ digesting context…".to_string(), true, None),
+        Event::DigestFinished { .. } => state.push("⋯ digest complete".to_string(), true, None),
         Event::ShellOutput { command, .. } => state.push(format!("! {command}"), true, None),
         _ => {}
     }
@@ -294,8 +390,8 @@ fn restore(_terminal: ratatui::DefaultTerminal) -> std::io::Result<()> {
     Ok(())
 }
 
-fn draw(
-    terminal: &mut ratatui::DefaultTerminal,
+fn draw<B: ratatui::backend::Backend>(
+    terminal: &mut ratatui::Terminal<B>,
     state: &ObserverState,
     addr: &str,
     scrollback: Option<usize>,
@@ -327,24 +423,13 @@ fn draw(
                 chunks[0],
             );
 
-            // transcript: a scroll window over the rows; None = live tail
-            let height = chunks[1].height as usize;
-            let visible: Vec<Line> = if state.rows.len() <= height {
-                state.rows.iter().map(styled_row).collect::<Vec<_>>()
-            } else {
-                let start = match scrollback {
-                    Some(top) => top.min(state.rows.len() - height),
-                    None => state.rows.len() - height,
-                };
-                state.rows[start..start + height]
-                    .iter()
-                    .map(styled_row)
-                    .collect::<Vec<_>>()
-            };
-            frame.render_widget(
-                Paragraph::new(visible).wrap(Wrap { trim: false }),
-                chunks[1],
-            );
+            // body: the transcript, plus the todo list beside it once
+            // there is room for both
+            let (body, todos) = split_body(chunks[1], state);
+            frame.render_widget(transcript(state, body, scrollback), body);
+            if let Some(area) = todos {
+                frame.render_widget(todo_list(state), area);
+            }
 
             // footer: presence chips + hints
             let busy = if state.busy { "busy" } else { "idle" };
@@ -356,6 +441,12 @@ fn draw(
             if !state.model.is_empty() {
                 footer.push_str(&format!(" · {}", state.model));
             }
+            if !state.mode.is_empty() {
+                footer.push_str(&format!(" · {}", state.mode));
+            }
+            if let Some(pct) = state.context_pct() {
+                footer.push_str(&format!(" · ctx {pct}%"));
+            }
             if state.ended {
                 footer.push_str(" · stream ended");
             }
@@ -366,6 +457,62 @@ fn draw(
             );
         })
         .map(|_| ())
+}
+
+/// Where the body goes: the whole area while no todos exist (or the
+/// terminal is too narrow), else the transcript with a todos panel
+/// beside it.
+fn split_body(
+    area: ratatui::layout::Rect,
+    state: &ObserverState,
+) -> (ratatui::layout::Rect, Option<ratatui::layout::Rect>) {
+    if state.todos.is_empty() || area.width < TODOS_MIN_WIDTH {
+        return (area, None);
+    }
+    let split =
+        ratatui::layout::Layout::horizontal([Constraint::Min(1), Constraint::Length(TODOS_WIDTH)])
+            .split(area);
+    (split[0], Some(split[1]))
+}
+
+/// The transcript: a scroll window over the rows; `None` = live tail.
+fn transcript<'a>(
+    state: &'a ObserverState,
+    area: ratatui::layout::Rect,
+    scrollback: Option<usize>,
+) -> Paragraph<'a> {
+    let height = area.height as usize;
+    let visible: Vec<Line> = if state.rows.len() <= height {
+        state.rows.iter().map(styled_row).collect::<Vec<_>>()
+    } else {
+        let start = match scrollback {
+            Some(top) => top.min(state.rows.len() - height),
+            None => state.rows.len() - height,
+        };
+        state.rows[start..start + height]
+            .iter()
+            .map(styled_row)
+            .collect::<Vec<_>>()
+    };
+    Paragraph::new(visible).wrap(Wrap { trim: false })
+}
+
+/// The todo panel: a dim header, then `[x]`/`[ ]` rows in display order.
+fn todo_list(state: &ObserverState) -> List<'_> {
+    let mut items = vec![ListItem::new(Line::styled(
+        " todos",
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD),
+    ))];
+    for item in &state.todos {
+        let mark = match item.state {
+            ka_protocol::TodoState::Done => "[x]",
+            ka_protocol::TodoState::Pending => "[ ]",
+        };
+        items.push(ListItem::new(format!("{mark} {}", cap_width(&item.text))));
+    }
+    List::new(items)
 }
 
 fn styled_row(row: &Row) -> Line<'static> {
@@ -386,6 +533,33 @@ mod tests {
 
     fn replay(messages: Vec<ka_protocol::ReplayedMessage>) -> Event {
         Event::Replay { messages }
+    }
+
+    fn turn_finished() -> Event {
+        Event::TurnFinished {
+            stop: ka_protocol::Stop::Done,
+            usage: Default::default(),
+        }
+    }
+
+    /// Everything a terminal would show, row by row.
+    fn screen(state: &ObserverState) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+        draw(&mut terminal, state, "127.0.0.1:8417", None).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let width = buffer.area.width as usize;
+        buffer
+            .content
+            .chunks(width)
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
     }
 
     #[test]
@@ -422,16 +596,10 @@ mod tests {
         apply_event(
             &mut state,
             &Event::Delta {
-                kind: ka_protocol::DeltaKind::Text("partial answer".into()),
+                kind: DeltaKind::Text("partial answer".into()),
             },
         );
-        apply_event(
-            &mut state,
-            &Event::TurnFinished {
-                stop: ka_protocol::Stop::Done,
-                usage: Default::default(),
-            },
-        );
+        apply_event(&mut state, &turn_finished());
         assert!(state.rows.iter().any(|r| r.text.contains("partial answer")));
         // presence chips drive the footer state
         apply_event(
@@ -464,6 +632,175 @@ mod tests {
         );
     }
 
+    /// The observer shows what the session is: reasoning, the context
+    /// meter, the permission mode, the todo list, and which tool calls
+    /// failed.
+    #[test]
+    fn thought_context_mode_todos_and_failed_calls_are_shown() {
+        let mut state = ObserverState::new("s");
+        apply_event(
+            &mut state,
+            &Event::Delta {
+                kind: DeltaKind::Thought("weighing ".into()),
+            },
+        );
+        apply_event(
+            &mut state,
+            &Event::Delta {
+                kind: DeltaKind::Thought("options".into()),
+            },
+        );
+        assert!(state.rows.is_empty(), "streaming thought stays pending");
+        // a text delta after the thought lands the thought rows first
+        apply_event(
+            &mut state,
+            &Event::Delta {
+                kind: DeltaKind::Text("here is the answer".into()),
+            },
+        );
+        let thought = state.rows[0].text.clone();
+        assert!(
+            thought.contains("weighing options") && thought.contains(&crate::icons::thought()),
+            "{thought}"
+        );
+        assert!(state.rows[0].dim, "reasoning renders dim");
+
+        // context meter + mode ride the footer chips
+        apply_event(
+            &mut state,
+            &Event::ContextMeter {
+                used: 50_000,
+                window: 200_000,
+            },
+        );
+        apply_event(
+            &mut state,
+            &Event::ModeChanged {
+                mode: ka_protocol::Mode::Ask,
+            },
+        );
+        assert_eq!(
+            (state.context_used, state.context_window),
+            (50_000, 200_000)
+        );
+        assert_eq!(state.mode, "ask");
+        assert_eq!(state.context_pct(), Some(25));
+
+        // todos: whole-list replacement
+        apply_event(
+            &mut state,
+            &Event::Todos {
+                items: vec![TodoItem {
+                    text: "ship it".into(),
+                    state: ka_protocol::TodoState::Done,
+                    confidence: None,
+                }],
+            },
+        );
+        assert_eq!(state.todos.len(), 1);
+
+        // a failed call marks its header row; a clean one does not
+        apply_event(
+            &mut state,
+            &Event::CallStarted {
+                tool: "bash".into(),
+                id: "c9".into(),
+                detail: "cargo test".into(),
+            },
+        );
+        apply_event(
+            &mut state,
+            &Event::CallOutput {
+                tool: "bash".into(),
+                id: "c9".into(),
+                excerpt: "error: linking failed".into(),
+                is_error: true,
+                spill: None,
+            },
+        );
+        apply_event(&mut state, &turn_finished());
+        apply_event(
+            &mut state,
+            &Event::CallFinished {
+                tool: "bash".into(),
+                id: "c9".into(),
+                ok: false,
+            },
+        );
+        let header = state
+            .rows
+            .iter()
+            .find(|r| r.text.contains("cargo test"))
+            .unwrap();
+        assert_eq!(header.accent, Some(Color::Red), "a failed call turns red");
+        apply_event(
+            &mut state,
+            &Event::CallStarted {
+                tool: "read".into(),
+                id: "c10".into(),
+                detail: "src/lib.rs".into(),
+            },
+        );
+        apply_event(
+            &mut state,
+            &Event::CallFinished {
+                tool: "read".into(),
+                id: "c10".into(),
+                ok: true,
+            },
+        );
+        let clean = state
+            .rows
+            .iter()
+            .find(|r| r.text.contains("src/lib.rs"))
+            .unwrap();
+        assert_eq!(clean.accent, None, "a clean call stays unmarked");
+
+        // the screen carries the chips and the todo panel
+        apply_event(
+            &mut state,
+            &Event::Presence {
+                busy: false,
+                attached: 1,
+            },
+        );
+        let rows = screen(&state);
+        let footer = rows.last().unwrap();
+        assert!(footer.contains("· ask · ctx 25%"), "{footer}");
+        assert!(footer.contains("1 attached"), "{footer}");
+        assert!(rows.iter().any(|r| r.contains("[x] ship it")), "{rows:?}");
+        assert!(
+            rows.iter().any(|r| r.contains("here is the answer")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.contains(&crate::icons::thought())),
+            "{rows:?}"
+        );
+    }
+
+    /// Replay rows carry the thinking the strand recorded.
+    #[test]
+    fn replay_renders_recorded_thinking() {
+        let mut state = ObserverState::new("s");
+        apply_event(
+            &mut state,
+            &replay(vec![ka_protocol::ReplayedMessage {
+                role: "assistant".into(),
+                content: "answer".into(),
+                digest: false,
+                thinking: Some("first principles".into()),
+                calls: vec![],
+            }]),
+        );
+        let thinking = state.rows[0].text.clone();
+        assert!(
+            thinking.contains("first principles") && thinking.contains(&crate::icons::thought()),
+            "{thinking}"
+        );
+        assert_eq!(state.rows[1].text, "answer");
+    }
+
     #[test]
     fn close_flushes_the_partial_tail() {
         // the engine stream died mid-text: the partial row must land,
@@ -472,12 +809,23 @@ mod tests {
         apply_event(
             &mut state,
             &Event::Delta {
-                kind: ka_protocol::DeltaKind::Text("partial tail".into()),
+                kind: DeltaKind::Thought("half a thought".into()),
+            },
+        );
+        apply_event(
+            &mut state,
+            &Event::Delta {
+                kind: DeltaKind::Text("partial tail".into()),
             },
         );
         assert!(state.rows.is_empty(), "streaming text stays pending");
         state.close();
         assert!(state.ended);
+        assert!(
+            state.rows.iter().any(|r| r.text.contains("half a thought")),
+            "the partial thought must not vanish on close: {:?}",
+            state.rows
+        );
         assert!(
             state.rows.iter().any(|r| r.text.contains("partial tail")),
             "the last partial assistant text must not vanish on close"
@@ -512,16 +860,10 @@ mod tests {
         apply_event(
             &mut state,
             &Event::Delta {
-                kind: ka_protocol::DeltaKind::Text("x".repeat(400)),
+                kind: DeltaKind::Text("x".repeat(400)),
             },
         );
-        apply_event(
-            &mut state,
-            &Event::TurnFinished {
-                stop: ka_protocol::Stop::Done,
-                usage: Default::default(),
-            },
-        );
+        apply_event(&mut state, &turn_finished());
         let capped = state
             .rows
             .iter()
@@ -535,5 +877,23 @@ mod tests {
         }
         assert_eq!(state.rows.len(), MAX_ROWS);
         assert_eq!(state.rows[0].text, "r5");
+    }
+
+    /// The todo panel needs room: a narrow body keeps the transcript.
+    #[test]
+    fn todos_panel_only_when_there_is_room() {
+        let mut state = ObserverState::new("s");
+        let wide = ratatui::layout::Rect::new(0, 0, 100, 10);
+        assert_eq!(split_body(wide, &state), (wide, None), "no todos, no panel");
+        state.todos = vec![TodoItem {
+            text: "one".into(),
+            state: ka_protocol::TodoState::Pending,
+            confidence: None,
+        }];
+        let (body, todos) = split_body(wide, &state);
+        assert_eq!(todos.map(|t| t.width), Some(TODOS_WIDTH));
+        assert_eq!(body.width, 100 - TODOS_WIDTH);
+        let narrow = ratatui::layout::Rect::new(0, 0, 40, 10);
+        assert_eq!(split_body(narrow, &state), (narrow, None));
     }
 }
