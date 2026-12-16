@@ -78,5 +78,10 @@ required-features = ["test-util"]
 name = "feature_contracts"
 required-features = ["test-util"]
 
+# untrusted_repo_gate drives the same trust redirection.
+[[test]]
+name = "untrusted_repo_gate"
+required-features = ["test-util"]
+
 [lints]
 workspace = true

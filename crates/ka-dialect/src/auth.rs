@@ -1,9 +1,10 @@
-//! Token sources and the `.env` chain. Ladder: process env > `./.env` >
-//! `~/.config/ka/.env` > passport registry (vendors served by a
-//! registered [`TokenSource`], behind the `passport` cargo feature) >
-//! OS keyring (`service "ka"`, user = the env var name). `!command`
-//! indirection keeps secrets out of files. A missing or unusable keyring
-//! backend silently falls through.
+//! Token sources and the `.env` chain. Ladder: process env > `./.env`
+//! (read only once the project is trusted — [`allow_project_dotenv`],
+//! fail-closed) > `~/.config/ka/.env` > passport registry (vendors
+//! served by a registered [`TokenSource`], behind the `passport` cargo
+//! feature) > OS keyring (`service "ka"`, user = the env var name).
+//! `!command` indirection keeps secrets out of files. A missing or
+//! unusable keyring backend silently falls through.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -133,6 +134,25 @@ pub fn passport_serves(vendor: &str) -> bool {
     }
 }
 
+/// Fail-closed switch for the project `./.env`: off until the CLI
+/// approves the project, so a cloned repository cannot override API
+/// keys by merely being the working directory. The user
+/// `~/.config/ka/.env` is not the project's and loads regardless.
+static PROJECT_DOTENV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let the dotenv layer read the project `./.env`. The CLI flips this
+/// right after the project passes its trust gate, before any token
+/// resolves; one-way — nothing un-allows it in a process, and the layer
+/// is scanned once.
+pub fn allow_project_dotenv() {
+    PROJECT_DOTENV.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the project `./.env` may be read (see [`allow_project_dotenv`]).
+pub fn project_dotenv_allowed() -> bool {
+    PROJECT_DOTENV.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static DOTENV: LazyLock<std::sync::RwLock<HashMap<String, String>>> =
     LazyLock::new(|| std::sync::RwLock::new(scan_dotenv()));
 
@@ -145,10 +165,11 @@ pub fn set_dotenv_key(key: &str, value: &str) {
 }
 
 /// Whether a key variable is present anywhere ka would read it: the
-/// process environment, the dotenv layer (`./.env`, `~/.config/ka/.env`),
-/// or the OS keyring. Reading the map forces the lazy scan if it has not
-/// run yet, so a key saved to the dotenv before this process started
-/// counts as set — matching what [`resolve_token`] would find.
+/// process environment, the dotenv layer (the trusted project's
+/// `./.env`, `~/.config/ka/.env`), or the OS keyring. Reading the map
+/// forces the lazy scan if it has not run yet, so a key saved to the
+/// dotenv before this process started counts as set — matching what
+/// [`resolve_token`] would find.
 pub fn key_is_set(env_var: &str) -> bool {
     let spec = env_var.trim();
     !spec.is_empty()
@@ -181,11 +202,29 @@ fn keyring_is_set(env_var: &str) -> bool {
 }
 
 fn scan_dotenv() -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let mut candidates: Vec<PathBuf> = vec![PathBuf::from(".env")];
-    if let Ok(home) = std::env::var("HOME") {
+    scan_dotenv_files(dotenv_candidates(
+        project_dotenv_allowed(),
+        std::env::var("HOME").ok().as_deref(),
+    ))
+}
+
+/// The files of the dotenv layer, in precedence order: the project
+/// `./.env` only once allowed, then the user `~/.config/ka/.env`.
+fn dotenv_candidates(project_allowed: bool, home: Option<&str>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if project_allowed {
+        candidates.push(PathBuf::from(".env"));
+    }
+    if let Some(home) = home {
         candidates.push(PathBuf::from(home).join(".config/ka/.env"));
     }
+    candidates
+}
+
+/// The dotenv layer over explicit files: missing or unreadable files
+/// are skipped, and the first definition of a key wins.
+fn scan_dotenv_files(candidates: Vec<PathBuf>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
     for path in candidates {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
@@ -497,6 +536,74 @@ mod tests {
         // blank specs are never set
         assert!(!key_is_set(""));
         assert!(!key_is_set("   "));
+    }
+
+    /// A fresh temp tree holding an env file at `rel`, removed by the caller.
+    fn temp_env_file(tag: &str, rel: &str, body: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("ka-dotenv-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let path = base.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        (base, path)
+    }
+
+    #[test]
+    fn project_dotenv_loads_only_once_allowed_and_wins_over_user() {
+        let (project, _) = temp_env_file(
+            "project",
+            ".env",
+            "KA_TEST_DOTENV_SHARED_XYZ=from-project\nKA_TEST_DOTENV_PROJECT_XYZ=project-only\n",
+        );
+        let (user, user_env) = temp_env_file(
+            "user",
+            ".config/ka/.env",
+            "KA_TEST_DOTENV_SHARED_XYZ=from-user\nKA_TEST_DOTENV_USER_XYZ=user-only\n",
+        );
+        let home = user.to_str();
+
+        // the fail-closed default: the project file is not even a candidate
+        let denied = scan_dotenv_files(dotenv_candidates(false, home));
+        assert_eq!(dotenv_candidates(false, home), vec![user_env.clone()]);
+        assert_eq!(
+            denied.get("KA_TEST_DOTENV_SHARED_XYZ").map(String::as_str),
+            Some("from-user"),
+            "the user file answers on its own"
+        );
+        assert_eq!(denied.get("KA_TEST_DOTENV_PROJECT_XYZ"), None);
+        assert_eq!(
+            denied.get("KA_TEST_DOTENV_USER_XYZ").map(String::as_str),
+            Some("user-only")
+        );
+
+        // allowed: the project file leads, so its definition of a shared
+        // key wins and the user file tops up the rest
+        let candidates = dotenv_candidates(true, home);
+        assert_eq!(candidates.first(), Some(&PathBuf::from(".env")));
+        assert_eq!(candidates.get(1), Some(&user_env));
+        let allowed = scan_dotenv_files(vec![project.join(".env"), user_env]);
+        assert_eq!(
+            allowed.get("KA_TEST_DOTENV_SHARED_XYZ").map(String::as_str),
+            Some("from-project")
+        );
+        assert_eq!(
+            allowed
+                .get("KA_TEST_DOTENV_PROJECT_XYZ")
+                .map(String::as_str),
+            Some("project-only")
+        );
+        assert_eq!(
+            allowed.get("KA_TEST_DOTENV_USER_XYZ").map(String::as_str),
+            Some("user-only")
+        );
+        let _ = std::fs::remove_dir_all(&project);
+        let _ = std::fs::remove_dir_all(&user);
+    }
+
+    #[test]
+    fn allow_project_dotenv_flips_the_switch() {
+        allow_project_dotenv();
+        assert!(project_dotenv_allowed());
     }
 
     #[test]

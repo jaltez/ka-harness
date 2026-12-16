@@ -3260,12 +3260,19 @@ async fn ext07_turns(
     );
     drop(requests);
     // turn 3: a 2-token budget truncates the body with the note (the
-    // file is re-read every prompt assembly)
+    // file is re-read every prompt assembly). Rewriting the pinned
+    // skill is drift — the project reads as untrusted until approved
+    // again, exactly as after a `git pull`.
     std::fs::write(
         skill.join("SKILL.md"),
         "---\ndisable-model-invocation: true\nmax_tokens: 2\n---\nbody that cannot fit",
     )
     .unwrap();
+    assert!(
+        !ka_engine::trust::project_trusted(&dir),
+        "a rewritten pinned skill closes the gate"
+    );
+    ka_engine::trust::approve(&dir);
     let _ = run_turn(&mut voice, "again", None).await;
     let requests = sys.requests.lock();
     assert_eq!(requests.len(), 3, "three system prompts captured");

@@ -53,8 +53,9 @@ struct Cli {
     /// Skip local-endpoint discovery probes
     #[arg(long)]
     no_discovery: bool,
-    /// Trust the project root's .ka/ka.toml (nearest .git ancestor;
-    /// stores the decision)
+    /// Trust the project root (nearest .git ancestor) without asking:
+    /// its instructions, MEMORY.md, .env, .ka/ config, skills and hooks
+    /// load, and the decision is stored
     #[arg(long)]
     trust: bool,
     /// Resume and RE-SEND the prompt of the last interrupted turn
@@ -1152,13 +1153,24 @@ fn trusted_project_cwd(trusted: bool) -> Option<PathBuf> {
     }
 }
 
+/// The non-prompting trust decision for surfaces that must never ask
+/// (servers, listings, diagnostics): the project layer — and its
+/// `.env` — load only when the store already trusts the project, drift
+/// included. Nothing is approved here.
+fn trusted_project_silent(cwd: &std::path::Path) -> bool {
+    let trusted = ka_engine::trust::project_trusted(cwd);
+    if trusted {
+        ka_dialect::auth::allow_project_dotenv();
+    }
+    trusted
+}
+
 /// Config chain for the non-CLI surfaces (`serve`, `acp`): defaults <
 /// user < project (trusted, non-interactive — a server must never
 /// prompt) < extra `--config` files < env. No CLI model/mode/feature
 /// flags: those belong to the interactive surface.
 fn load_surface_config(configs: &[PathBuf], cwd: &std::path::Path) -> Result<Config, String> {
-    let project =
-        ka_engine::trust::project_trusted(&ka_engine::project_root(cwd)).then(|| cwd.to_path_buf());
+    let project = trusted_project_silent(cwd).then(|| cwd.to_path_buf());
     load_config(
         configs,
         None,
@@ -2001,9 +2013,52 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// The working directory, `.` when it cannot be resolved.
+fn current_dir() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
 fn trust_for_cwd(force: bool) -> bool {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    project_config_trusted(&cwd, force)
+    project_config_trusted(&current_dir(), force)
+}
+
+/// `project_doc_fallback_filenames` of the config layers that load
+/// whether or not the project is trusted (see [`set_pre_trust_fallbacks`]).
+static PRE_TRUST_FALLBACKS: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// Record the instruction-file fallback names the trust gate must know
+/// (see [`ungated_fallbacks`]): written before any gate runs — from the
+/// CLI at dispatch, and again from `ka run`'s own flags.
+fn set_pre_trust_fallbacks(configs: &[PathBuf], skip_user: bool, profile: Option<&str>) {
+    let profile = profile.and_then(|name| profile_layer_path(name).ok());
+    *PRE_TRUST_FALLBACKS.lock() = ungated_fallbacks(configs, skip_user, profile);
+}
+
+/// `project_doc_fallback_filenames` merged over the config layers that
+/// load whether or not the project is trusted (user, profile,
+/// `--config`, env) — never the project layer, which is itself gated
+/// and so cannot make a project trustable. A broken layer errors for
+/// real where the config loads; here it contributes nothing.
+fn ungated_fallbacks(
+    configs: &[PathBuf],
+    skip_user: bool,
+    profile: Option<PathBuf>,
+) -> Vec<String> {
+    load_config(
+        configs,
+        None,
+        None,
+        None,
+        &FeatureFlags::default(),
+        skip_user,
+        profile,
+    )
+    .map(|cfg| cfg.project_doc_fallback_filenames)
+    .unwrap_or_default()
+}
+
+fn pre_trust_fallbacks() -> Vec<String> {
+    PRE_TRUST_FALLBACKS.lock().clone()
 }
 
 fn wire_str(w: ka_dialect::Wire) -> String {
@@ -2063,6 +2118,9 @@ async fn build_catalog(overlays: &[PathBuf], with_discovery: bool) -> Result<Cat
 }
 
 async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
+    // instruction-file fallback names decide what a project may load,
+    // so the trust gate learns them up front — before any gate runs
+    set_pre_trust_fallbacks(&cli.configs, cli.ignore_user_config, cli.profile.as_deref());
     // -i is a TUI-only affordance: refuse the combination instead of
     // silently dropping a user-typed prompt (and never spend a model
     // turn the user cannot see without an interactive terminal)
@@ -2184,6 +2242,8 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
                     "--image needs a prompt: pass one positionally or pipe it on stdin".to_string(),
                 );
             }
+            // `ka run` carries its own --config/--profile/--ignore-user-config
+            set_pre_trust_fallbacks(&configs, ignore_user_config, profile.as_deref());
             let features = feature_flags(disable, enable, sandbox, &exclude_tools)?;
             let opts = RunOpts {
                 images,
@@ -2263,6 +2323,9 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             configs,
         }) => serve::run(&addr, token, &configs, &cli.dialects, !cli.no_discovery).await,
         Some(CliCommand::Doctor { net, json, decay }) => {
+            // key diagnostics answer for a session's ladder, so they
+            // see the project `.env` exactly when a session would
+            trusted_project_silent(&current_dir());
             doctor::run(net, json, decay, &cli.dialects, !cli.no_discovery).await
         }
         Some(CliCommand::Update { channel, check }) => {
@@ -2354,7 +2417,10 @@ async fn dispatch(cli: Cli) -> Result<ExitCode, String> {
             mcp_serve::run(mcp_serve::ServeOpts { tools, read_only }).await
         }
         Some(CliCommand::Agents) => run_agents(),
-        Some(CliCommand::Providers) => run_providers(),
+        Some(CliCommand::Providers) => {
+            trusted_project_silent(&current_dir());
+            run_providers()
+        }
         Some(CliCommand::Init { no_import }) => run_init(no_import),
         Some(CliCommand::Action { cmd }) => action::run(cmd),
         Some(CliCommand::Schedule { cmd }) => schedule::run(cmd),
@@ -2789,7 +2855,6 @@ async fn run_headless(
 ) -> Result<ExitCode, String> {
     let trust = trust_for_cwd(force_trust);
     let startup_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    warn_untrusted_conventions(&startup_cwd);
     skills::warn_lockfile_drift(&startup_cwd);
     let profile = match opts.profile.as_deref() {
         Some(name) => {
@@ -3849,7 +3914,6 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
         ka_engine::StrandChoice::New
     };
     let trust = trust_for_cwd(cli.trust);
-    warn_untrusted_conventions(&cwd);
     skills::warn_lockfile_drift(&cwd);
     if !cli.image.is_empty() && interactive.is_none() {
         return Err("--image needs a prompt: pass -i \"<prompt>\" with it".to_string());
@@ -5040,83 +5104,350 @@ fn run_providers() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Whether `dir` exists and holds at least one entry.
-fn dir_has_entries(dir: &std::path::Path) -> bool {
-    std::fs::read_dir(dir)
-        .map(|mut d| d.next().is_some())
-        .unwrap_or(false)
-}
+/// The gate already found this project untrusted in this process. The
+/// TUI and the child paths re-check the gate while they run; a refusal
+/// stands for the process, and is said once.
+static TRUST_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether this project ships gateable `.ka/` content: a local config,
-/// skills, or convention hooks. Nothing gateable → nothing to trust.
+/// Whether this project ships gateable content — anything ka loads
+/// only for a trusted project: `.ka/` (config, skills, hooks, agents,
+/// rules, commands, styles, themes, scripts), the repo-local
+/// instruction files, `MEMORY.md`, `.env`, and the `.agents/` /
+/// `.claude/` directories. Nothing gateable → nothing to trust, and no
+/// prompt: without this a project whose only content is an
+/// `AGENTS.md` could never be approved.
 fn has_gateable_ka(cwd: &std::path::Path) -> bool {
-    cwd.join(".ka/ka.toml").is_file()
-        || dir_has_entries(&cwd.join(".ka/skills"))
-        || dir_has_entries(&cwd.join(".ka/hooks"))
+    ka_engine::conventions::has_gateable_layers(cwd, &pre_trust_fallbacks())
 }
 
-/// Whether the project `.ka/` layer (config, skills, hooks) for `cwd` may
-/// load. Prompts on a TTY (first sighting), skips with a warning
-/// otherwise. `--trust` forces. The store itself lives in
-/// [`ka_engine::trust`]; approval unlocks all three layers.
+/// Whether the project layer of `cwd` may load: its instructions,
+/// `MEMORY.md`, `.env`, config, skills and hooks. Prompts on a TTY (on
+/// first sighting, and again when the pinned `.ka/` content drifted),
+/// skips with a note otherwise. `--trust` forces. The store itself
+/// lives in [`ka_engine::trust`]; the project root (nearest `.git`
+/// ancestor, else `cwd`) is what gets approved, so one approval covers
+/// every session inside the same project.
 fn project_config_trusted(cwd: &std::path::Path, force_trust: bool) -> bool {
-    // project scope anchors at the root project: gateable content, the
-    // store entry, and the prompt all address the same directory, so one
-    // approval covers every session inside the same project
-    let cwd = &ka_engine::project_root(cwd);
-    // nothing to trust — and no prompt — without gateable .ka/ content
+    // nothing to trust — and no prompt — without gateable content
     if !has_gateable_ka(cwd) {
         return false;
     }
-    if ka_engine::trust::trusted_in(cwd, &ka_engine::trust::load_trust()) {
+    let status = ka_engine::trust::trust_status(cwd);
+    if status == ka_engine::trust::TrustStatus::Trusted {
+        ka_dialect::auth::allow_project_dotenv();
         return true;
     }
-    let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     if force_trust {
-        ka_engine::trust::approve(cwd);
-        return true;
+        return trust_approved(cwd);
+    }
+    if TRUST_ASKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return false;
     }
     // prompt only when interactive
     if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        eprintln!(
-            "ka: this project (root: {}) has a .ka/ project config, skills, or hooks.\n   Trust it (loads its rules/model settings, skills and hooks)? [y/N]",
-            canonical.display()
-        );
+        eprintln!("{}", trust_prompt(cwd, &status));
         let mut line = String::new();
         if std::io::stdin().read_line(&mut line).is_ok() {
             let ans = line.trim().to_lowercase();
             if ans == "y" || ans == "yes" {
-                ka_engine::trust::approve(cwd);
-                return true;
+                return trust_approved(cwd);
             }
         }
     }
-    eprintln!(
-        "ka: project .ka/ NOT trusted; skipping its config, skills and hooks (pass --trust to trust it)"
-    );
+    warn_untrusted_conventions(cwd);
     false
 }
 
-/// Startup note: when an untrusted project's `.ka/` would have contributed
-/// skills or hooks (both silently skipped by the engine), say so.
+/// Record the approval and open, in this process, the layers that need
+/// it beyond the store: the dotenv scan is lazy and one-shot, so the
+/// project `.env` is admitted before any token can resolve.
+fn trust_approved(cwd: &std::path::Path) -> bool {
+    ka_engine::trust::approve(cwd);
+    ka_dialect::auth::allow_project_dotenv();
+    true
+}
+
+/// The interactive trust prompt: what the project carries, why it is
+/// asked (first sighting, or drift since the last approval), and what
+/// trusting loads.
+fn trust_prompt(cwd: &std::path::Path, status: &ka_engine::trust::TrustStatus) -> String {
+    let root = ka_engine::project_root(cwd);
+    let canonical = std::fs::canonicalize(&root).unwrap_or(root);
+    let why = match status {
+        ka_engine::trust::TrustStatus::Drift { .. } => format!(
+            "was trusted before, but {}",
+            status.drift_summary().unwrap_or_default()
+        ),
+        _ => format!(
+            "has project content ka loads only for trusted projects: {}",
+            ka_engine::conventions::untrusted_gateable_layers_with(cwd, &pre_trust_fallbacks())
+                .join(", ")
+        ),
+    };
+    format!(
+        "ka: this project (root: {}) {why}.\n   Trust it (loads its instructions \
+         (AGENTS.md/CLAUDE.md/MEMORY.md), .env, config, skills and hooks)? [y/N]",
+        canonical.display()
+    )
+}
+
+/// Note on stderr for a project whose layers the engine skips —
+/// [`untrusted_conventions_note`], when there is one.
 fn warn_untrusted_conventions(cwd: &std::path::Path) {
-    let cwd = &ka_engine::project_root(cwd);
-    if ka_engine::trust::project_trusted(cwd) {
-        return;
+    if let Some(note) = untrusted_conventions_note(cwd, &ka_engine::trust::trust_status(cwd)) {
+        eprintln!("{note}");
     }
-    let mut layers: Vec<&str> = Vec::new();
-    if dir_has_entries(&cwd.join(".ka/skills")) {
-        layers.push("skills");
+}
+
+/// The note for a project whose layers the engine skips: every layer by
+/// name, and the fix. `None` when the project is trusted or carries
+/// nothing gateable.
+fn untrusted_conventions_note(
+    cwd: &std::path::Path,
+    status: &ka_engine::trust::TrustStatus,
+) -> Option<String> {
+    let layers =
+        ka_engine::conventions::untrusted_gateable_layers_with(cwd, &pre_trust_fallbacks());
+    if layers.is_empty() {
+        return None;
     }
-    if dir_has_entries(&cwd.join(".ka/hooks")) {
-        layers.push("hooks");
+    let list = layers.join(", ");
+    let it = if layers.len() == 1 { "it" } else { "them" };
+    Some(match status {
+        ka_engine::trust::TrustStatus::Drift { .. } => format!(
+            "ka: project NOT trusted — {}; skipping {it} (pass --trust to re-approve)",
+            status.drift_summary().unwrap_or_default()
+        ),
+        _ => format!(
+            "ka: project {list} present but NOT trusted; skipping {it} (pass --trust to enable)"
+        ),
+    })
+}
+
+#[cfg(test)]
+mod trust_gate_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+    use ka_engine::trust::TrustStatus;
+
+    /// A fresh temp project (`git`: with a `.git` marker), for the caller
+    /// to fill and remove.
+    fn temp_project(tag: &str, git: bool) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "ka-gate-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if git {
+            std::fs::create_dir_all(dir.join(".git")).unwrap();
+        }
+        dir
     }
-    if !layers.is_empty() {
-        eprintln!(
-            "ka: project .ka/{} present but NOT trusted; skipping {} (pass --trust to enable)",
-            layers.join(" and "),
-            if layers.len() == 1 { "it" } else { "them" }
+
+    fn write(root: &Path, rel: &str, body: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn has_gateable_ka_covers_every_trusted_only_layer() {
+        // nothing ka gates on: not gateable, empty directories included
+        let plain = temp_project("plain", false);
+        assert!(!has_gateable_ka(&plain));
+        for dir in [
+            ".ka/skills",
+            ".ka/hooks",
+            ".ka/agents",
+            ".ka/rules",
+            ".agents",
+            ".claude",
+        ] {
+            std::fs::create_dir_all(plain.join(dir)).unwrap();
+        }
+        assert!(!has_gateable_ka(&plain));
+        std::fs::remove_dir_all(&plain).unwrap();
+
+        // each layer on its own makes a project gateable
+        for rel in [
+            ".ka/ka.toml",
+            ".ka/skills/ship/SKILL.md",
+            ".ka/hooks/pre-commit.sh",
+            ".ka/agents/reviewer.md",
+            ".ka/rules/style.md",
+            ".ka/commands/ship.md",
+            ".ka/styles/terse.md",
+            ".ka/themes/x.toml",
+            ".ka/scripts/macro.js",
+            ".agents/skills/x/SKILL.md",
+            ".claude/rules/x.md",
+            "AGENTS.md",
+            "AGENTS.override.md",
+            "CLAUDE.md",
+            "MEMORY.md",
+            ".env",
+        ] {
+            let proj = temp_project("layer", true);
+            write(&proj, rel, "content\n");
+            assert!(
+                has_gateable_ka(&proj),
+                "{rel} alone makes the project gateable"
+            );
+            std::fs::remove_dir_all(&proj).unwrap();
+        }
+    }
+
+    #[test]
+    fn has_gateable_ka_sees_layers_between_the_root_and_the_launch_dir() {
+        let proj = temp_project("launch", true);
+        let deep = proj.join("crates/ka/src");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert!(!has_gateable_ka(&deep));
+        // a layer between the root and the launch dir
+        write(&proj, "crates/AGENTS.md", "mid rules\n");
+        assert!(has_gateable_ka(&deep));
+        assert!(
+            !has_gateable_ka(&proj),
+            "the root's own view stops at itself"
         );
+        std::fs::remove_dir_all(&proj).unwrap();
+
+        // the .env ka reads is the launch dir's
+        let other = temp_project("launch-env", true);
+        let sub = other.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        write(&sub, ".env", "K=1\n");
+        assert!(has_gateable_ka(&sub));
+        assert!(!has_gateable_ka(&other));
+        std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    #[test]
+    fn has_gateable_ka_counts_configured_fallback_names() {
+        let dir = temp_project("fallbacks", false);
+        let layer = dir.join("extra.toml");
+        std::fs::write(
+            &layer,
+            "project_doc_fallback_filenames = [\"CONTEXT.md\"]\n",
+        )
+        .unwrap();
+        let proj = temp_project("fallback-proj", true);
+        write(&proj, "CONTEXT.md", "context\n");
+        assert!(!has_gateable_ka(&proj), "unknown names are not gateable");
+        set_pre_trust_fallbacks(&[layer], true, None);
+        assert!(pre_trust_fallbacks().iter().any(|n| n == "CONTEXT.md"));
+        assert!(
+            has_gateable_ka(&proj),
+            "a configured fallback file is gateable"
+        );
+        set_pre_trust_fallbacks(&[], true, None);
+        assert!(pre_trust_fallbacks().iter().all(|n| n != "CONTEXT.md"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&proj).unwrap();
+    }
+
+    #[test]
+    fn ungated_fallbacks_drop_a_broken_layer() {
+        // the real load fails loudly on it; for the gate it contributes
+        // nothing (nothing gets approved on a config ka cannot read)
+        let dir = temp_project("broken", false);
+        let layer = dir.join("extra.toml");
+        std::fs::write(&layer, "project_doc_fallback_filenames = [\"CONTEXT.md\"\n").unwrap();
+        assert!(
+            ungated_fallbacks(std::slice::from_ref(&layer), true, None)
+                .iter()
+                .all(|n| n != "CONTEXT.md")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn note_names_every_skipped_layer_and_the_fix() {
+        let proj = temp_project("note", true);
+        for (rel, body) in [
+            ("AGENTS.md", "rules\n"),
+            ("MEMORY.md", "memory\n"),
+            (".env", "K=1\n"),
+            (".ka/hooks/pre-commit.sh", "exit 0\n"),
+        ] {
+            write(&proj, rel, body);
+        }
+        assert_eq!(
+            untrusted_conventions_note(&proj, &TrustStatus::Untrusted).as_deref(),
+            Some(
+                "ka: project AGENTS.md, MEMORY.md, .env, .ka/hooks present but NOT trusted; \
+                 skipping them (pass --trust to enable)"
+            )
+        );
+        // one layer: "it"
+        let single = temp_project("note-single", true);
+        write(&single, "CLAUDE.md", "rules\n");
+        assert_eq!(
+            untrusted_conventions_note(&single, &TrustStatus::Untrusted).as_deref(),
+            Some(
+                "ka: project CLAUDE.md present but NOT trusted; skipping it (pass --trust to enable)"
+            )
+        );
+        // drift: what changed, and re-approval as the fix
+        assert_eq!(
+            untrusted_conventions_note(
+                &proj,
+                &TrustStatus::Drift {
+                    changed: vec![".ka/hooks/pre-commit.sh".to_string()]
+                }
+            )
+            .as_deref(),
+            Some(
+                "ka: project NOT trusted — its .ka/ content changed since it was trusted: \
+                 .ka/hooks/pre-commit.sh; skipping them (pass --trust to re-approve)"
+            )
+        );
+        // nothing gateable: nothing to say
+        let plain = temp_project("note-plain", false);
+        assert_eq!(
+            untrusted_conventions_note(&plain, &TrustStatus::Untrusted),
+            None
+        );
+        std::fs::remove_dir_all(&proj).unwrap();
+        std::fs::remove_dir_all(&single).unwrap();
+        std::fs::remove_dir_all(&plain).unwrap();
+    }
+
+    #[test]
+    fn prompt_says_what_trusting_loads_and_why_it_is_asked() {
+        const ASK: &str = "Trust it (loads its instructions (AGENTS.md/CLAUDE.md/MEMORY.md), .env, config, skills and hooks)? [y/N]";
+        let proj = temp_project("prompt", true);
+        write(&proj, ".env", "K=1\n");
+        let prompt = trust_prompt(&proj, &TrustStatus::Untrusted);
+        assert_eq!(
+            prompt,
+            format!(
+                "ka: this project (root: {}) has project content ka loads only for trusted \
+                 projects: .env.\n   {ASK}",
+                std::fs::canonicalize(&proj).unwrap().display()
+            )
+        );
+        let drift = trust_prompt(
+            &proj,
+            &TrustStatus::Drift {
+                changed: vec![".ka/ka.toml".to_string()],
+            },
+        );
+        assert_eq!(
+            drift,
+            format!(
+                "ka: this project (root: {}) was trusted before, but its .ka/ content changed \
+                 since it was trusted: .ka/ka.toml.\n   {ASK}",
+                std::fs::canonicalize(&proj).unwrap().display()
+            )
+        );
+        std::fs::remove_dir_all(&proj).unwrap();
     }
 }
 
@@ -5134,7 +5465,9 @@ fn run_init(no_import: bool) -> Result<ExitCode, String> {
     let root = ka_engine::project_root(&cwd);
     let (target, imported) = init_agents_md(&root, !no_import)?;
     println!("wrote {}", target.display());
-    println!("edit it to describe real conventions; ka reads it automatically");
+    println!(
+        "edit it to describe real conventions; ka reads it automatically once you trust the project"
+    );
     for src in imported {
         println!(
             "imported rules from {} (original left untouched)",

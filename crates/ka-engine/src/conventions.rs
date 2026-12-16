@@ -62,10 +62,18 @@ pub struct MemoryFile {
     pub content: String,
 }
 
-/// Memory tiers: project `MEMORY.md` first (root-anchored — the root
-/// project, ungated like AGENTS.md — and where `/memory` acceptance
-/// writes), then the user-level `~/.config/ka/MEMORY.md`. Missing
-/// files are skipped.
+/// A file's content, `None` when it is missing, unreadable, or blank.
+fn read_non_empty(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .filter(|content| !content.trim().is_empty())
+}
+
+/// Memory tiers: project `MEMORY.md` first — root-anchored, loaded only
+/// for a trusted project like every repo-local layer (and where
+/// `/memory` acceptance writes) — then the user-level
+/// `~/.config/ka/MEMORY.md`, which always loads. Missing or blank files
+/// are skipped.
 pub fn discover_memory(cwd: &Path) -> Vec<MemoryFile> {
     if bare_mode() {
         return Vec::new();
@@ -74,25 +82,19 @@ pub fn discover_memory(cwd: &Path) -> Vec<MemoryFile> {
     // project tier anchors at the root project, not the launch dir —
     // symmetric with where /memory acceptance writes it
     let project = crate::project_root(cwd).join("MEMORY.md");
-    if let Ok(content) = std::fs::read_to_string(&project) {
-        if !content.trim().is_empty() {
+    if let Some(content) = read_non_empty(&project).filter(|_| crate::trust::project_trusted(cwd)) {
+        out.push(MemoryFile {
+            path: project,
+            content,
+        });
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let user = PathBuf::from(home).join(".config/ka/MEMORY.md");
+        if let Some(content) = read_non_empty(&user) {
             out.push(MemoryFile {
-                path: project,
+                path: user,
                 content,
             });
-        }
-    }
-    let user = std::env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".config/ka/MEMORY.md"))
-        .ok();
-    if let Some(user) = user {
-        if let Ok(content) = std::fs::read_to_string(&user) {
-            if !content.trim().is_empty() {
-                out.push(MemoryFile {
-                    path: user,
-                    content,
-                });
-            }
         }
     }
     out
@@ -102,16 +104,28 @@ pub fn discover_agents(cwd: &Path) -> Vec<AgentsFile> {
     discover_agents_with(cwd, &[])
 }
 
+/// The built-in instruction files, in the precedence that picks a
+/// directory's layer: the first non-empty of them wins.
+const INSTRUCTION_FILES: [&str; 3] = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"];
+
 /// [`discover_agents`] with configured fallback filenames
 /// (`project_doc_fallback_filenames`): per directory, the first file
 /// found in this order becomes that directory's layer —
 /// `AGENTS.override.md` (replaces the directory's instructions, pi
 /// semantics), `AGENTS.md`, `CLAUDE.md`, then the configured fallback
 /// names in order. Empty/whitespace files never count as found.
+///
+/// Trust gate: the layers inside the project root — the root itself and
+/// every directory between it and `cwd`, i.e. the repo's own files —
+/// load only when [`crate::trust::project_trusted`] holds; an untrusted
+/// project contributes nothing. Directories above the root (`~/AGENTS.md`)
+/// are the user's own files and always load.
 pub fn discover_agents_with(cwd: &Path, fallbacks: &[String]) -> Vec<AgentsFile> {
     if bare_mode() {
         return Vec::new();
     }
+    let root = crate::project_root(cwd);
+    let trusted = crate::trust::project_trusted(cwd);
     let mut chain: Vec<PathBuf> = vec![cwd.to_path_buf()];
     let mut cur = cwd.to_path_buf();
     let home = std::env::var("HOME").map(PathBuf::from).ok();
@@ -127,18 +141,19 @@ pub fn discover_agents_with(cwd: &Path, fallbacks: &[String]) -> Vec<AgentsFile>
     }
     let mut found = Vec::new();
     for dir in chain.iter().rev() {
-        let mut names: Vec<&str> = vec!["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"];
+        if !trusted && inside_project(dir, &root) {
+            continue;
+        }
+        let mut names: Vec<&str> = INSTRUCTION_FILES.to_vec();
         names.extend(fallbacks.iter().map(String::as_str));
-        for name in names {
+        for name in &names {
             let candidate = dir.join(name);
-            if let Ok(content) = std::fs::read_to_string(&candidate) {
-                if !content.trim().is_empty() {
-                    found.push(AgentsFile {
-                        path: candidate,
-                        content,
-                    });
-                    break; // one file per directory, override > AGENTS.md
-                }
+            if let Some(content) = read_non_empty(&candidate) {
+                found.push(AgentsFile {
+                    path: candidate,
+                    content,
+                });
+                break; // one file per directory, override > AGENTS.md
             }
         }
     }
@@ -148,6 +163,128 @@ pub fn discover_agents_with(cwd: &Path, fallbacks: &[String]) -> Vec<AgentsFile>
         found.drain(..skip);
     }
     found
+}
+
+/// Whether `dir` is the project root or lies below it.
+fn inside_project(dir: &Path, root: &Path) -> bool {
+    dir == root || dir.starts_with(root)
+}
+
+/// The first non-empty file of `names` in `dir`, by index into `names`.
+fn first_non_empty(dir: &Path, names: &[&str]) -> Option<usize> {
+    names
+        .iter()
+        .position(|name| read_non_empty(&dir.join(name)).is_some())
+}
+
+/// The directories a repo-local instruction file can sit in: the
+/// project root first, `cwd` last.
+fn instruction_dirs(root: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![cwd.to_path_buf()];
+    let mut cur = cwd.to_path_buf();
+    while cur != root {
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent.to_path_buf();
+        dirs.push(cur.clone());
+    }
+    dirs.reverse();
+    dirs
+}
+
+/// `.ka/` directories ka loads only for a trusted project.
+const GATED_KA_DIRS: [&str; 8] = [
+    ".ka/skills",
+    ".ka/hooks",
+    ".ka/agents",
+    ".ka/rules",
+    ".ka/commands",
+    ".ka/styles",
+    ".ka/themes",
+    ".ka/scripts",
+];
+
+/// Ecosystem directories behind the same gate (their skills, rules,
+/// commands and agents).
+const GATED_ECOSYSTEM_DIRS: [&str; 2] = [".agents", ".claude"];
+
+/// Note name for the instruction files a configured
+/// `project_doc_fallback_filenames` entry contributes — their names are
+/// configuration, so notes cannot spell them.
+pub const FALLBACK_INSTRUCTIONS: &str = "instruction files (project_doc_fallback_filenames)";
+
+/// Every layer the project at `cwd` carries that ka gates on trust —
+/// what [`untrusted_gateable_layers_with`] reports for an untrusted
+/// project — by note name, in a fixed order: the instruction files
+/// found from the project root down to `cwd` (`AGENTS.override.md`,
+/// `AGENTS.md`, `CLAUDE.md`, then `fallbacks`), the project
+/// `MEMORY.md`, the `.env` of `cwd`, `.ka/ka.toml`, and every non-empty
+/// gated directory. Blank files and empty directories contribute
+/// nothing. Trusted or not makes no difference here.
+fn gateable_layers(cwd: &Path, fallbacks: &[String]) -> Vec<&'static str> {
+    let root = crate::project_root(cwd);
+    let dirs = instruction_dirs(&root, cwd);
+    let per_dir: Vec<Option<&'static str>> = dirs
+        .iter()
+        .map(|dir| first_non_empty(dir, &INSTRUCTION_FILES).map(|i| INSTRUCTION_FILES[i]))
+        .collect();
+    let mut layers: Vec<&'static str> = INSTRUCTION_FILES
+        .iter()
+        .filter(|name| per_dir.contains(&Some(**name)))
+        .copied()
+        .collect();
+    let fallback_names: Vec<&str> = fallbacks.iter().map(String::as_str).collect();
+    let fallback_layer = dirs
+        .iter()
+        .zip(&per_dir)
+        .any(|(dir, layer)| layer.is_none() && first_non_empty(dir, &fallback_names).is_some());
+    if fallback_layer {
+        layers.push(FALLBACK_INSTRUCTIONS);
+    }
+    if read_non_empty(&root.join("MEMORY.md")).is_some() {
+        layers.push("MEMORY.md");
+    }
+    if cwd.join(".env").is_file() {
+        layers.push(".env");
+    }
+    if root.join(".ka/ka.toml").is_file() {
+        layers.push(".ka/ka.toml");
+    }
+    for dir in GATED_KA_DIRS.iter().chain(GATED_ECOSYSTEM_DIRS.iter()) {
+        if dir_has_entries(&root.join(dir)) {
+            layers.push(dir);
+        }
+    }
+    layers
+}
+
+/// Whether a directory exists and holds at least one entry.
+fn dir_has_entries(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// What an UNTRUSTED project at `cwd` would have contributed — every
+/// layer ka skips until the project is trusted, by note name (see
+/// `gateable_layers` for the order). Empty for a trusted project, and
+/// for one that carries nothing gateable.
+pub fn untrusted_gateable_layers_with(cwd: &Path, fallbacks: &[String]) -> Vec<&'static str> {
+    if crate::trust::project_trusted(cwd) {
+        return Vec::new();
+    }
+    gateable_layers(cwd, fallbacks)
+}
+
+/// [`untrusted_gateable_layers_with`] without configured fallback names.
+pub fn untrusted_gateable_layers(cwd: &Path) -> Vec<&'static str> {
+    untrusted_gateable_layers_with(cwd, &[])
+}
+
+/// Whether the project at `cwd` carries anything ka gates on trust,
+/// trusted or not: the trust prompt and `--trust` need something to
+/// unlock, and a project without it has nothing to approve.
+pub fn has_gateable_layers(cwd: &Path, fallbacks: &[String]) -> bool {
+    !gateable_layers(cwd, fallbacks).is_empty()
 }
 
 /// One discovered `.ka/rules/*.md` file: glob-scoped project rules.
@@ -555,9 +692,26 @@ mod tests {
         dir
     }
 
+    /// A temp tree whose root carries a `.git` marker, so the trust
+    /// gate sees everything below it as one project.
+    fn repo_tree(name: &str) -> PathBuf {
+        let root = temp_tree(name);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        root
+    }
+
+    /// Runs `f` with the trust store redirected and `proj` approved in
+    /// it — the shared trust path the CLI takes.
+    fn trusted<T>(proj: &Path, f: impl FnOnce() -> T) -> T {
+        crate::trust::test_support::with_trust_file(|_| {
+            crate::trust::approve(proj);
+            f()
+        })
+    }
+
     #[test]
     fn agents_walk_root_to_cwd_prefers_agents_md() {
-        let root = temp_tree("agents");
+        let root = repo_tree("agents");
         let mid = root.join("pkg");
         let deep = mid.join("src");
         std::fs::create_dir_all(&deep).unwrap();
@@ -565,17 +719,150 @@ mod tests {
         std::fs::write(mid.join("CLAUDE.md"), "mid rules (compat)").unwrap();
         std::fs::write(deep.join("AGENTS.md"), "deep rules").unwrap();
 
-        let found = discover_agents(&deep);
-        assert_eq!(found.len(), 3);
-        assert_eq!(found[0].content, "root rules");
-        assert_eq!(found[1].content, "mid rules (compat)");
-        assert_eq!(found[2].content, "deep rules");
+        // the repo's own layers stay out until the project is trusted
+        assert!(
+            discover_agents(&deep).is_empty(),
+            "untrusted repo instructions must not load: {:?}",
+            discover_agents(&deep)
+        );
+        trusted(&deep, || {
+            let found = discover_agents(&deep);
+            assert_eq!(found.len(), 3);
+            assert_eq!(found[0].content, "root rules");
+            assert_eq!(found[1].content, "mid rules (compat)");
+            assert_eq!(found[2].content, "deep rules");
+        });
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
+    fn instruction_files_above_the_project_root_are_the_users() {
+        let root = repo_tree("outside");
+        let proj = root.join("proj");
+        let deep = proj.join("src");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(proj.join(".git")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "user rules").unwrap();
+        std::fs::write(proj.join("CLAUDE.md"), "repo rules").unwrap();
+        std::fs::write(deep.join("AGENTS.override.md"), "deep override").unwrap();
+
+        // untrusted: only the ancestor above the project root loads
+        let found = discover_agents(&deep);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].content, "user rules");
+        trusted(&deep, || {
+            let found = discover_agents(&deep);
+            let contents: Vec<&str> = found.iter().map(|a| a.content.as_str()).collect();
+            assert_eq!(contents, ["user rules", "repo rules", "deep override"]);
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn project_memory_loads_only_for_a_trusted_project() {
+        let root = repo_tree("memory");
+        let deep = root.join("crates/ka");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(root.join("MEMORY.md"), "project memory").unwrap();
+
+        // untrusted: no project tier (whatever the real HOME contributes)
+        let memory = discover_memory(&deep);
+        assert!(
+            memory.iter().all(|m| !m.path.starts_with(&root)),
+            "untrusted project memory must not load: {:?}",
+            memory.iter().map(|m| &m.path).collect::<Vec<_>>()
+        );
+        trusted(&deep, || {
+            let memory = discover_memory(&deep);
+            assert_eq!(memory[0].content, "project memory", "project tier first");
+            assert!(memory[0].path.ends_with("MEMORY.md") && memory[0].path.starts_with(&root));
+            // blank project memory contributes nothing
+            std::fs::write(root.join("MEMORY.md"), "  \n").unwrap();
+            let memory = discover_memory(&deep);
+            assert!(memory.iter().all(|m| !m.path.starts_with(&root)));
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gateable_layers_name_what_an_untrusted_project_skips() {
+        let root = repo_tree("gateable");
+        let deep = root.join("crates/ka");
+        for dir in [
+            deep.clone(),
+            root.join(".ka/skills/ship"),
+            root.join(".ka/agents"),
+            root.join(".claude/skills/x"),
+            root.join(".agents"),
+            root.join(".ka/empty"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for (rel, body) in [
+            ("AGENTS.md", "repo rules"),
+            ("CLAUDE.md", "shadowed by AGENTS.md in the same dir"),
+            ("MEMORY.md", "project memory"),
+            (".ka/ka.toml", "mode = \"ask\""),
+            ("crates/ka/AGENTS.override.md", "deep override"),
+            // the .env ka reads is the launch dir's
+            ("crates/ka/.env", "K=1"),
+            ("crates/CONTEXT.md", "mid context"),
+            (".ka/agents/reviewer.md", "you review"),
+            (".agents/rules/x.md", "rule"),
+        ] {
+            std::fs::create_dir_all(root.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(root.join(rel), body).unwrap();
+        }
+        let layers = untrusted_gateable_layers_with(
+            &deep,
+            &["CONTEXT.md".to_string(), "blank.md".to_string()],
+        );
+        assert_eq!(
+            layers,
+            vec![
+                "AGENTS.override.md",
+                "AGENTS.md",
+                FALLBACK_INSTRUCTIONS,
+                "MEMORY.md",
+                ".env",
+                ".ka/ka.toml",
+                ".ka/skills",
+                ".ka/agents",
+                ".agents",
+                ".claude",
+            ],
+            "empty dirs and a CLAUDE.md shadowed by AGENTS.md stay unnamed"
+        );
+        assert!(has_gateable_layers(&deep, &[]));
+
+        // a directory that is not a repo: nothing gateable, so nothing
+        // to approve — blank fallback files never count either
+        let plain = temp_tree("gateable-plain");
+        std::fs::write(plain.join("blank.md"), "   \n").unwrap();
+        assert!(untrusted_gateable_layers(&plain).is_empty());
+        assert!(!has_gateable_layers(&plain, &["blank.md".to_string()]));
+        // a fallback-named instruction file makes it gateable, but only
+        // once its name is configured
+        std::fs::write(plain.join("CONTEXT.md"), "context\n").unwrap();
+        assert!(!has_gateable_layers(&plain, &[]));
+        assert!(has_gateable_layers(&plain, &["CONTEXT.md".to_string()]));
+        assert_eq!(
+            untrusted_gateable_layers_with(&plain, &["CONTEXT.md".to_string()]),
+            vec![FALLBACK_INSTRUCTIONS]
+        );
+
+        // trusted: nothing is skipped, so nothing is named
+        let fallbacks = ["CONTEXT.md".to_string()];
+        trusted(&deep, || {
+            assert!(untrusted_gateable_layers_with(&deep, &fallbacks).is_empty());
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&plain);
+    }
+
+    #[test]
     fn override_md_replaces_the_directory_layer() {
-        let root = temp_tree("override");
+        let root = repo_tree("override");
         let deep = root.join("sub");
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::write(root.join("AGENTS.md"), "root rules").unwrap();
@@ -584,7 +871,7 @@ mod tests {
 
         // the override replaces its directory's AGENTS.md; the parent
         // layer survives (override scope is exactly one directory)
-        let found = discover_agents(&deep);
+        let found = trusted(&deep, || discover_agents(&deep));
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].content, "root rules");
         assert_eq!(found[1].content, "deep override");
@@ -592,7 +879,7 @@ mod tests {
 
         // an override alone also counts as the directory's layer
         std::fs::remove_file(deep.join("AGENTS.md")).unwrap();
-        let found = discover_agents(&deep);
+        let found = trusted(&deep, || discover_agents(&deep));
         assert_eq!(found.len(), 2);
         assert_eq!(found[1].content, "deep override");
 
@@ -600,7 +887,7 @@ mod tests {
         std::fs::remove_file(deep.join("AGENTS.override.md")).unwrap();
         std::fs::write(deep.join("CLAUDE.md"), "deep compat").unwrap();
         std::fs::write(deep.join("AGENTS.override.md"), "deep override").unwrap();
-        let found = discover_agents(&deep);
+        let found = trusted(&deep, || discover_agents(&deep));
         assert_eq!(found.len(), 2);
         assert_eq!(found[1].content, "deep override");
         let _ = std::fs::remove_dir_all(&root);
@@ -608,7 +895,7 @@ mod tests {
 
     #[test]
     fn fallback_filenames_apply_only_without_agents_md() {
-        let root = temp_tree("fallbacks");
+        let root = repo_tree("fallbacks");
         let mid = root.join("pkg");
         let deep = mid.join("src");
         std::fs::create_dir_all(&deep).unwrap();
@@ -616,29 +903,38 @@ mod tests {
         std::fs::write(mid.join("CONTEXT.md"), "mid fallback").unwrap();
         std::fs::write(deep.join("CONTEXT.md"), "deep fallback").unwrap();
 
+        // a fallback-named repo file is repo content like any other:
+        // untrusted, it stays out even when configured
+        assert!(discover_agents_with(&deep, &["CONTEXT.md".to_string()]).is_empty());
+
         // with fallbacks: the deep directory contributes its CONTEXT.md
-        let found = discover_agents_with(&deep, &["CONTEXT.md".to_string()]);
+        let found = trusted(&deep, || {
+            discover_agents_with(&deep, &["CONTEXT.md".to_string()])
+        });
         assert_eq!(found.len(), 2, "{found:?}");
         assert_eq!(found[0].content, "mid agents");
         assert_eq!(found[1].content, "deep fallback");
         assert!(found[1].path.ends_with("CONTEXT.md"));
 
         // without fallbacks: the deep directory contributes nothing
-        let found = discover_agents(&deep);
+        let found = trusted(&deep, || discover_agents(&deep));
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].content, "mid agents");
 
         // AGENTS.md still beats a configured fallback in the same dir
         std::fs::write(deep.join("AGENTS.md"), "deep agents").unwrap();
-        let found = discover_agents_with(&deep, &["CONTEXT.md".to_string()]);
+        let found = trusted(&deep, || {
+            discover_agents_with(&deep, &["CONTEXT.md".to_string()])
+        });
         assert_eq!(found.len(), 2);
         assert_eq!(found[1].content, "deep agents");
 
         // fallback names are tried in the configured order
         std::fs::remove_file(deep.join("AGENTS.md")).unwrap();
         std::fs::write(deep.join("NOTES.md"), "deep notes").unwrap();
-        let found =
-            discover_agents_with(&deep, &["NOTES.md".to_string(), "CONTEXT.md".to_string()]);
+        let found = trusted(&deep, || {
+            discover_agents_with(&deep, &["NOTES.md".to_string(), "CONTEXT.md".to_string()])
+        });
         assert_eq!(
             found[1].content, "deep notes",
             "first configured fallback wins"
@@ -646,14 +942,18 @@ mod tests {
 
         // fallbacks lose to the override too
         std::fs::write(deep.join("AGENTS.override.md"), "deep override").unwrap();
-        let found = discover_agents_with(&deep, &["NOTES.md".to_string()]);
+        let found = trusted(&deep, || {
+            discover_agents_with(&deep, &["NOTES.md".to_string()])
+        });
         assert_eq!(found[1].content, "deep override");
 
         // empty fallback files never count as found
         std::fs::remove_file(deep.join("AGENTS.override.md")).unwrap();
         std::fs::remove_file(deep.join("NOTES.md")).unwrap();
         std::fs::write(deep.join("CONTEXT.md"), "   \n").unwrap();
-        let found = discover_agents_with(&deep, &["CONTEXT.md".to_string()]);
+        let found = trusted(&deep, || {
+            discover_agents_with(&deep, &["CONTEXT.md".to_string()])
+        });
         assert_eq!(
             found.len(),
             1,
