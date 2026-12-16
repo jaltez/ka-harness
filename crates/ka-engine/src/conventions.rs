@@ -170,6 +170,58 @@ fn inside_project(dir: &Path, root: &Path) -> bool {
     dir == root || dir.starts_with(root)
 }
 
+/// JIT subtree discovery: instruction files in intermediate
+/// directories between the project root and `target`'s parent (root
+/// excluded — the root→cwd hierarchy already loads in the system
+/// prompt). Used when read/edit/write touches a path inside a
+/// subdirectory of the project. Trust-gated and inert in safe mode like
+/// [`discover_agents_with`].
+pub fn discover_subtree_agents_with(
+    cwd: &Path,
+    target: &Path,
+    fallbacks: &[String],
+) -> Vec<AgentsFile> {
+    if bare_mode() {
+        return Vec::new();
+    }
+    let root = crate::project_root(cwd);
+    if !crate::trust::project_trusted(cwd) {
+        return Vec::new();
+    }
+    let target = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        cwd.join(target)
+    };
+    let Some(parent) = target.parent() else {
+        return Vec::new();
+    };
+    if parent == root || !parent.starts_with(&root) {
+        return Vec::new();
+    }
+    let mut names: Vec<&str> = INSTRUCTION_FILES.to_vec();
+    names.extend(fallbacks.iter().map(String::as_str));
+    let mut found = Vec::new();
+    for dir in instruction_dirs(&root, parent).into_iter().skip(1) {
+        for name in &names {
+            let candidate = dir.join(name);
+            if let Some(content) = read_non_empty(&candidate) {
+                found.push(AgentsFile {
+                    path: candidate,
+                    content,
+                });
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// [`discover_subtree_agents_with`] without configured fallback names.
+pub fn discover_subtree_agents(cwd: &Path, target: &Path) -> Vec<AgentsFile> {
+    discover_subtree_agents_with(cwd, target, &[])
+}
+
 /// The first non-empty file of `names` in `dir`, by index into `names`.
 fn first_non_empty(dir: &Path, names: &[&str]) -> Option<usize> {
     names
@@ -357,7 +409,17 @@ pub fn discover_rules(cwd: &Path) -> Vec<RuleFile> {
     rules
 }
 
-/// Split `paths:` globs off a rule file's frontmatter; the rest is body.
+/// Split `paths:` / `globs:` globs off a rule file's frontmatter; the
+/// rest is body. Accepts inline comma/space lists, YAML `[...]` flow
+/// lists, and YAML multiline list syntax:
+///
+/// ```yaml
+/// paths:
+///   - "src/**/*.ts"
+///   - "tests/**"
+/// ```
+///
+/// `globs:` is the Cursor/Claude Code spelling of the same field.
 fn split_rule_frontmatter(text: &str) -> (Option<Vec<String>>, String) {
     let Some(rest) = text.strip_prefix("---\n") else {
         return (None, text.to_string());
@@ -365,20 +427,70 @@ fn split_rule_frontmatter(text: &str) -> (Option<Vec<String>>, String) {
     let Some(end) = rest.find("\n---") else {
         return (None, text.to_string());
     };
-    let mut globs: Option<Vec<String>> = None;
+    let unquote = |s: &str| -> String {
+        s.trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .trim()
+            .to_string()
+    };
+    let parse_inline = |v: &str| -> Vec<String> {
+        let v = v.trim();
+        let v = v
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(v);
+        let mut out: Vec<String> = v
+            .split(',')
+            .flat_map(|part| {
+                let p = part.trim();
+                if p.contains(' ') && !p.starts_with('"') && !p.starts_with('\'') {
+                    p.split_whitespace().map(str::to_string).collect::<Vec<_>>()
+                } else {
+                    vec![p.to_string()]
+                }
+            })
+            .map(|g| unquote(&g))
+            .filter(|g| !g.is_empty())
+            .collect();
+        out.dedup();
+        out
+    };
+    let mut globs: Vec<String> = Vec::new();
+    let mut in_list = false;
     for line in rest[..end].lines() {
-        if let Some(v) = line.strip_prefix("paths:") {
-            let list: Vec<String> = v
-                .split(',')
-                .map(str::trim)
-                .filter(|g| !g.is_empty())
-                .map(str::to_string)
-                .collect();
-            if !list.is_empty() {
-                globs = Some(list);
+        let trimmed = line.trim();
+        if in_list {
+            if let Some(item) = trimmed.strip_prefix('-') {
+                let g = unquote(item);
+                if !g.is_empty() {
+                    globs.push(g);
+                }
+                continue;
+            }
+            if trimmed.is_empty() {
+                continue;
+            }
+            in_list = false;
+        }
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if key == "paths" || key == "globs" {
+            let v = value.trim();
+            if v.is_empty() {
+                in_list = true;
+            } else {
+                for g in parse_inline(v) {
+                    if !globs.contains(&g) {
+                        globs.push(g);
+                    }
+                }
             }
         }
     }
+    let globs = (!globs.is_empty()).then_some(globs);
     (globs, rest[end + 4..].to_string())
 }
 
@@ -1268,6 +1380,75 @@ mod tests {
                 Some("How we ship"),
                 "approved project contributes its skills: {by_name:?}"
             );
+        });
+    }
+}
+
+#[cfg(test)]
+mod wp04b_conventions_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn rule_frontmatter_parses_multiline_and_globs_alias() {
+        let (globs, body) = split_rule_frontmatter(
+            "---\npaths:\n  - \"src/**/*.ts\"\n  - \'tests/**\'\n---\nUse pnpm.",
+        );
+        assert_eq!(
+            globs,
+            Some(vec!["src/**/*.ts".to_string(), "tests/**".to_string()])
+        );
+        assert_eq!(body.trim(), "Use pnpm.");
+
+        let (globs, body) =
+            split_rule_frontmatter("---\nglobs: [\"*.go\", \"go.mod\"]\n---\nGo rules.");
+        assert_eq!(globs, Some(vec!["*.go".to_string(), "go.mod".to_string()]));
+        assert_eq!(body.trim(), "Go rules.");
+
+        let (globs, _) =
+            split_rule_frontmatter("---\nglobs:\n  - \"*.py\"\n  - \"pyproject.toml\"\n---\nBody.");
+        assert_eq!(
+            globs,
+            Some(vec!["*.py".to_string(), "pyproject.toml".to_string()])
+        );
+        // inline comma list still works
+        let (globs, _) = split_rule_frontmatter("---\npaths: a/*.rs, Cargo.toml\n---\nBody.");
+        assert_eq!(
+            globs,
+            Some(vec!["a/*.rs".to_string(), "Cargo.toml".to_string()])
+        );
+    }
+
+    #[test]
+    fn subtree_agents_discover_intermediate_dirs_only_when_trusted() {
+        let root = std::env::temp_dir().join(format!("ka-subtree-agents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "root rules").unwrap();
+        std::fs::write(root.join("a/AGENTS.md"), "a rules").unwrap();
+        std::fs::write(root.join("a/b/CLAUDE.md"), "b claude rules").unwrap();
+        std::fs::write(root.join("a/b/c/target.rs"), "fn main() {}").unwrap();
+        crate::trust::test_support::with_trust_file(|_| {
+            crate::trust::approve(&root);
+            let found = discover_subtree_agents(&root, &root.join("a/b/c/target.rs"));
+            let paths: Vec<&Path> = found.iter().map(|f| f.path.as_path()).collect();
+            assert!(
+                paths.contains(&root.join("a/AGENTS.md").as_path()),
+                "{found:?}"
+            );
+            assert!(
+                paths.contains(&root.join("a/b/CLAUDE.md").as_path()),
+                "{found:?}"
+            );
+            assert!(
+                !paths.contains(&root.join("AGENTS.md").as_path()),
+                "root already loads through the system prompt hierarchy"
+            );
+            // A file directly at the project root has no intermediates.
+            let root_file = root.join("top.rs");
+            std::fs::write(&root_file, "x").unwrap();
+            assert!(discover_subtree_agents(&root, &root_file).is_empty());
+            let _ = std::fs::remove_dir_all(&root);
         });
     }
 }

@@ -136,6 +136,27 @@ impl VerifyTracker {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+
+    /// Deterministic one-line status for compaction handoff: whether a
+    /// fresh passing verification is present and the last run's result.
+    pub fn status_summary(&self) -> String {
+        match &self.last_verify {
+            None if !self.has_mutations() => "no mutations yet; no verification run".to_string(),
+            None => "needs fresh pass (files mutated; no verification run)".to_string(),
+            Some(ev) if self.is_fresh_pass() => format!(
+                "fresh pass: `{}` passed after latest edit ({})",
+                ev.command, ev.summary
+            ),
+            Some(ev) if !ev.exit_ok => format!(
+                "needs fresh pass: latest `{}` failed ({})",
+                ev.command, ev.summary
+            ),
+            Some(ev) => format!(
+                "needs fresh pass: `{}` passed before later edits ({})",
+                ev.command, ev.summary
+            ),
+        }
+    }
 }
 
 /// Current Unix epoch timestamp in milliseconds.

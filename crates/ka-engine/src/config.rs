@@ -931,8 +931,8 @@ pub struct Tui {
     pub osc_resume: Option<bool>,
     /// Status-line segments in draw order. Recognized ids: `model`,
     /// `mode`, `session`, `effort`, `context`, `cost`, `tokens`,
-    /// `cache`, `toggles`, `update`. None = the built-in order; unknown
-    /// ids are a hard config error.
+    /// `cache`, `toggles`, `update`, `diff`. None = the built-in order;
+    /// unknown ids are a hard config error.
     pub status_line: Option<Vec<String>>,
     /// Which events notify: subset of `turn_finished` | `ask`
     /// (default: both — exactly today's bell/notify behavior).
@@ -1540,16 +1540,20 @@ pub enum Posture {
 /// Default positive hand allowlist under `posture = "minimal"` when
 /// `[features] allow` is left empty. `jobs` is core by necessity: `bash`
 /// promotes any command still running after `background_after_ms` to a
-/// job and answers "poll with jobs".
-pub const MINIMAL_CORE_HANDS: [&str; 8] = [
-    "read", "edit", "write", "bash", "glob", "grep", "jobs", "context",
+/// job and answers "poll with jobs". `code_map` is a cheap read-only
+/// repository map hand and stays available alongside the core coding set.
+pub const MINIMAL_CORE_HANDS: [&str; 9] = [
+    "read", "edit", "write", "bash", "glob", "grep", "code_map", "jobs", "context",
 ];
 
 /// Default positive hand allowlist under `posture = "local"` when
-/// `[features] allow` is left empty: the six essential coding hands only,
-/// keeping schemas lean so 8B–32B local models do not waste context or
-/// misfire on complex meta-tools.
-pub const LOCAL_CORE_HANDS: [&str; 6] = ["read", "edit", "write", "bash", "glob", "grep"];
+/// `[features] allow` is left empty: the essential coding hands plus
+/// `jobs` (bash auto-background polling) and `code_map` (cheap read-only
+/// repo map), keeping schemas lean so 8B–32B local models do not waste
+/// context or misfire on complex meta-tools.
+pub const LOCAL_CORE_HANDS: [&str; 8] = [
+    "read", "edit", "write", "bash", "glob", "grep", "jobs", "code_map",
+];
 
 /// Default `[context] autocompact_pct` threshold under `posture = "local"`.
 pub const LOCAL_AUTOCOMPACT_PCT: u64 = 75;
@@ -1883,6 +1887,33 @@ impl Config {
                 ));
             }
         }
+        // [context] percent thresholds are window percentages: 1..=100.
+        for (name, value) in [
+            ("autocompact_pct", self.context.autocompact_pct),
+            ("idle_compact_pct", self.context.idle_compact_pct),
+        ] {
+            if let Some(pct) = value {
+                if !(1..=100).contains(&pct) {
+                    return Err(format!(
+                        "[context] {name} must be within 1..=100 (got {pct})"
+                    ));
+                }
+            }
+        }
+        if let Some(pct) = self.guards.context_pct {
+            if !(1..=100).contains(&pct) {
+                return Err(format!(
+                    "[guards] context_pct must be within 1..=100 (got {pct})"
+                ));
+            }
+        }
+        if let Some(spend) = self.guards.spend_usd {
+            if !spend.is_finite() || spend < 0.0 {
+                return Err(format!(
+                    "[guards] spend_usd must be finite and >= 0.0 (got {spend})"
+                ));
+            }
+        }
         // [routing.escalate]: validate trigger names and return_on strictly
         for trigger in &self.routing.escalate.on {
             let ok = trigger == "doom_loop"
@@ -2179,8 +2210,13 @@ impl Config {
         if other.lsp.enable.is_some() {
             self.lsp.enable = other.lsp.enable;
         }
-        if other.lsp.commands.as_ref().is_some_and(|c| !c.is_empty()) {
-            self.lsp.commands = other.lsp.commands;
+        if let Some(commands) = other.lsp.commands {
+            if !commands.is_empty() {
+                let base = self.lsp.commands.get_or_insert_with(Default::default);
+                for (name, command) in commands {
+                    base.insert(name, command);
+                }
+            }
         }
         if other.lsp.write_through.is_some() {
             self.lsp.write_through = other.lsp.write_through;
@@ -2188,8 +2224,13 @@ impl Config {
         if other.debug.enable.is_some() {
             self.debug.enable = other.debug.enable;
         }
-        if other.debug.adapters.as_ref().is_some_and(|a| !a.is_empty()) {
-            self.debug.adapters = other.debug.adapters;
+        if let Some(adapters) = other.debug.adapters {
+            if !adapters.is_empty() {
+                let base = self.debug.adapters.get_or_insert_with(Default::default);
+                for (name, command) in adapters {
+                    base.insert(name, command);
+                }
+            }
         }
         if other.sandbox.mode.is_some() {
             self.sandbox.mode = other.sandbox.mode;
@@ -2211,6 +2252,21 @@ impl Config {
         }
         if other.sandbox.protect_git_internals.is_some() {
             self.sandbox.protect_git_internals = other.sandbox.protect_git_internals;
+        }
+        if other.generate_image.provider.is_some() {
+            self.generate_image.provider = other.generate_image.provider;
+        }
+        if other.generate_image.api_key_env.is_some() {
+            self.generate_image.api_key_env = other.generate_image.api_key_env;
+        }
+        if other.generate_image.model.is_some() {
+            self.generate_image.model = other.generate_image.model;
+        }
+        if other.generate_image.output_dir.is_some() {
+            self.generate_image.output_dir = other.generate_image.output_dir;
+        }
+        if other.generate_image.base_url.is_some() {
+            self.generate_image.base_url = other.generate_image.base_url;
         }
         if other.guards.auto_review.is_some() {
             self.guards.auto_review = other.guards.auto_review;
@@ -2437,6 +2493,16 @@ impl Config {
         })
     }
 
+    /// Validate the cross-field invariants of an already-merged config
+    /// (the `KA_*` env layer applies every key first and calls this once,
+    /// so validation is order-independent).
+    pub fn validate_merged(&self) -> Result<(), ConfigError> {
+        self.validate().map_err(|message| ConfigError::Parse {
+            origin: "merged config".to_string(),
+            message,
+        })
+    }
+
     /// Merge-dedupe helper for the accumulate-style array keys
     /// (CFG-03): upper-layer entries append in order, exact duplicates
     /// stay single.
@@ -2585,9 +2651,13 @@ impl Config {
 
     /// Whether preemptive threshold auto-compaction is skipped so
     /// compaction runs only on actual provider overflow (`true` in
-    /// `minimal` posture when `autocompact_pct` is unset).
+    /// `minimal` posture when `autocompact_pct` is unset). An explicit
+    /// `[context] max_active_tokens` always opts back into capped
+    /// compaction, even under `minimal`.
     pub fn effective_autocompact_overflow_only(&self) -> bool {
-        self.effective_posture() == Posture::Minimal && self.context.autocompact_pct.is_none()
+        self.effective_posture() == Posture::Minimal
+            && self.context.autocompact_pct.is_none()
+            && self.context.max_active_tokens.is_none()
     }
 
     /// Effective auto-compact percentage threshold (`[context] autocompact_pct`).
@@ -2637,7 +2707,7 @@ impl Config {
     }
 
     /// The hand allowlist `posture = "local"` derives when
-    /// `[features] allow` is empty: the six ultra-lean core hands, plus
+    /// `[features] allow` is empty: the ultra-lean core hands, plus
     /// `mcp` when discovery is explicitly `eager`/`lazy`.
     pub fn local_core_allow(mcp_hands: bool) -> Vec<String> {
         LOCAL_CORE_HANDS
@@ -2654,18 +2724,25 @@ impl Config {
     /// [`Config::local_core_allow`], and `standard` keeps all registered
     /// hands.
     pub fn effective_features_allow(&self) -> Vec<String> {
-        if !self.features.allow.is_empty() {
-            return self.features.allow.clone();
+        let mut allow = if !self.features.allow.is_empty() {
+            self.features.allow.clone()
+        } else {
+            let mcp_hands = matches!(
+                self.tools.mcp.discovery,
+                Some(McpDiscovery::Eager | McpDiscovery::Lazy)
+            );
+            match self.effective_posture() {
+                Posture::Standard => return Vec::new(),
+                Posture::Minimal => Self::minimal_core_allow(mcp_hands),
+                Posture::Local => Self::local_core_allow(mcp_hands),
+            }
+        };
+        // `[[external_agents]]` configured rows always admit the
+        // `external_agent` hand, even under a posture's narrow core list.
+        if !self.external_agents.is_empty() && !allow.iter().any(|a| a == "external_agent") {
+            allow.push("external_agent".to_string());
         }
-        let mcp_hands = matches!(
-            self.tools.mcp.discovery,
-            Some(McpDiscovery::Eager | McpDiscovery::Lazy)
-        );
-        match self.effective_posture() {
-            Posture::Standard => Vec::new(),
-            Posture::Minimal => Self::minimal_core_allow(mcp_hands),
-            Posture::Local => Self::local_core_allow(mcp_hands),
-        }
+        allow
     }
 
     /// MODEL-05: the cache-warming mode, "off" unless set to "idle"
@@ -5013,7 +5090,9 @@ mod tui_config_tests {
         );
         assert_eq!(
             LOCAL_CORE_HANDS,
-            ["read", "edit", "write", "bash", "glob", "grep"]
+            [
+                "read", "edit", "write", "bash", "glob", "grep", "jobs", "code_map"
+            ]
         );
         for hand in LOCAL_CORE_HANDS {
             assert!(
@@ -5563,5 +5642,183 @@ bogus_key = true
             schema.contains("\"external_agents\""),
             "schema missing external_agents"
         );
+    }
+}
+
+#[cfg(test)]
+mod wp04b_config_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    /// `[generate_image]` survives an overlay (all five fields copied
+    /// from the upper layer) and passes `overlay_checked`.
+    #[test]
+    fn generate_image_overlay_checked_keeps_all_fields() {
+        let mut base = Config::parse_layer(
+            "[generate_image]\nprovider = \"openai\"\napi_key_env = \"OLD_KEY\"\nmodel = \"old-model\"\noutput_dir = \"old/dir\"\nbase_url = \"http://old\"\n",
+            "user",
+        )
+        .unwrap();
+        let over = Config::parse_layer(
+            "[generate_image]\nprovider = \"gemini\"\napi_key_env = \"NEW_KEY\"\nmodel = \"new-model\"\noutput_dir = \"new/dir\"\nbase_url = \"http://new\"\n",
+            "project",
+        )
+        .unwrap();
+        base.overlay_checked(over).unwrap();
+        assert_eq!(base.generate_image.provider.as_deref(), Some("gemini"));
+        assert_eq!(base.generate_image.api_key_env.as_deref(), Some("NEW_KEY"));
+        assert_eq!(base.generate_image.model.as_deref(), Some("new-model"));
+        assert_eq!(base.generate_image.output_dir.as_deref(), Some("new/dir"));
+        assert_eq!(base.generate_image.base_url.as_deref(), Some("http://new"));
+
+        // A partial overlay leaves the unset fields from the lower layer alone.
+        let mut base = Config::parse_layer(
+            "[generate_image]\nprovider = \"grok\"\nmodel = \"grok-image\"\n",
+            "user",
+        )
+        .unwrap();
+        let over = Config::parse_layer("[generate_image]\noutput_dir = \"generated\"\n", "project")
+            .unwrap();
+        base.overlay_checked(over).unwrap();
+        assert_eq!(base.generate_image.provider.as_deref(), Some("grok"));
+        assert_eq!(base.generate_image.model.as_deref(), Some("grok-image"));
+        assert_eq!(base.generate_image.output_dir.as_deref(), Some("generated"));
+    }
+
+    /// `lsp.commands` and `debug.adapters` merge per key (upper wins on
+    /// collision) instead of replacing the whole map.
+    #[test]
+    fn lsp_commands_and_debug_adapters_merge_per_key() {
+        let mut base = Config::parse_layer(
+            "[lsp.commands]\nrust = \"rust-analyzer\"\npython = \"pyright\"\n\n[debug.adapters]\ncodelldb = \"/old/codelldb\"\ngdb = \"/usr/bin/gdb\"\n",
+            "user",
+        )
+        .unwrap();
+        let over = Config::parse_layer(
+            "[lsp.commands]\nrust = \"custom-ra\"\ntypescript = \"ts-ls\"\n\n[debug.adapters]\ncodelldb = \"/new/codelldb\"\n",
+            "project",
+        )
+        .unwrap();
+        base.overlay_checked(over).unwrap();
+        let lsp = base.lsp.commands.as_ref().unwrap();
+        assert_eq!(lsp.get("rust").map(String::as_str), Some("custom-ra"));
+        assert_eq!(lsp.get("python").map(String::as_str), Some("pyright"));
+        assert_eq!(lsp.get("typescript").map(String::as_str), Some("ts-ls"));
+        let dap = base.debug.adapters.as_ref().unwrap();
+        assert_eq!(
+            dap.get("codelldb").map(String::as_str),
+            Some("/new/codelldb")
+        );
+        assert_eq!(dap.get("gdb").map(String::as_str), Some("/usr/bin/gdb"));
+    }
+
+    /// Percent thresholds and spend guards are bounded at parse/validate.
+    #[test]
+    fn context_and_guard_bounds_validate() {
+        for layer in [
+            "[context]\nautocompact_pct = 0\n",
+            "[context]\nautocompact_pct = 101\n",
+            "[context]\nidle_compact_pct = 0\n",
+            "[context]\nidle_compact_pct = 120\n",
+            "[guards]\ncontext_pct = 0\n",
+            "[guards]\ncontext_pct = 101\n",
+            "[guards]\nspend_usd = -0.01\n",
+            "[guards]\nspend_usd = nan\n",
+            "[guards]\nspend_usd = inf\n",
+        ] {
+            assert!(
+                Config::parse_layer(layer, "test").is_err(),
+                "expected validation error for {layer:?}"
+            );
+        }
+        for layer in [
+            "[context]\nautocompact_pct = 1\nidle_compact_pct = 100\n",
+            "[guards]\ncontext_pct = 100\nspend_usd = 0.0\n",
+            "[guards]\nspend_usd = 12.5\n",
+        ] {
+            assert!(
+                Config::parse_layer(layer, "test").is_ok(),
+                "expected valid layer {layer:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod wp04b_posture_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn local_and_minimal_core_hands_include_jobs_and_code_map() {
+        assert!(LOCAL_CORE_HANDS.contains(&"jobs"));
+        assert!(LOCAL_CORE_HANDS.contains(&"code_map"));
+        assert!(MINIMAL_CORE_HANDS.contains(&"code_map"));
+        assert!(MINIMAL_CORE_HANDS.contains(&"jobs"));
+        let local = Config::parse_layer("posture = \"local\"\n", "user").unwrap();
+        let allow = local.effective_features_allow();
+        assert!(allow.contains(&"jobs".to_string()), "{allow:?}");
+        assert!(allow.contains(&"code_map".to_string()), "{allow:?}");
+        let minimal = Config::parse_layer("posture = \"minimal\"\n", "user").unwrap();
+        let allow = minimal.effective_features_allow();
+        assert!(allow.contains(&"code_map".to_string()), "{allow:?}");
+        assert!(allow.contains(&"jobs".to_string()), "{allow:?}");
+    }
+
+    #[test]
+    fn explicit_max_active_tokens_wins_over_minimal_overflow_only() {
+        let minimal = Config::parse_layer("posture = \"minimal\"\n", "user").unwrap();
+        assert!(minimal.effective_autocompact_overflow_only());
+        let capped = Config::parse_layer(
+            "posture = \"minimal\"\n[context]\nmax_active_tokens = 12000\n",
+            "user",
+        )
+        .unwrap();
+        assert!(
+            !capped.effective_autocompact_overflow_only(),
+            "explicit max_active_tokens must re-enable capped compaction under minimal"
+        );
+        assert_eq!(capped.context.effective_context_ceiling(1_000_000), 12_000);
+    }
+
+    #[test]
+    fn configured_external_agents_auto_allow_external_agent_hand() {
+        for posture in ["local", "minimal"] {
+            let cfg = Config::parse_layer(
+                &format!(
+                    "posture = \"{posture}\"\n[[external_agents]]\nname = \"codex\"\ncommand = \"codex\"\n"
+                ),
+                "user",
+            )
+            .unwrap();
+            let allow = cfg.effective_features_allow();
+            assert!(
+                allow.iter().any(|a| a == "external_agent"),
+                "{posture}: {allow:?}"
+            );
+        }
+        // Explicit narrow allowlists get external_agent auto-admitted too.
+        let cfg = Config::parse_layer(
+            "[features]\nallow = [\"read\", \"bash\"]\n\n[[external_agents]]\nname = \"codex\"\ncommand = \"codex\"\n",
+            "user",
+        )
+        .unwrap();
+        let allow = cfg.effective_features_allow();
+        assert_eq!(allow, vec!["read", "bash", "external_agent"]);
+        // Without external agents the utility is not injected anywhere.
+        let plain = Config::parse_layer("posture = \"local\"\n", "user").unwrap();
+        assert!(
+            !plain
+                .effective_features_allow()
+                .iter()
+                .any(|a| a == "external_agent")
+        );
+        // Standard posture with no explicit allowlist still means "all".
+        let std_cfg = Config::parse_layer(
+            "[[external_agents]]\nname = \"codex\"\ncommand = \"codex\"\n",
+            "user",
+        )
+        .unwrap();
+        assert!(std_cfg.effective_features_allow().is_empty());
     }
 }

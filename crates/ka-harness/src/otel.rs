@@ -907,6 +907,7 @@ impl OtelExporter {
                 json!({ "code": STATUS_ERROR, "message": msg })
             }
             Stop::Aborted => json!({ "code": STATUS_ERROR, "message": "aborted" }),
+            Stop::MaxSteps => json!({ "code": STATUS_ERROR, "message": "max steps reached" }),
             Stop::Done | Stop::Length => json!({ "code": STATUS_OK }),
         };
         build_span_object(
@@ -1612,6 +1613,7 @@ fn stop_name(stop: Stop) -> &'static str {
     match stop {
         Stop::Done => "done",
         Stop::Length => "length",
+        Stop::MaxSteps => "max_steps",
         Stop::Aborted => "aborted",
         Stop::Error => "error",
     }

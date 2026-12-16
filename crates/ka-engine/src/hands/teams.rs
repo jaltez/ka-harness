@@ -140,6 +140,10 @@ fn first_line(text: &str) -> &str {
 
 /// One team member row (the table's live state).
 struct Member {
+    /// Monotonic per-table id so a stale watcher from a dismissed or
+    /// strand-retired member can never mutate a new member reusing the
+    /// same name.
+    id: u64,
     name: String,
     /// The member's session name in `ka sessions`
     /// (`<stem>/team/<name>`).
@@ -164,18 +168,23 @@ struct Member {
 /// kill switch and must not be kept alive by watchers).
 struct TeamInner {
     members: parking_lot::Mutex<Vec<Member>>,
+    next_member_id: std::sync::atomic::AtomicU64,
     max: u32,
     cwd: std::path::PathBuf,
     catalog: ka_dialect::Catalog,
     /// The parent's config as the member template (same model, rules,
-    /// identity); leaf bootstrap strips MCP servers and the session
+    /// identity); kept behind a lock so `/model`, `/sandbox`,
+    /// `/features`, and `/contract` updates reach members spawned
+    /// afterwards. Leaf bootstrap strips MCP servers and the session
     /// lifecycle hooks at member start.
-    member_template: crate::config::Config,
+    member_template: parking_lot::RwLock<crate::config::Config>,
     /// The parent's live permission mode (shared cell — mid-session
     /// `SetMode`/strand restore reach members spawned afterwards).
     mode: crate::engine::ModeSlot,
     events: mpsc::Sender<ka_protocol::Event>,
-    stem: String,
+    /// Parent strand stem for member session names; re-scoped on
+    /// strand switches so new members belong to the active strand.
+    stem: parking_lot::RwLock<String>,
     speakers: Option<MemberSpeakers>,
     /// The parent's egress taint, shared with every member once the
     /// engine hands it over ([`TeamTable::with_egress_taint`]).
@@ -199,6 +208,32 @@ impl TeamTable {
         *self.inner.egress_taint.write() = Some(slot);
     }
 
+    /// Update the live member template (called by the engine on
+    /// `/model`, `/effort`, `/sandbox`, `/features`, and `/contract`
+    /// changes so members spawned afterwards inherit the current
+    /// posture).
+    pub fn update_member_template(&self, f: impl FnOnce(&mut crate::config::Config)) {
+        let mut template = self.inner.member_template.write();
+        f(&mut template);
+    }
+
+    /// Snapshot of the live member template (tests/diagnostics).
+    pub fn member_template(&self) -> crate::config::Config {
+        self.inner.member_template.read().clone()
+    }
+
+    /// Re-scope the team to another strand: drop and abort every member
+    /// from the previous strand (their engines are child sessions of that
+    /// strand) and name future members after the new parent strand.
+    pub fn scope_to_strand(&self, strand: &ka_strand::StrandFile) {
+        *self.inner.stem.write() = parent_stem(strand);
+        let mut members = self.inner.members.lock();
+        for member in members.drain(..) {
+            member.engine.abort();
+            drop(member.cmds);
+        }
+    }
+
     /// New table for one parent session. `strand` is the parent's own
     /// strand (the member-name stem's source); `member_template` is the
     /// parent config captured before the engine consumed it.
@@ -216,13 +251,14 @@ impl TeamTable {
         Self {
             inner: Arc::new(TeamInner {
                 members: parking_lot::Mutex::new(Vec::new()),
+                next_member_id: std::sync::atomic::AtomicU64::new(0),
                 max,
                 cwd: cwd.to_path_buf(),
                 catalog,
-                member_template,
+                member_template: parking_lot::RwLock::new(member_template),
                 mode,
                 events,
-                stem: parent_stem(strand),
+                stem: parking_lot::RwLock::new(parent_stem(strand)),
                 speakers,
                 egress_taint: parking_lot::RwLock::new(None),
             }),
@@ -277,11 +313,16 @@ impl TeamTable {
                 ));
             }
         }
-        let session_name = format!("{}/team/{name}", self.inner.stem);
+        let session_name = format!("{}/team/{name}", self.inner.stem.read());
+        let member_id = self
+            .inner
+            .next_member_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
         // the member template with the parent's live cwd + mode pinned
         // (config-level mode would miss strand-restored overrides; the
         // slot keeps later SetMode/steering changes live for spawns too)
-        let mut member_cfg = self.inner.member_template.clone();
+        let mut member_cfg = self.inner.member_template.read().clone();
         member_cfg.cwd = Some(self.inner.cwd.to_string_lossy().into_owned());
         member_cfg.mode = Some(*self.inner.mode.read());
         let speaker = self.inner.speakers.as_ref().map(|f| f());
@@ -336,6 +377,7 @@ impl TeamTable {
                 ));
             }
             members.push(Member {
+                id: member_id,
                 name: name.to_string(),
                 session_name: session_name.clone(),
                 state: MemberState::Working,
@@ -352,6 +394,7 @@ impl TeamTable {
         // runs TeamInner::drop and aborts all member engines.
         tokio::spawn(watch_member(
             Arc::downgrade(&self.inner),
+            member_id,
             name.to_string(),
             handle.events,
         ));
@@ -532,10 +575,19 @@ impl TeamTable {
 
     /// One finished member turn: account it, store the reply, emit the
     /// completion note (suppressed for dismissed members).
-    async fn finish_turn(inner: &TeamInner, name: &str, reply: String, failed: Option<String>) {
+    async fn finish_turn(
+        inner: &TeamInner,
+        member_id: u64,
+        name: &str,
+        reply: String,
+        failed: Option<String>,
+    ) {
         let mut note = {
             let mut members = inner.members.lock();
-            let Some(m) = members.iter_mut().find(|m| m.name == name) else {
+            let Some(m) = members
+                .iter_mut()
+                .find(|m| m.id == member_id && m.name == name)
+            else {
                 return;
             };
             if m.state == MemberState::Dead {
@@ -616,6 +668,7 @@ pub(super) fn deny_choice(questions: &[ka_protocol::AskQuestion]) -> usize {
 /// member engine ends or the parent table drops.
 async fn watch_member(
     inner: std::sync::Weak<TeamInner>,
+    member_id: u64,
     name: String,
     mut events: mpsc::Receiver<ka_protocol::Event>,
 ) {
@@ -675,7 +728,7 @@ async fn watch_member(
                 if failed.is_some() {
                     last_error = None;
                 }
-                TeamTable::finish_turn(&inner, &name, text, failed).await;
+                TeamTable::finish_turn(&inner, member_id, &name, text, failed).await;
             }
             ka_protocol::Event::Idle => {
                 // a cycle end only settles a member that actually ran a
@@ -683,12 +736,9 @@ async fn watch_member(
                 // before the opening prompt and must not flip the fresh
                 // member to done
                 if turns_seen > 0 {
-                    if let Some(m) = inner
-                        .members
-                        .lock()
-                        .iter_mut()
-                        .find(|m| m.name == name && m.state != MemberState::Dead)
-                    {
+                    if let Some(m) = inner.members.lock().iter_mut().find(|m| {
+                        m.id == member_id && m.name == name && m.state != MemberState::Dead
+                    }) {
                         m.state = MemberState::Done;
                     }
                 }
@@ -704,7 +754,7 @@ async fn watch_member(
             .members
             .lock()
             .iter_mut()
-            .find(|m| m.name == name && m.state != MemberState::Dead)
+            .find(|m| m.id == member_id && m.name == name && m.state != MemberState::Dead)
         {
             m.state = MemberState::Dead;
         }
@@ -958,6 +1008,7 @@ mod tests {
         let (cmds, cmds_rx) = mpsc::channel(8);
         let engine = tokio::spawn(async {});
         table.inner.members.lock().push(Member {
+            id: 1,
             name: "scout".to_string(),
             session_name: "session/team/scout".to_string(),
             state: MemberState::Working,
@@ -977,7 +1028,7 @@ mod tests {
         let (table, mut cmds_rx, _notes) = one_row_table("ask");
         let inner = Arc::downgrade(&table.inner);
         let (evt_tx, evt_rx) = mpsc::channel(8);
-        let watcher = tokio::spawn(watch_member(inner, "scout".to_string(), evt_rx));
+        let watcher = tokio::spawn(watch_member(inner, 1, "scout".to_string(), evt_rx));
         evt_tx
             .send(ka_protocol::Event::Ask {
                 id: ka_protocol::AskId("ask-1".into()),
@@ -1005,7 +1056,7 @@ mod tests {
         let (table, _cmds, mut notes) = one_row_table("notes");
         let inner = Arc::downgrade(&table.inner);
         let (evt_tx, evt_rx) = mpsc::channel(8);
-        let watcher = tokio::spawn(watch_member(inner, "scout".to_string(), evt_rx));
+        let watcher = tokio::spawn(watch_member(inner, 1, "scout".to_string(), evt_rx));
         // the bootstrap idle (before any turn) must not flip the row
         evt_tx.send(ka_protocol::Event::Idle).await.unwrap();
         tokio::task::yield_now().await;

@@ -659,6 +659,68 @@ async fn safe_mode_hides_external_agent_hand() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `--safe-mode` gates off the network/external-facing research and
+/// image-generation hands: `web_search`, `web_fetch`, `generate_image`,
+/// and `pathfinder` never register.
+#[tokio::test]
+async fn safe_mode_gates_off_web_image_and_pathfinder_hands() {
+    use ka_protocol::Event;
+
+    let guard = BareModeGuard::new(true);
+    let dir = std::env::temp_dir().join(format!("ka-bare-web-img-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mk_cfg = || ka_engine::Config {
+        cwd: Some(dir.to_string_lossy().into_owned()),
+        search: vec![ka_engine::config::SearchProvider {
+            provider: "duckduckgo".to_string(),
+            api_key_env: None,
+            base_url: None,
+            sites: Vec::new(),
+            local_base_ok: false,
+        }],
+        generate_image: ka_engine::config::GenerateImage {
+            provider: Some("openai".to_string()),
+            api_key_env: Some("PATH".to_string()),
+            model: None,
+            output_dir: None,
+            base_url: None,
+        },
+        ..Default::default()
+    };
+
+    let inventory_tools = |cfg| async move {
+        let mut handle = ka_engine::spawn(cfg);
+        drop(handle.commands);
+        while let Some(evt) = handle.events.recv().await {
+            if let Event::Inventory { tools, .. } = evt {
+                return tools;
+            }
+        }
+        Vec::new()
+    };
+
+    let bare_tools = inventory_tools(mk_cfg()).await;
+    for hand in ["web_search", "web_fetch", "generate_image", "pathfinder"] {
+        assert!(
+            !bare_tools.iter().any(|t| t == hand),
+            "{hand} must NOT register in --safe-mode: {bare_tools:?}"
+        );
+    }
+
+    guard.set(false);
+    let normal_tools = inventory_tools(mk_cfg()).await;
+    for hand in ["web_search", "web_fetch", "generate_image", "pathfinder"] {
+        assert!(
+            normal_tools.iter().any(|t| t == hand),
+            "{hand} must register when bare_mode is off: {normal_tools:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One engine turn that edits `v.txt` (read, then edit) under the given
 /// `[verify]` + `[spec] contract` config, settled to `Idle`.
 #[allow(clippy::await_holding_lock)]

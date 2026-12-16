@@ -1072,7 +1072,7 @@ async fn ask_permission(
 fn stop_reason(stop: Stop) -> &'static str {
     match stop {
         Stop::Done => "end_turn",
-        Stop::Length => "max_tokens",
+        Stop::Length | Stop::MaxSteps => "max_tokens",
         Stop::Aborted => "cancelled",
         Stop::Error => "refusal",
     }

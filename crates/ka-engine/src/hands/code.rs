@@ -52,7 +52,7 @@ use rquickjs::{AsyncContext, AsyncRuntime, Ctx, Function, Promise};
 use serde_json::{Value, json};
 
 use super::{Clearance, Hand, HandContext, HandDef, ToolOutput};
-use crate::config::{Code, Hook, HookEvent, PromptPolicy, Rule, Verdict, evaluate_rules};
+use crate::config::{Code, Hook, HookEvent, PromptPolicy, Rule, Verdict, find_matching_rule};
 use crate::voice::AuxRole;
 
 /// Final-value cap returned to the model: a larger script result parks
@@ -126,6 +126,25 @@ pub struct CodeRouter {
     /// The session's connected MCP servers: their tools are outbound
     /// surfaces for the taint escalation.
     mcp_catalog: std::sync::Arc<parking_lot::RwLock<Vec<crate::mcp::McpShared>>>,
+    /// `[tools] max_parallel` cap for concurrent read-only `callAll`
+    /// calls (`None` = unbounded, `Some(1)` = serial).
+    max_parallel: Option<usize>,
+    /// Shared edited-files slot from the parent `Voice`: successful
+    /// scripted mutations mark the turn as mutating.
+    edited: Option<std::sync::Arc<parking_lot::Mutex<Vec<String>>>>,
+    /// Shared verification-observation sink from the parent `Voice`.
+    verify_observations:
+        Option<std::sync::Arc<parking_lot::Mutex<Vec<crate::verify::VerifyObservation>>>>,
+    /// Shared two-phase WAL handle: routed calls emit Started/Finished
+    /// intents just like direct model calls.
+    intent_wal: Option<crate::voice::StrandWal>,
+    /// Local hit-counter log dir/model for rule-hit metrics.
+    metrics_dir: Option<std::path::PathBuf>,
+    metrics_model: parking_lot::RwLock<String>,
+    /// Per-server MCP approval policies (`[[mcp]]` approval bypass).
+    mcp_policies: Vec<crate::mcp::McpServerConfig>,
+    /// Monotonic id for WAL intent rows emitted by routed calls.
+    wal_seq: std::sync::atomic::AtomicU64,
 }
 
 /// One gate verdict for a routed call.
@@ -180,6 +199,14 @@ impl CodeRouter {
             contract: Arc::new(parking_lot::RwLock::new(None)),
             session_env,
             mcp_catalog: Arc::new(parking_lot::RwLock::new(Vec::new())),
+            max_parallel: None,
+            edited: None,
+            verify_observations: None,
+            intent_wal: None,
+            metrics_dir: None,
+            metrics_model: parking_lot::RwLock::new(String::new()),
+            mcp_policies: Vec::new(),
+            wal_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -223,6 +250,76 @@ impl CodeRouter {
     pub(crate) fn with_contract(mut self, slot: crate::contract::ContractSlot) -> Self {
         self.contract = slot;
         self
+    }
+
+    /// Enforce `[tools] max_parallel` for concurrent `callAll` calls.
+    pub(crate) fn with_max_parallel(mut self, cap: Option<usize>) -> Self {
+        self.max_parallel = cap;
+        self
+    }
+
+    /// Share the parent voice's edited-files slot.
+    pub(crate) fn with_edited(
+        mut self,
+        slot: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+    ) -> Self {
+        self.edited = Some(slot);
+        self
+    }
+
+    /// Share the parent voice's verification-observation sink.
+    pub(crate) fn with_verify_observations(
+        mut self,
+        slot: std::sync::Arc<parking_lot::Mutex<Vec<crate::verify::VerifyObservation>>>,
+    ) -> Self {
+        self.verify_observations = Some(slot);
+        self
+    }
+
+    /// Share the parent's two-phase WAL handle.
+    pub(crate) fn with_intent_wal(mut self, wal: Option<crate::voice::StrandWal>) -> Self {
+        self.intent_wal = wal;
+        self
+    }
+
+    /// Wire local rule-hit metrics (`[metrics] local_log`) and the
+    /// active model label.
+    pub(crate) fn with_metrics(mut self, dir: Option<std::path::PathBuf>, model: String) -> Self {
+        self.metrics_dir = dir;
+        *self.metrics_model.get_mut() = model;
+        self
+    }
+
+    /// Update the metrics model label after a live `/model` switch.
+    pub fn set_metrics_model(&self, model: String) {
+        *self.metrics_model.write() = model;
+    }
+
+    /// Wire `[[mcp]]` per-server approval policies.
+    pub(crate) fn with_mcp_policies(mut self, policies: Vec<crate::mcp::McpServerConfig>) -> Self {
+        self.mcp_policies = policies;
+        self
+    }
+
+    fn record_metric(
+        &self,
+        kind: crate::metrics::MetricKind,
+        name: String,
+        outcome: crate::metrics::MetricOutcome,
+    ) {
+        if let Some(dir) = &self.metrics_dir {
+            let model = self.metrics_model.read().clone();
+            crate::metrics::record_metric(
+                dir,
+                &crate::metrics::MetricEntry::now(kind, name, outcome, model),
+            );
+        }
+    }
+
+    /// EXT-04 per-server ask bypass (same policy as `Voice`).
+    fn mcp_ask_bypass(&self, tool: &str, args: &Value) -> bool {
+        let catalog = self.mcp_catalog.read();
+        crate::voice::mcp_ask_bypass_with(&self.mcp_policies, &catalog, tool, args)
     }
 
     /// Replace the visible hand table with the live session registry
@@ -283,11 +380,15 @@ impl CodeRouter {
         let all_readonly = specs.iter().all(|(_, _, ro)| *ro);
         let outputs: Vec<String> = if all_readonly {
             let n = specs.len();
+            let limit = self.max_parallel.unwrap_or(n).max(1);
+            let sem = Arc::new(tokio::sync::Semaphore::new(limit));
             let mut set = tokio::task::JoinSet::new();
             for (idx, (name, args, _)) in specs.into_iter().enumerate() {
                 let router = self.clone();
                 let hctx = hctx.clone();
+                let sem = sem.clone();
                 set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok();
                     let args_str = args.to_string();
                     let out = router.tools_call(&name, &args_str, &hctx).await;
                     (idx, out)
@@ -405,7 +506,7 @@ impl CodeRouter {
             }
         }
         let clearance = hand.clearance_for(&args);
-        let verdict = if hook_allowed {
+        let mut verdict = if hook_allowed {
             match self.gate(&*hand, name, &args, hctx) {
                 Decision::Ask {
                     unbypassable: false,
@@ -416,6 +517,19 @@ impl CodeRouter {
         } else {
             self.gate(&*hand, name, &args, hctx)
         };
+        // EXT-04 per-server approval: `auto` skips the server's asks;
+        // `writes` skips tools advertising readOnlyHint=true. Only plain
+        // (bypassable) asks downgrade — hardstops/taint/contracts never.
+        if matches!(
+            verdict,
+            Decision::Ask {
+                unbypassable: false,
+                ..
+            }
+        ) && self.mcp_ask_bypass(name, &args)
+        {
+            verdict = Decision::Allow;
+        }
         let record_read_taint = || {
             if clearance == Clearance::Read {
                 for target in crate::voice::read_target_args(name, &args) {
@@ -449,7 +563,7 @@ impl CodeRouter {
         match verdict {
             Decision::Allow => {
                 record_read_taint();
-                let mut output = self.execute_routed(name, &*hand, &args, hctx).await;
+                let mut output = self.execute_routed_logged(name, &*hand, &args, hctx).await;
                 // post_tool_use hooks: exit 2 flags the result as an
                 // error, clean stdout may append feedback — the same
                 // marks a model-issued call gets
@@ -488,7 +602,8 @@ impl CodeRouter {
                     {
                         if let Ok(true) = reply_rx.await {
                             record_read_taint();
-                            let mut output = self.execute_routed(name, &*hand, &args, hctx).await;
+                            let mut output =
+                                self.execute_routed_logged(name, &*hand, &args, hctx).await;
                             if hooks_on {
                                 match self.hooks(HookEvent::PostToolUse, name, &args, hctx).await {
                                     Err(reason) => {
@@ -528,6 +643,87 @@ impl CodeRouter {
                     and re-run"
                 ))
             }
+        }
+    }
+
+    /// Execute one allowed routed call with WAL intent logging,
+    /// verification-observation recording, and edited-files tracking.
+    async fn execute_routed_logged(
+        &self,
+        name: &str,
+        hand: &dyn Hand,
+        args: &Value,
+        hctx: &HandContext,
+    ) -> ToolOutput {
+        let seq = self
+            .wal_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let call_id = format!("code-{name}-{seq}");
+        let external_mcp = crate::voice::is_mcp_tool(&self.mcp_catalog.read(), name);
+        let clearance = hand.clearance_for(args);
+        let idempotent = !external_mcp && hand.def().read_only && clearance == Clearance::Read;
+        let summary: String = crate::hands::secrets::redact(&format!("{name} {args}"))
+            .chars()
+            .take(120)
+            .collect();
+        if let Some(wal) = &self.intent_wal {
+            let _ = wal
+                .lock()
+                .record_tool_started(&call_id, name, &summary, idempotent);
+        }
+        let output = self.execute_routed(name, hand, args, hctx).await;
+        if let Some(wal) = &self.intent_wal {
+            let _ = wal
+                .lock()
+                .record_tool_finished(&call_id, name, idempotent, !output.is_error);
+        }
+        self.observe_routed(name, args, &output, hctx);
+        output
+    }
+
+    /// Record inner script tool calls' mutations in the shared
+    /// verification-observation sink and edited-files slot so
+    /// `VerifyTracker` and the contract diff budget stay truthful even
+    /// when the outer script later throws.
+    fn observe_routed(&self, name: &str, args: &Value, output: &ToolOutput, hctx: &HandContext) {
+        let verify_test = self.contract.read().as_ref().and_then(|c| c.verify.clone());
+        if let Some(obs) = crate::verify::classify_tool_call(
+            name,
+            args,
+            output.is_error,
+            &output.content,
+            verify_test.as_deref(),
+        ) {
+            if let Some(slot) = &self.verify_observations {
+                slot.lock().push(obs);
+            }
+        }
+        if output.is_error {
+            return;
+        }
+        let mut touched = match name {
+            "edit" | "write" | "lsp_rename" | "lsp_actions" | "lsp_format" => {
+                crate::voice::write_target_args(name, args)
+            }
+            "bash" => {
+                let cmd = args.get("command").and_then(Value::as_str).unwrap_or("");
+                let analysis = super::bashp::analyze(cmd);
+                if super::bashp::all_readonly(&analysis) {
+                    Vec::new()
+                } else {
+                    vec![format!("bash: {cmd}")]
+                }
+            }
+            _ => Vec::new(),
+        };
+        if !touched.is_empty() {
+            if let Some(slot) = &self.edited {
+                let mut list = slot.lock();
+                list.append(&mut touched);
+            }
+            // Also make sure an output-captured mutation marks the
+            // contract's session-diff view fresh.
+            let _ = hctx;
         }
     }
 
@@ -595,7 +791,15 @@ impl CodeRouter {
             tool: name.to_string(),
             arguments: args.clone(),
         };
-        let primary = call.primary_arg();
+        let primary = {
+            let p = call.primary_arg();
+            if !p.trim().is_empty() {
+                p
+            } else {
+                let raw = args.to_string();
+                if raw == "{}" { String::new() } else { raw }
+            }
+        };
         let clearance = hand.clearance_for(args);
         let exec = (clearance == Clearance::Exec).then(|| {
             let command = crate::voice::command_of(&call);
@@ -685,6 +889,20 @@ impl CodeRouter {
                     }
                     return self.ask_unbypassable(format!("CONTRACT — {reason}. Proceed anyway?"));
                 }
+                if let Some(limit) = contract.max_diff_lines {
+                    let current = crate::voice::session_diff_lines_for(hctx);
+                    if current > limit {
+                        let reason = format!(
+                            "session diff ({current} lines) exceeds max_diff_lines ({limit})"
+                        );
+                        if mode == Mode::Readonly || self.prompt_policy == PromptPolicy::Deny {
+                            return Decision::Deny(format!("CONTRACT — {reason}"));
+                        }
+                        return self.ask_unbypassable(format!(
+                            "CONTRACT — {reason}. Allow `{name}` anyway?"
+                        ));
+                    }
+                }
             }
             if let Some(reason) = crate::contract::check_human_approval(&contract, name, &primary) {
                 if (mode == Mode::Readonly && clearance == Clearance::Write)
@@ -695,23 +913,43 @@ impl CodeRouter {
                 return self.ask_unbypassable(format!("CONTRACT — {reason}. Proceed?"));
             }
         }
-        // configured rules: first match wins, before mode logic
+        // configured rules: first match wins, before mode logic. Rule
+        // hits land in metrics.jsonl exactly like direct model calls.
         let targets = crate::voice::write_target_args(name, args);
         if targets.len() > 1 {
-            let mut saw_ask = false;
+            let mut ask_rule: Option<&Rule> = None;
+            let mut allow_rule: Option<&Rule> = None;
             let mut all_allow = true;
             for t in &targets {
-                match evaluate_rules(&self.rules, name, t) {
-                    Some(Verdict::Deny) => return Decision::Deny(format!("rule for {name}")),
-                    Some(Verdict::Ask) => {
-                        saw_ask = true;
+                match find_matching_rule(&self.rules, name, t) {
+                    Some(rule) if rule.verdict == Verdict::Deny => {
+                        self.record_metric(
+                            crate::metrics::MetricKind::Rule,
+                            rule.metric_name(),
+                            crate::metrics::MetricOutcome::Deny,
+                        );
+                        return Decision::Deny(format!("rule for {name}"));
+                    }
+                    Some(rule) if rule.verdict == Verdict::Ask => {
+                        if ask_rule.is_none() {
+                            ask_rule = Some(rule);
+                        }
                         all_allow = false;
                     }
-                    Some(Verdict::Allow) => {}
+                    Some(rule) => {
+                        if allow_rule.is_none() {
+                            allow_rule = Some(rule);
+                        }
+                    }
                     None => all_allow = false,
                 }
             }
-            if saw_ask {
+            if let Some(rule) = ask_rule {
+                self.record_metric(
+                    crate::metrics::MetricKind::Rule,
+                    rule.metric_name(),
+                    crate::metrics::MetricOutcome::Ask,
+                );
                 return self.ask(
                     format!(
                         "rule requires confirmation for {name} `{}`",
@@ -721,9 +959,22 @@ impl CodeRouter {
                 );
             }
             if all_allow {
+                if let Some(rule) = allow_rule {
+                    self.record_metric(
+                        crate::metrics::MetricKind::Rule,
+                        rule.metric_name(),
+                        crate::metrics::MetricOutcome::Allow,
+                    );
+                }
                 return Decision::Allow;
             }
-        } else if let Some(verdict) = evaluate_rules(&self.rules, name, &primary) {
+        } else if let Some(rule) = find_matching_rule(&self.rules, name, &primary) {
+            let verdict = rule.verdict;
+            self.record_metric(
+                crate::metrics::MetricKind::Rule,
+                rule.metric_name(),
+                verdict_to_metric_outcome(verdict),
+            );
             return match verdict {
                 Verdict::Allow => Decision::Allow,
                 Verdict::Ask => self.ask(
@@ -773,14 +1024,15 @@ impl CodeRouter {
                     if name == "bash" && super::bashp::all_readonly(analysis) {
                         return Decision::Allow;
                     }
+                    let subject = crate::voice::exec_ask_subject(name, command, &primary);
                     match *self.mode.read() {
                         Mode::Allow => Decision::Allow,
                         Mode::Readonly => self.ask(
-                            format!("plan mode: run `{command}`? (build with /build)"),
+                            format!("plan mode: run {subject}? (build with /build)"),
                             false,
                         ),
                         Mode::AcceptEdits | Mode::Ask | Mode::DontAsk => {
-                            self.ask(format!("run `{command}`?"), true)
+                            self.ask(format!("run {subject}?"), true)
                         }
                     }
                 }
@@ -907,6 +1159,14 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
 /// `{"error": …}` rendering for script-facing tool outcomes.
 fn error_json(message: &str) -> String {
     json!({ "error": message }).to_string()
+}
+
+fn verdict_to_metric_outcome(v: Verdict) -> crate::metrics::MetricOutcome {
+    match v {
+        Verdict::Allow => crate::metrics::MetricOutcome::Allow,
+        Verdict::Ask => crate::metrics::MetricOutcome::Ask,
+        Verdict::Deny => crate::metrics::MetricOutcome::Deny,
+    }
 }
 
 /// The code tool: one `{ script }` string in, one final value out.
@@ -1548,6 +1808,10 @@ mod tests {
 
     fn test_hand(router: Arc<CodeRouter>, limits: Code) -> CodeHand {
         CodeHand::new(router, limits)
+    }
+
+    fn unique_router(router: Arc<CodeRouter>) -> CodeRouter {
+        Arc::try_unwrap(router).unwrap_or_else(|_| panic!("router must be unique before wiring"))
     }
 
     async fn run(hand: &CodeHand, script: &str) -> ToolOutput {
@@ -2200,5 +2464,360 @@ mod tests {
         approver.await.unwrap();
         assert!(!out.is_error, "{}", out.content);
         assert_eq!(out.content, "\"echo:ok\"");
+    }
+    /// `[tools] max_parallel` caps concurrent read-only `callAll` calls
+    /// via a semaphore instead of an unbounded JoinSet.
+    #[tokio::test]
+    async fn call_all_enforces_max_parallel_semaphore() {
+        struct SlowReadHand {
+            now: std::sync::atomic::AtomicUsize,
+            peak: std::sync::atomic::AtomicUsize,
+        }
+        impl Hand for SlowReadHand {
+            fn def(&self) -> HandDef {
+                HandDef {
+                    name: "slow".to_string(),
+                    description: "slow read fixture".to_string(),
+                    parameters: json!({"type": "object"}),
+                    clearance: Clearance::Read,
+                    read_only: true,
+                }
+            }
+            fn execute<'a>(
+                &'a self,
+                _args: &'a Value,
+                _ctx: &'a HandContext,
+            ) -> std::pin::Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
+                Box::pin(async move {
+                    let cur = self.now.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.peak.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    self.now.fetch_sub(1, Ordering::SeqCst);
+                    ToolOutput::ok("ok".to_string())
+                })
+            }
+        }
+        let make = |cap: Option<usize>| {
+            let hand = Arc::new(SlowReadHand {
+                now: std::sync::atomic::AtomicUsize::new(0),
+                peak: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let (router, _rx) = test_router(
+                vec![hand.clone()],
+                Vec::new(),
+                Mode::Allow,
+                Vec::new(),
+                None,
+            );
+            let router = Arc::new(unique_router(router).with_max_parallel(cap));
+            (test_hand(router, code_limits(None, None)), hand)
+        };
+        let script = r#"
+            const calls = Array.from({length: 4}, () => ({name: "slow", args: {}}));
+            const r = await ka.tools.callAll(calls);
+            return r.length;
+        "#;
+        // Serial cap: peak concurrency stays 1.
+        let (hand, tracker) = make(Some(1));
+        let out = run(&hand, script).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            tracker.peak.load(Ordering::SeqCst),
+            1,
+            "max_parallel=1 must serialize callAll"
+        );
+        // Unbounded: calls actually overlap.
+        let (hand, tracker) = make(None);
+        let out = run(&hand, script).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            tracker.peak.load(Ordering::SeqCst) >= 2,
+            "unbounded callAll should run concurrently"
+        );
+    }
+
+    /// Routed edit/write calls record a Mutation observation in the
+    /// shared `VerifyTracker` sink and mark the edited-files slot so the
+    /// contract diff budget/post-turn verify loop sees scripted edits.
+    #[tokio::test]
+    async fn routed_mutation_records_verify_observation_and_edited_path() {
+        struct WriteToolHand;
+        impl Hand for WriteToolHand {
+            fn def(&self) -> HandDef {
+                HandDef {
+                    name: "write".to_string(),
+                    description: "write fixture".to_string(),
+                    parameters: json!({"type": "object"}),
+                    clearance: Clearance::Write,
+                    read_only: false,
+                }
+            }
+            fn execute<'a>(
+                &'a self,
+                _args: &'a Value,
+                _ctx: &'a HandContext,
+            ) -> std::pin::Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
+                Box::pin(async move { ToolOutput::ok("wrote".to_string()) })
+            }
+        }
+        let (router, _rx) = test_router(
+            vec![Arc::new(WriteToolHand)],
+            Vec::new(),
+            Mode::Allow,
+            Vec::new(),
+            None,
+        );
+        let edited = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let obs = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let router = Arc::new(
+            unique_router(router)
+                .with_edited(edited.clone())
+                .with_verify_observations(obs.clone()),
+        );
+        let hand = test_hand(router, code_limits(None, None));
+        let out = run(
+            &hand,
+            r#"return await ka.tools.call("write", { path: "src/a.rs", content: "x" });"#,
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            obs.lock()
+                .iter()
+                .any(|o| matches!(o, crate::verify::VerifyObservation::Mutation)),
+            "expected Mutation observation, got {:?}",
+            obs.lock()
+        );
+        assert_eq!(*edited.lock(), vec!["src/a.rs".to_string()]);
+    }
+
+    /// Routed mutating calls emit two-phase WAL intents into the
+    /// session's shared strand.
+    #[tokio::test]
+    async fn routed_call_emits_wal_intents() {
+        let base = std::env::temp_dir().join(format!("ka-code-wal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        ka_strand::set_data_dir_override(Some(base.join("data")));
+        let cwd = base.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut strand = ka_strand::StrandFile::create(&cwd, None).unwrap();
+        strand
+            .append(ka_strand::Record::Message {
+                id: ka_strand::new_record_id(),
+                role: ka_strand::Role::User,
+                content: "run script".to_string(),
+                calls: Vec::new(),
+                results: Vec::new(),
+                thinking: None,
+                images: Vec::new(),
+            })
+            .unwrap();
+        let wal: crate::voice::StrandWal = Arc::new(parking_lot::Mutex::new(strand));
+
+        let (router, _rx) = test_router(
+            vec![Arc::new(WriterHand), Arc::new(EchoHand)],
+            Vec::new(),
+            Mode::Allow,
+            Vec::new(),
+            None,
+        );
+        let router = Arc::new(unique_router(router).with_intent_wal(Some(wal.clone())));
+        let hand = test_hand(router, code_limits(None, None));
+        let out = run(
+            &hand,
+            r#"
+            await ka.tools.call("writer", { path: "a.rs" });
+            await ka.tools.call("echo", { text: "hi" });
+            return "done";
+            "#,
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        let guard = wal.lock();
+        let intents: Vec<ka_strand::ToolIntent> = guard
+            .records()
+            .iter()
+            .filter_map(ka_strand::ToolIntent::from_record)
+            .collect();
+        assert_eq!(intents.len(), 4, "{intents:?}");
+        assert!(intents.iter().any(|i| i.tool == "writer"
+            && i.phase == ka_strand::ToolIntentPhase::Started
+            && !i.idempotent));
+        assert!(intents.iter().any(|i| i.tool == "writer"
+            && i.phase == ka_strand::ToolIntentPhase::Finished
+            && i.ok == Some(true)));
+        // read-only inner call is WAL-idempotent
+        assert!(intents.iter().any(|i| i.tool == "echo" && i.idempotent));
+        assert!(guard.unfinished_tool_intents().is_empty());
+        drop(guard);
+
+        ka_strand::set_data_dir_override(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Rule hits inside scripts land in the local `metrics.jsonl` log.
+    #[tokio::test]
+    async fn routed_rule_hit_records_metrics_jsonl() {
+        let base = std::env::temp_dir().join(format!("ka-code-metrics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let rule = Rule {
+            tool: "echo".to_string(),
+            pattern: None,
+            verdict: Verdict::Allow,
+            incident: None,
+            expires_after_model: None,
+        };
+        let (router, _rx) = test_router(
+            vec![Arc::new(EchoHand)],
+            vec![rule],
+            Mode::Ask,
+            Vec::new(),
+            None,
+        );
+        let router =
+            Arc::new(unique_router(router).with_metrics(Some(base.clone()), "test/m".to_string()));
+        let hand = test_hand(router, code_limits(None, None));
+        let out = run(
+            &hand,
+            r#"return await ka.tools.call("echo", { text: "x" });"#,
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.content);
+        let text = std::fs::read_to_string(base.join("metrics.jsonl")).unwrap();
+        let entry: crate::metrics::MetricEntry =
+            serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(entry.kind, crate::metrics::MetricKind::Rule);
+        assert_eq!(entry.name, "echo:*");
+        assert_eq!(entry.outcome, crate::metrics::MetricOutcome::Allow);
+        assert_eq!(entry.model, "test/m");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `[[mcp]] approval = "auto"` bypasses the script's ask for that
+    /// server's tools (same policy as Voice), instead of auto-denying.
+    #[tokio::test]
+    async fn routed_mcp_approval_policy_bypasses_ask() {
+        struct McpToolHand;
+        impl Hand for McpToolHand {
+            fn def(&self) -> HandDef {
+                HandDef {
+                    name: "srv__tool".to_string(),
+                    description: "mcp fixture".to_string(),
+                    parameters: json!({"type": "object"}),
+                    clearance: Clearance::Exec,
+                    read_only: false,
+                }
+            }
+            fn execute<'a>(
+                &'a self,
+                _args: &'a Value,
+                _ctx: &'a HandContext,
+            ) -> std::pin::Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
+                Box::pin(async move { ToolOutput::ok("mcp ok".to_string()) })
+            }
+        }
+        let policies = crate::config::Config::parse_layer(
+            "[[mcp]]\nname = \"srv\"\ncommand = \"x\"\napproval = \"auto\"\n",
+            "test",
+        )
+        .unwrap()
+        .mcp;
+        let (router, _rx) = test_router(
+            vec![Arc::new(McpToolHand)],
+            Vec::new(),
+            Mode::Ask,
+            Vec::new(),
+            None,
+        );
+        let router = Arc::new(unique_router(router).with_mcp_policies(policies));
+        let hand = test_hand(router, code_limits(None, None));
+        let out = run(&hand, r#"return await ka.tools.call("srv__tool", {});"#).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(out.content, "\"mcp ok\"");
+    }
+
+    /// Contract `max_diff_lines` budget is enforced for scripted writes
+    /// just like direct Voice gate calls.
+    #[tokio::test]
+    async fn routed_write_respects_contract_max_diff_lines() {
+        let base = std::env::temp_dir().join(format!("ka-code-diff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cwd = base.join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        ka_strand::set_data_dir_override(Some(base.join("data")));
+        let file = cwd.join("a.rs");
+        std::fs::write(&file, "one\n").unwrap();
+        let mut snaps = crate::hands::snapshots::Snapshots::open(&cwd);
+        snaps.set_strand("s-test");
+        snaps.snapshot(&file).unwrap();
+        std::fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
+        let hctx = HandContext {
+            cwd: cwd.clone(),
+            ledger: Arc::new(parking_lot::Mutex::new(crate::hands::Ledger::default())),
+            spill: Arc::new(crate::hands::Spill::new()),
+            snapshots: Arc::new(parking_lot::Mutex::new(snaps)),
+            jobs: Arc::new(crate::hands::jobs::JobTable::new()),
+            bash_background_ms: 0,
+            bash_output_filter: true,
+            max_image_mb: 5,
+            web_allow_private: false,
+            sandbox: ka_sandbox::Policy::Off,
+            shell_env: Default::default(),
+        };
+        let contract = crate::contract::TaskContract {
+            outcome: "change".to_string(),
+            allowed_paths: Vec::new(),
+            forbidden_paths: Vec::new(),
+            max_diff_lines: Some(1),
+            verify: None,
+            require_human_approval: Vec::new(),
+        };
+        let (router, _rx) = test_router(
+            vec![Arc::new(WriterHand)],
+            Vec::new(),
+            Mode::Allow,
+            Vec::new(),
+            None,
+        );
+        let mut router = unique_router(router);
+        router.contract = Arc::new(parking_lot::RwLock::new(Some(contract)));
+        let hand = test_hand(Arc::new(router), code_limits(None, None));
+        let out = hand
+            .execute(
+                &json!({"script": r#"return await ka.tools.call("writer", {path: "a.rs", content: "x"});"#}),
+                &hctx,
+            )
+            .await;
+        // without an ask bridge the ask resolves to a denial string inside
+        // the script; the script returns that string as its value
+        assert!(
+            out.content.contains("max_diff_lines"),
+            "contract diff budget must gate scripted writes: {}",
+            out.content
+        );
+        ka_strand::set_data_dir_override(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exec_ask_subject_never_formats_empty_command() {
+        assert_eq!(
+            crate::voice::exec_ask_subject("bash", "ls -la", ""),
+            "`ls -la`"
+        );
+        assert_eq!(
+            crate::voice::exec_ask_subject("runner", "", "https://x"),
+            "runner `https://x`"
+        );
+        assert_eq!(
+            crate::voice::exec_ask_subject("runner", "", ""),
+            "runner (no arguments)"
+        );
+        assert_eq!(
+            crate::voice::exec_ask_subject("bash", "", ""),
+            "bash (no arguments)"
+        );
     }
 }

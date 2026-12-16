@@ -258,6 +258,7 @@ pub fn apply_event(state: &mut ObserverState, evt: &Event) {
                 ka_protocol::Stop::Aborted => ("◐", "aborted"),
                 ka_protocol::Stop::Error => ("✗", "error"),
                 ka_protocol::Stop::Length => ("·", "stopped at output limit"),
+                ka_protocol::Stop::MaxSteps => ("·", "stopped at max steps"),
             };
             state.push(format!("{mark} turn {label}"), true, None);
         }

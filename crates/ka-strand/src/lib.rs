@@ -575,6 +575,118 @@ pub fn unfinished_tool_intents(records: &[Record]) -> Vec<ToolIntent> {
     pending
 }
 
+/// Non-idempotent tool intents (`Started` or `Finished`) appended after
+/// the dangling `Role::User` message, when the strand ends on a dangling
+/// user turn. A mutating tool that completed in step 1 leaves a
+/// `Finished` intent behind even though `unfinished_tool_intents()` is
+/// empty; the workspace may already be mutated, so restore must treat
+/// this turn as unsafe to auto-replay. Empty when not dangling.
+pub fn mutated_intents_since_last_assistant(records: &[Record]) -> Vec<ToolIntent> {
+    let (live, _) = window_slots(records);
+    let Some(&last) = live.last() else {
+        return Vec::new();
+    };
+    if !matches!(
+        records[last],
+        Record::Message {
+            role: Role::User,
+            ..
+        }
+    ) {
+        return Vec::new();
+    }
+    let mut ordered: Vec<ToolIntent> = Vec::new();
+    for record in &records[last + 1..] {
+        if !matches!(record, Record::Custom { ns, .. } if ns == NS_TOOL_INTENT) {
+            continue;
+        }
+        let Some(intent) = ToolIntent::from_record(record) else {
+            continue;
+        };
+        if intent.idempotent {
+            continue;
+        }
+        match intent.phase {
+            ToolIntentPhase::Aborted => {
+                ordered.retain(|i| i.call_id != intent.call_id);
+            }
+            ToolIntentPhase::Started => {
+                if let Some(existing) = ordered.iter_mut().find(|i| i.call_id == intent.call_id) {
+                    *existing = intent;
+                } else {
+                    ordered.push(intent);
+                }
+            }
+            ToolIntentPhase::Finished => {
+                if let Some(existing) = ordered.iter_mut().find(|i| i.call_id == intent.call_id) {
+                    existing.phase = ToolIntentPhase::Finished;
+                    existing.ok = intent.ok;
+                } else {
+                    ordered.push(intent);
+                }
+            }
+        }
+    }
+    ordered
+}
+
+/// Restore assessment for a strand opened from disk: the dangling prompt,
+/// interrupted unfinished intents, and completed mutating intents since
+/// the dangling user message. Headless restore must refuse when
+/// [`RestorePlan::requires_confirmation`] holds; interactive restore asks.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RestorePlan {
+    /// Stranded user prompt of the dangling turn, if any.
+    pub pending_prompt: Option<String>,
+    /// Two-phase WAL intents still `Started` (interrupted mid-call).
+    pub unfinished: Vec<ToolIntent>,
+    /// Non-idempotent intents (`Started` or `Finished`) appended after the
+    /// dangling user record: completed mutations from earlier steps of the
+    /// crashed turn.
+    pub completed_mutating: Vec<ToolIntent>,
+}
+
+impl RestorePlan {
+    /// Unfinished read-only / idempotent calls safe to re-run.
+    pub fn safe_to_retry(&self) -> Vec<ToolIntent> {
+        self.unfinished
+            .iter()
+            .filter(|i| i.idempotent)
+            .cloned()
+            .collect()
+    }
+
+    /// Every non-idempotent intent (interrupted or already completed)
+    /// that makes blind auto-replay unsafe. Deduplicated by call id,
+    /// preserving order; a completed intent supersedes an unfinished one.
+    pub fn unsafe_intents(&self) -> Vec<ToolIntent> {
+        let mut out: Vec<ToolIntent> = Vec::new();
+        for intent in self
+            .unfinished
+            .iter()
+            .chain(self.completed_mutating.iter())
+            .filter(|i| !i.idempotent)
+        {
+            if let Some(existing) = out.iter_mut().find(|i| i.call_id == intent.call_id) {
+                if existing.phase != ToolIntentPhase::Finished
+                    && intent.phase == ToolIntentPhase::Finished
+                {
+                    *existing = intent.clone();
+                }
+            } else {
+                out.push(intent.clone());
+            }
+        }
+        out
+    }
+
+    /// True when blind automatic replay is unsafe (non-idempotent
+    /// interrupted or completed tool intent on a dangling turn).
+    pub fn requires_confirmation(&self) -> bool {
+        !self.unsafe_intents().is_empty()
+    }
+}
+
 /// Replayed session settings.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
@@ -852,6 +964,22 @@ impl StrandFile {
     /// a subsequent `Boundary`, `Digest`, or `Rewind`).
     pub fn unfinished_tool_intents(&self) -> Vec<ToolIntent> {
         unfinished_tool_intents(&self.records)
+    }
+
+    /// Non-idempotent mutating intents appended after the dangling user
+    /// message (completed mutations from an earlier step of a crashed
+    /// turn). Empty unless the strand ends on a dangling user turn.
+    pub fn mutated_intents_since_last_assistant(&self) -> Vec<ToolIntent> {
+        mutated_intents_since_last_assistant(&self.records)
+    }
+
+    /// Full crash-recovery assessment for this strand.
+    pub fn restore_plan(&self) -> RestorePlan {
+        RestorePlan {
+            pending_prompt: self.pending_user_prompt(),
+            unfinished: self.unfinished_tool_intents(),
+            completed_mutating: self.mutated_intents_since_last_assistant(),
+        }
     }
 
     /// Append a record (writes through to disk; memory-only when
@@ -4571,6 +4699,117 @@ mod tests {
             "every intent record reached the strand"
         );
         assert!(reopened.unfinished_tool_intents().is_empty());
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+    #[test]
+    fn mutated_intents_since_last_assistant_surfaces_completed_writes() {
+        let data = temp_data("multi-step-wal");
+        let cwd = data.join("proj");
+        assert!(std::fs::create_dir_all(&cwd).is_ok());
+        let Ok(mut strand) = StrandFile::create(&cwd, None) else {
+            panic!("create strand");
+        };
+        let msg = |role, content: &str| Record::Message {
+            id: new_record_id(),
+            role,
+            content: content.to_string(),
+            calls: Vec::new(),
+            results: Vec::new(),
+            thinking: None,
+            images: Vec::new(),
+        };
+        strand.append(msg(Role::User, "edit then read")).unwrap();
+        strand
+            .record_tool_started("w1", "write", "src/a.rs", false)
+            .unwrap();
+        strand
+            .record_tool_finished("w1", "write", false, true)
+            .unwrap();
+        strand
+            .record_tool_started("r1", "read", "src/b.rs", true)
+            .unwrap();
+        strand
+            .record_tool_finished("r1", "read", true, true)
+            .unwrap();
+        // compacted finished turns leave no unfinished intents, but the
+        // dangling turn still carries a completed mutating intent
+        assert!(strand.unfinished_tool_intents().is_empty());
+        let mutated = strand.mutated_intents_since_last_assistant();
+        assert_eq!(mutated.len(), 1, "{mutated:?}");
+        assert_eq!(mutated[0].call_id, "w1");
+        assert_eq!(mutated[0].tool, "write");
+        assert_eq!(mutated[0].arg_summary, "src/a.rs");
+        assert_eq!(mutated[0].phase, ToolIntentPhase::Finished);
+        assert_eq!(mutated[0].ok, Some(true));
+        let plan = strand.restore_plan();
+        assert!(plan.requires_confirmation());
+        assert_eq!(plan.unsafe_intents().len(), 1);
+        assert!(plan.safe_to_retry().is_empty());
+
+        // reopening from disk sees the same assessment
+        let path = strand.path().map(std::path::Path::to_path_buf).unwrap();
+        drop(strand);
+        let reopened = StrandFile::open(&path).unwrap();
+        assert_eq!(reopened.mutated_intents_since_last_assistant(), mutated);
+        assert!(reopened.restore_plan().requires_confirmation());
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn mutated_intents_requires_dangling_user_turn() {
+        let data = temp_data("multi-step-wal-clean");
+        let cwd = data.join("proj");
+        assert!(std::fs::create_dir_all(&cwd).is_ok());
+        let Ok(mut strand) = StrandFile::create(&cwd, None) else {
+            panic!("create strand");
+        };
+        let msg = |role, content: &str| Record::Message {
+            id: new_record_id(),
+            role,
+            content: content.to_string(),
+            calls: Vec::new(),
+            results: Vec::new(),
+            thinking: None,
+            images: Vec::new(),
+        };
+        strand.append(msg(Role::User, "edit")).unwrap();
+        strand
+            .record_tool_started("w1", "edit", "a.rs", false)
+            .unwrap();
+        strand
+            .record_tool_finished("w1", "edit", false, true)
+            .unwrap();
+        // assistant message closes the turn: not dangling, no unsafe plan
+        strand.append(msg(Role::Assistant, "done")).unwrap();
+        assert!(strand.mutated_intents_since_last_assistant().is_empty());
+        let plan = strand.restore_plan();
+        assert!(!plan.requires_confirmation());
+        assert!(plan.completed_mutating.is_empty());
+
+        // a dangling user turn with only idempotent reads stays safe
+        strand.append(msg(Role::User, "read only")).unwrap();
+        strand
+            .record_tool_started("r1", "read", "a.rs", true)
+            .unwrap();
+        strand
+            .record_tool_finished("r1", "read", true, true)
+            .unwrap();
+        assert!(strand.mutated_intents_since_last_assistant().is_empty());
+        let plan = strand.restore_plan();
+        assert!(!plan.requires_confirmation());
+        assert_eq!(plan.safe_to_retry().len(), 0);
+        assert_eq!(plan.unfinished.len(), 0);
+
+        // unfinished non-idempotent Started still counts and is unsafe
+        strand
+            .record_tool_started("w2", "bash", "rm -rf tmp", false)
+            .unwrap();
+        let plan = strand.restore_plan();
+        assert!(plan.requires_confirmation());
+        assert_eq!(plan.unsafe_intents().len(), 1);
+        assert_eq!(plan.unsafe_intents()[0].call_id, "w2");
 
         let _ = std::fs::remove_dir_all(&data);
     }

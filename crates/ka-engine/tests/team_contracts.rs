@@ -19,7 +19,7 @@ use ka_protocol::{Command, Event, Stop};
 
 fn test_catalog() -> ka_dialect::Catalog {
     ka_dialect::Catalog::parse(
-        "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 1000000\n",
+        "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 1000000\n\n[dialects.\"test/m2\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 1000000\n",
     )
     .unwrap()
 }
@@ -48,6 +48,8 @@ fn data_dir_guard(tag: &str) -> std::path::PathBuf {
 struct MemberScript {
     texts: Arc<parking_lot::Mutex<VecDeque<String>>>,
     requests: parking_lot::Mutex<Vec<Vec<TurnMessage>>>,
+    models: parking_lot::Mutex<Vec<String>>,
+    tool_names: parking_lot::Mutex<Vec<Vec<String>>>,
 }
 
 impl Speaker for MemberScript {
@@ -58,6 +60,10 @@ impl Speaker for MemberScript {
     ) -> SpeakFuture<'a> {
         Box::pin(async move {
             self.requests.lock().push(req.messages.clone());
+            self.models.lock().push(req.model_id.clone());
+            self.tool_names
+                .lock()
+                .push(req.tools.iter().map(|t| t.name.clone()).collect::<Vec<_>>());
             let text = {
                 let next = self.texts.lock().pop_front();
                 next.unwrap_or_else(|| "done".into())
@@ -97,6 +103,8 @@ impl Factory {
             let s = Arc::new(MemberScript {
                 texts: Arc::clone(&inner.texts),
                 requests: parking_lot::Mutex::new(Vec::new()),
+                models: parking_lot::Mutex::new(Vec::new()),
+                tool_names: parking_lot::Mutex::new(Vec::new()),
             });
             inner.instances.lock().push(Arc::clone(&s));
             (Wire::OpenaiChat, s as Arc<dyn Speaker>)
@@ -586,4 +594,227 @@ impl Speaker for ScriptedParent {
             .ok();
         })
     }
+}
+
+/// The live member template follows `/model`, `/sandbox`, `/features`,
+/// and `/contract` updates, and `scope_to_strand` retires members from
+/// the old strand and renames future members after the new parent.
+#[tokio::test]
+async fn team_member_template_follows_live_updates_and_strand_scope() {
+    let dir = tmp_dir("dynamic-template");
+    let _data = data_dir_guard("dynamic-template");
+    std::fs::write(
+        dir.join("contract.toml"),
+        "outcome = \"member contract outcome\"\n",
+    )
+    .unwrap();
+    let factory = Factory::new(&["scout v1 ready", "scout v2 ready"]);
+    let (table, mut notes) = team_table(8, &dir, Some(factory.speakers()));
+    let h = hand(&table);
+    let ctx = hand_ctx(&dir);
+
+    table.update_member_template(|cfg| {
+        cfg.model = Some("test/m2".into());
+        cfg.features.disable = vec!["tool:read".into()];
+        cfg.sandbox.mode = Some("fs".into());
+        cfg.spec.contract = Some("contract.toml".into());
+    });
+    let template = table.member_template();
+    assert_eq!(template.model.as_deref(), Some("test/m2"));
+    assert_eq!(template.features.disable, vec!["tool:read".to_string()]);
+    assert_eq!(template.sandbox.mode.as_deref(), Some("fs"));
+    assert_eq!(template.spec.contract.as_deref(), Some("contract.toml"));
+
+    let out = h
+        .execute(
+            &serde_json::json!({
+                "action": "spawn",
+                "name": "scout",
+                "prompt": "check the updated template"
+            }),
+            &ctx,
+        )
+        .await;
+    assert!(!out.is_error, "{}", out.content);
+    let note = next_team_note(&mut notes).await;
+    assert_eq!(note, "team · scout — scout v1 ready");
+
+    let instances = factory.instances.lock().clone();
+    assert_eq!(instances.len(), 1);
+    let models = instances[0].models.lock().clone();
+    assert_eq!(
+        models,
+        vec!["test/m2".to_string()],
+        "member uses live model"
+    );
+    let tools = instances[0].tool_names.lock().clone();
+    assert!(
+        !tools[0].iter().any(|t| t == "read"),
+        "disabled read feature reached the member: {:?}",
+        tools[0]
+    );
+    let messages = instances[0].requests.lock()[0].clone();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.content.contains("<task-contract>")
+                && m.content.contains("member contract outcome")),
+        "live contract reached the member: {:?}",
+        messages.iter().map(|m| &m.content).collect::<Vec<_>>()
+    );
+
+    // Scope to a new strand: old members are dropped and future members
+    // are named after the new parent stem.
+    let mut new_strand = ka_strand::StrandFile::create(&dir, None).unwrap();
+    new_strand
+        .append(ka_strand::Record::Name {
+            id: ka_strand::new_record_id(),
+            name: "renamed".to_string(),
+        })
+        .unwrap();
+    table.scope_to_strand(&new_strand);
+    assert!(table.rows().is_empty(), "old strand's members are cleared");
+    let out = h
+        .execute(
+            &serde_json::json!({
+                "action": "spawn",
+                "name": "scout",
+                "prompt": "check the new scope"
+            }),
+            &ctx,
+        )
+        .await;
+    assert!(!out.is_error, "respawn after strand scope: {}", out.content);
+    let note = next_team_note(&mut notes).await;
+    assert_eq!(note, "team · scout — scout v2 ready");
+    let strands = ka_strand::list(&dir).unwrap();
+    assert!(
+        strands
+            .iter()
+            .any(|s| s.name.as_deref() == Some("renamed/team/scout")),
+        "new member is named after the new parent strand: {:?}",
+        strands.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+    );
+
+    ka_strand::set_data_dir_override(None);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&_data);
+}
+
+/// Parent engine commands (`/model`, `/features`, `/sandbox`,
+/// `/contract`) update the live TeamTable member template so a member
+/// spawned afterwards inherits all of them.
+#[tokio::test]
+async fn parent_engine_commands_update_team_member_template() {
+    let dir = tmp_dir("engine-template");
+    let _data = data_dir_guard("engine-template");
+    let contract_path = dir.join("contract.toml");
+    std::fs::write(&contract_path, "outcome = \"engine member contract\"\n").unwrap();
+    let factory = Factory::new(&["engine scout ready"]);
+    let parent = Arc::new(ScriptedParent {
+        calls: parking_lot::Mutex::new(VecDeque::from([(
+            "team",
+            serde_json::json!({
+                "action": "spawn",
+                "name": "scout",
+                "prompt": "survey"
+            }),
+        )])),
+        texts: parking_lot::Mutex::new(VecDeque::from(["parent done".to_string()])),
+    });
+    let cfg = ka_engine::Config {
+        cwd: Some(dir.to_string_lossy().into_owned()),
+        model: Some("test/m".into()),
+        ..Default::default()
+    };
+    let mut handle = ka_engine::spawn_with_team_speakers(
+        cfg,
+        test_catalog(),
+        ka_engine::StrandChoice::New,
+        Wire::OpenaiChat,
+        parent,
+        factory.speakers(),
+    );
+    async fn wait_idle(handle: &mut ka_engine::EngineHandle) {
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(10), handle.events.recv())
+                .await
+                .expect("timed out waiting for Idle")
+                .expect("engine closed early");
+            if matches!(ev, Event::Idle) {
+                break;
+            }
+        }
+    }
+    for cmd in [
+        Command::SetModel {
+            selector: "test/m2".to_string(),
+        },
+        Command::SetFeature {
+            spec: "tool:read".parse().unwrap(),
+            enabled: false,
+        },
+        Command::SetSandbox {
+            mode: "fs".to_string(),
+        },
+        Command::Contract {
+            action: ka_protocol::ContractAction::Load {
+                path: contract_path.display().to_string(),
+            },
+        },
+    ] {
+        handle.commands.send(cmd).await.unwrap();
+        wait_idle(&mut handle).await;
+    }
+    handle
+        .commands
+        .send(Command::Prompt {
+            text: "spawn a member".into(),
+            schema: None,
+            images: Vec::new(),
+            allowed_tools: None,
+            model: None,
+            skills: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut note = String::new();
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(2), handle.events.recv()).await {
+            Ok(Some(Event::Note { message })) if message.starts_with(TEAM_NOTE_PREFIX) => {
+                note = message;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    assert_eq!(note, "team · scout — engine scout ready");
+    let instances = factory.instances.lock().clone();
+    assert_eq!(instances.len(), 1);
+    assert_eq!(
+        instances[0].models.lock().clone(),
+        vec!["test/m2".to_string()],
+        "SetModel reached the member template"
+    );
+    let tools = instances[0].tool_names.lock().clone();
+    assert!(
+        !tools[0].iter().any(|t| t == "read"),
+        "SetFeature reached the member template: {:?}",
+        tools[0]
+    );
+    let messages = instances[0].requests.lock()[0].clone();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.content.contains("<task-contract>")
+                && m.content.contains("engine member contract")),
+        "Contract Load reached the member template: {:?}",
+        messages.iter().map(|m| &m.content).collect::<Vec<_>>()
+    );
+    drop(handle);
+    ka_strand::set_data_dir_override(None);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&_data);
 }

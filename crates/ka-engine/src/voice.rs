@@ -64,6 +64,16 @@ pub struct VoiceState {
     /// tools, external agents, non-read-only bash — escalates to an
     /// unbypassable ask even under `Mode::Allow` or allow rules.
     pub egress_tainted: bool,
+    /// Consecutive failing calls per tool (tweaked arguments included),
+    /// carried across turns until a successful turn resets it.
+    pub tool_failure_streaks: HashMap<String, u32>,
+    /// `edit(file) -> failing verification` cycles per file, carried
+    /// across turns until a successful turn resets them.
+    pub edit_fail_streaks: HashMap<String, u32>,
+    /// Files edited since the last verification run.
+    pub pending_edits: HashSet<String>,
+    /// Semantic doom-loop notifications already emitted (dedupe).
+    pub semantic_loop_notified: HashSet<String>,
 }
 
 /// Spend/context guard runtime state: thresholds from config, the
@@ -122,6 +132,23 @@ pub(crate) const SHAKE_ARG_CAP: usize = 240;
 /// Chars of each abandoned-branch message fed to the branch-summary
 /// prompt (SES-03).
 const BRANCH_SIDE_CAP: usize = 1_200;
+/// Per-category byte budget for convention files (AGENTS/CLAUDE,
+/// MEMORY.md, `.ka/rules/*.md`). Content beyond the budget is truncated
+/// with an explicit notice instead of bloating the prompt.
+const CONVENTIONS_BUDGET_BYTES: usize = 32 * 1024;
+
+/// Fit `content` into `remaining` bytes on a char boundary; returns the
+/// (possibly truncated) text and whether truncation happened.
+fn fit_budget(content: &str, remaining: usize) -> (String, bool) {
+    if content.len() <= remaining {
+        return (content.to_string(), false);
+    }
+    let mut cut = remaining.min(content.len());
+    while cut > 0 && !content.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (content[..cut].to_string(), true)
+}
 
 /// The credentials one request goes out with: the key the wire sends and
 /// the rest of the key ring it fails over to on 401/429.
@@ -321,20 +348,179 @@ struct RouterState {
     cursor: usize,
 }
 
-/// Rough token estimate for one message under a chars-per-token ratio.
-fn message_tokens(msg: &TurnMessage, ratio: f64) -> u64 {
-    let chars = msg.content.chars().count() as u64
+/// Fixed fallback token cost for an image whose dimensions cannot be
+/// parsed (images are expensive regardless of payload bytes — never 0
+/// and never base64_len/4).
+const DEFAULT_IMAGE_TOKENS: u64 = 1_200;
+
+/// Content-aware token estimate for text under a chars-per-token ratio.
+/// Non-ASCII/CJK characters cost about one token each (not 1/ratio) and
+/// dense JSON/punctuation-heavy text counts structural punctuation as
+/// its own tokens, so CJK and JSON are not underestimated by 3×.
+fn text_tokens(text: &str, ratio: f64) -> u64 {
+    let chars = text.chars().count();
+    if chars == 0 {
+        return 0;
+    }
+    let ratio = if ratio > 0.0 { ratio.max(0.5) } else { 4.0 };
+    let mut ascii_other = 0u64;
+    let mut ascii_punct = 0u64;
+    let mut non_ascii = 0u64;
+    for c in text.chars() {
+        if !c.is_ascii() {
+            non_ascii += 1;
+        } else if matches!(
+            c,
+            '{' | '}' | '[' | ']' | ':' | ',' | '"' | '\\' | ';' | '<' | '>' | '=' | '|' | '/'
+        ) {
+            ascii_punct += 1;
+        } else {
+            ascii_other += 1;
+        }
+    }
+    let ascii = ascii_other + ascii_punct;
+    let dense_punct = ascii > 0 && ascii_punct * 5 >= ascii;
+    let mut tokens = non_ascii;
+    if dense_punct {
+        tokens += ascii_punct + (ascii_other as f64 / ratio).ceil() as u64;
+    } else {
+        tokens += (ascii as f64 / ratio).ceil() as u64;
+    }
+    tokens.max(1)
+}
+
+/// Rounded bytes-to-tokens estimate (float-safe for ratios < 1.0).
+fn text_tokens_bytes(bytes: u64, ratio: f64) -> u64 {
+    let ratio = if ratio > 0.0 { ratio.max(0.5) } else { 4.0 };
+    ((bytes as f64) / ratio).ceil() as u64
+}
+
+/// Decode at most `max_bytes` of a standard base64 payload (enough for
+/// image dimension headers without touching megabytes of data).
+fn decode_b64_prefix(data: &str, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(max_bytes.min(data.len() / 4 * 3));
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in data.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => return out,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+            if out.len() >= max_bytes {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn be_u32(bytes: &[u8], at: usize) -> Option<u64> {
+    let slice: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+    Some(u64::from(u32::from_be_bytes(slice)))
+}
+
+fn parse_image_dimensions(bytes: &[u8]) -> Option<(u64, u64)> {
+    // PNG: 8-byte signature, IHDR width/height at 16..24 (big-endian).
+    if bytes.len() >= 24 && bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        let w = be_u32(bytes, 16)?;
+        let h = be_u32(bytes, 20)?;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // GIF: logical screen width/height little-endian at 6..10.
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u64::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u64::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    // JPEG: find a SOF marker (C0..CF except C4/C8/CC).
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = bytes[i + 1];
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+                i += 2;
+                continue;
+            }
+            let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+            if len < 2 {
+                break;
+            }
+            if (0xC0..=0xCF).contains(&marker) && marker != 0xC4 && marker != 0xC8 && marker != 0xCC
+            {
+                let h = u64::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+                let w = u64::from(u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]));
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            i += 2 + len;
+        }
+    }
+    None
+}
+
+/// Realistic token cost of one image: dimension-based (Anthropic
+/// width*height/750, clamped) when the header parses, else ~1,200.
+fn image_tokens(image: &ka_protocol::ImagePart) -> u64 {
+    let bytes = decode_b64_prefix(&image.data, 2048);
+    match parse_image_dimensions(&bytes) {
+        Some((w, h)) => {
+            let px = (w as f64) * (h as f64);
+            ((px / 750.0).ceil() as u64).clamp(256, 1_600)
+        }
+        None => DEFAULT_IMAGE_TOKENS,
+    }
+}
+
+/// Rough token estimate for one message under a chars-per-token ratio,
+/// with content-aware adjustments (CJK/JSON), image tokens, and
+/// replayed reasoning tokens when the dialect replays them.
+fn message_tokens(msg: &TurnMessage, ratio: f64, replay_reasoning: bool) -> u64 {
+    let mut tokens = text_tokens(&msg.content, ratio)
         + msg
             .calls
             .iter()
-            .map(|c| c.arguments.to_string().chars().count() as u64 + c.tool.chars().count() as u64)
+            .map(|c| text_tokens(&c.arguments.to_string(), ratio) + text_tokens(&c.tool, ratio))
             .sum::<u64>()
         + msg
             .results
             .iter()
-            .map(|r| r.content.chars().count() as u64)
-            .sum::<u64>();
-    (chars as f64 / ratio.max(0.1)) as u64
+            .map(|r| {
+                text_tokens(&r.content, ratio) + r.images.iter().map(image_tokens).sum::<u64>()
+            })
+            .sum::<u64>()
+        + msg.images.iter().map(image_tokens).sum::<u64>();
+    if replay_reasoning {
+        if let Some(thinking) = &msg.thinking {
+            tokens += text_tokens(thinking, ratio);
+        }
+        for block in &msg.reasoning_blocks {
+            tokens += text_tokens(&block.to_string(), ratio);
+        }
+    }
+    tokens
 }
 
 /// Everything needed to speak to real models and act on the world.
@@ -554,8 +740,9 @@ pub struct Voice {
     edited: std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
     /// Ordered mutation and bash-verify observations collected across
     /// the current turn's executed tool steps, drained by the engine
-    /// after `turn()` finishes.
-    verify_observations: Vec<crate::verify::VerifyObservation>,
+    /// after `turn()` finishes. Shared with `CodeRouter` so mutations
+    /// inside routed scripts are recorded too.
+    verify_observations: std::sync::Arc<parking_lot::Mutex<Vec<crate::verify::VerifyObservation>>>,
     /// `[guards] auto_review`: the fast-role reviewer pre-screens
     /// exec-tier permission asks (roadmap 9.4). Auto-allow only.
     auto_review: bool,
@@ -621,6 +808,26 @@ pub struct Voice {
     /// active context window used for compaction, reserves, context
     /// guard percentages, and `model_meter`.
     max_active_tokens: Option<u32>,
+    /// Whether the active dialect replays reasoning/thinking blocks; when
+    /// true the token estimator counts those blocks.
+    replay_reasoning: bool,
+    /// Estimated tokens in the cached tool schema block of the last
+    /// request (part of `apply_digest`'s `last_context` true-up).
+    last_tool_schema_tokens: u64,
+    /// Latest VerifyTracker status line (engine-synced) for the
+    /// structured `<preserved_state>` compaction handoff.
+    verify_status: String,
+    /// Shared team-member table (engine-owned) for active-member context
+    /// in the compaction handoff.
+    teams: Option<crate::hands::teams::TeamTable>,
+    /// AGENTS/CLAUDE instruction files already loaded (system prompt or
+    /// JIT subtree reminder) so JIT injects each file once.
+    loaded_agents: HashSet<std::path::PathBuf>,
+    /// Scoped `.ka/rules/*.md` files already loaded (system prompt or JIT).
+    loaded_rules: HashSet<std::path::PathBuf>,
+    /// JIT-loaded convention bytes per category (32 KiB budget each).
+    jit_agents_bytes: usize,
+    jit_rules_bytes: usize,
     /// Shared ledger sink for all auxiliary model calls.
     aux_recorder: AuxCallRecorder,
     /// Model steps completed in the active strand (meter counter).
@@ -827,7 +1034,7 @@ impl Voice {
             lsp: None,
             verify: crate::config::Verify::default(),
             edited: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
-            verify_observations: Vec::new(),
+            verify_observations: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             auto_review: false,
             auto_review_tier: crate::config::AutoReviewTier::default(),
             prompt_policy: crate::config::PromptPolicy::default(),
@@ -845,6 +1052,14 @@ impl Voice {
             features: crate::features::FeatureToggles::slot(Vec::new()),
             model_meter: false,
             max_active_tokens: None,
+            replay_reasoning: false,
+            last_tool_schema_tokens: 0,
+            verify_status: "no verification data yet".to_string(),
+            teams: None,
+            loaded_agents: HashSet::new(),
+            loaded_rules: HashSet::new(),
+            jit_agents_bytes: 0,
+            jit_rules_bytes: 0,
             aux_recorder: AuxCallRecorder::new(),
             meter_steps: 0,
             meter_started: std::time::Instant::now(),
@@ -1124,7 +1339,7 @@ impl Voice {
         std::mem::take(&mut *self.pending_features.lock())
     }
 
-    fn buffer_feature_cmd(&self, cmd: Command) {
+    pub(crate) fn buffer_feature_cmd(&self, cmd: Command) {
         self.pending_features.lock().push(cmd);
     }
 
@@ -1223,7 +1438,7 @@ impl Voice {
             lsp: None,
             verify: crate::config::Verify::default(),
             edited: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
-            verify_observations: Vec::new(),
+            verify_observations: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
             auto_review: false,
             auto_review_tier: crate::config::AutoReviewTier::default(),
             prompt_policy: crate::config::PromptPolicy::default(),
@@ -1241,6 +1456,14 @@ impl Voice {
             features: crate::features::FeatureToggles::slot(Vec::new()),
             model_meter: false,
             max_active_tokens: None,
+            replay_reasoning: false,
+            last_tool_schema_tokens: 0,
+            verify_status: "no verification data yet".to_string(),
+            teams: None,
+            loaded_agents: HashSet::new(),
+            loaded_rules: HashSet::new(),
+            jit_agents_bytes: 0,
+            jit_rules_bytes: 0,
             aux_recorder: AuxCallRecorder::new(),
             meter_steps: 0,
             meter_started: std::time::Instant::now(),
@@ -1936,7 +2159,7 @@ impl Voice {
                 crate::hands::context::ContextEntryView {
                     index,
                     role,
-                    tokens: message_tokens(msg, ratio),
+                    tokens: message_tokens(msg, ratio, self.replay_reasoning),
                     has_calls: !msg.calls.is_empty(),
                     has_results: !msg.results.is_empty(),
                     summary,
@@ -1958,7 +2181,11 @@ impl Voice {
     ) -> Option<String> {
         use crate::hands::context::ContextOp;
         let ratio = if self.ratio > 0.0 { self.ratio } else { 4.0 };
-        let tokens_before: u64 = self.history.iter().map(|m| message_tokens(m, ratio)).sum();
+        let tokens_before: u64 = self
+            .history
+            .iter()
+            .map(|m| message_tokens(m, ratio, self.replay_reasoning))
+            .sum();
         self.context_edit_backup = Some(ContextEditBackup {
             history: self.history.clone(),
             meter_trailers: self.meter_trailers.clone(),
@@ -2029,7 +2256,11 @@ impl Voice {
             self.context_edit_backup = None;
             return None;
         }
-        let tokens_after: u64 = self.history.iter().map(|m| message_tokens(m, ratio)).sum();
+        let tokens_after: u64 = self
+            .history
+            .iter()
+            .map(|m| message_tokens(m, ratio, self.replay_reasoning))
+            .sum();
         let saved = tokens_before.saturating_sub(tokens_after);
         Some(format!(
             "context: model edited working memory ({dropped_count} dropped, {replaced_count} replaced, ~{} freed)",
@@ -2381,6 +2612,18 @@ impl Voice {
         self.active_contract.read().clone()
     }
 
+    /// Engine-synced verification tracker status for the compaction
+    /// handoff block.
+    pub fn set_verify_status(&mut self, status: String) {
+        self.verify_status = status;
+    }
+
+    /// Share the engine-owned team table so compaction handoffs can
+    /// list active team members.
+    pub fn set_team_table(&mut self, table: crate::hands::teams::TeamTable) {
+        self.teams = Some(table);
+    }
+
     /// Effective verification command for bash classification: the active
     /// task contract's `verify` override preferred over `[verify] test` —
     /// the same resolution the engine's post-turn verify round applies, so a
@@ -2409,25 +2652,7 @@ impl Voice {
     /// Cumulative added + removed diff lines across every file mutated in this
     /// session (from the snapshot journal's pre-mutation originals vs disk).
     pub fn session_diff_lines(&self) -> usize {
-        let originals = {
-            let guard = self.hand_ctx.snapshots.lock();
-            let strand = guard.strand().to_string();
-            if strand.is_empty() {
-                return 0;
-            }
-            guard.session_originals(&strand)
-        };
-        let mut total = 0usize;
-        for (path, blob) in originals {
-            let original = match &blob {
-                Some(blob) => std::fs::read_to_string(blob).unwrap_or_default(),
-                None => String::new(),
-            };
-            let current = std::fs::read_to_string(&path).unwrap_or_default();
-            let s = crate::diff::stat(&original, &current);
-            total = total.saturating_add(s.added).saturating_add(s.removed);
-        }
-        total
+        session_diff_lines_for(&self.hand_ctx)
     }
 
     /// Enable/disable `[guards] auto_review` and arm the reviewer model
@@ -2629,74 +2854,12 @@ impl Voice {
     /// live MCP catalog. Anything unresolved keeps the ask (fail toward
     /// asking); deny-class verdicts never reach here.
     pub fn mcp_ask_bypass(&self, tool: &str, args: &serde_json::Value) -> bool {
-        use crate::mcp::McpApproval;
-        // The target tool's advertised read-only hint from the live
-        // MCP catalog; `None` (unknown server/tool) reads as "not
-        // explicitly read-only" under `writes`.
-        let read_only_of = |server: &str, target: Option<&str>| -> Option<bool> {
-            self.tables
-                .mcp_catalog
-                .read()
-                .iter()
-                .find(|s| s.name() == server)
-                .and_then(|s| target.and_then(|t| s.find_model_tool(t)))
-                .map(|t| t.read_only_hint)
-        };
-        // WP-11: a server whose live tool list drifted from its SHA-256
-        // pin — or a cache-started one not verified against the server
-        // yet — never bypasses the ask, whatever its `approval` policy
-        // says: the bypass was granted to the pinned list, not this one.
-        let withheld = |server: &str| {
-            self.tables
-                .mcp_catalog
-                .read()
-                .iter()
-                .find(|s| s.name() == server)
-                .is_some_and(|s| s.auto_approval_withheld())
-        };
-        if tool == "mcp_call" {
-            // lazy: the arguments name the server and (on a call) the
-            // tool; a bare listing is informational, never auto-runs
-            let server = match args.get("server").and_then(serde_json::Value::as_str) {
-                Some(s) => s.to_string(),
-                None => return false,
-            };
-            let target = args.get("tool").and_then(serde_json::Value::as_str);
-            let cfg = match self.mcp_policies.iter().find(|c| {
-                c.name == server || crate::mcp::wire_prefix(&c.name) == format!("{server}__")
-            }) {
-                Some(c) => c,
-                None => return false,
-            };
-            if withheld(&cfg.name) {
-                return false;
-            }
-            let read_only = read_only_of(&cfg.name, target);
-            return match cfg.effective_approval() {
-                McpApproval::Auto => true,
-                McpApproval::Writes => read_only == Some(true),
-                McpApproval::Ask => false,
-            };
-        }
-        // eager: the wire name is `<server>__<tool>`; the policy owns
-        // the prefix
-        let cfg = match self
-            .mcp_policies
-            .iter()
-            .find(|c| tool.starts_with(&crate::mcp::wire_prefix(&c.name)))
-        {
-            Some(c) => c,
-            None => return false,
-        };
-        if withheld(&cfg.name) {
-            return false;
-        }
-        let read_only = read_only_of(&cfg.name, Some(tool));
-        match cfg.effective_approval() {
-            McpApproval::Auto => true,
-            McpApproval::Writes => read_only == Some(true),
-            McpApproval::Ask => false,
-        }
+        mcp_ask_bypass_with(
+            &self.mcp_policies,
+            &self.tables.mcp_catalog.read(),
+            tool,
+            args,
+        )
     }
 
     /// Whether a per-turn tool allowlist is active (contract tests).
@@ -2712,7 +2875,31 @@ impl Voice {
     /// Ordered verification/mutation observations from the latest turn
     /// (read-once; drained by the engine).
     pub fn take_verify_observations(&mut self) -> Vec<crate::verify::VerifyObservation> {
-        std::mem::take(&mut self.verify_observations)
+        std::mem::take(&mut *self.verify_observations.lock())
+    }
+
+    /// Shared verification-observation sink for routed executors
+    /// (`CodeRouter`) so mutations inside scripts land in the same
+    /// per-turn evidence stream.
+    #[cfg_attr(not(feature = "code"), allow(dead_code))]
+    pub(crate) fn verify_observations_slot(
+        &self,
+    ) -> std::sync::Arc<parking_lot::Mutex<Vec<crate::verify::VerifyObservation>>> {
+        self.verify_observations.clone()
+    }
+
+    /// Shared edited-files slot for routed executors (`CodeRouter`): a
+    /// successful scripted edit/write marks the turn as mutating so the
+    /// post-turn verify loop and contract diff-budget check fire.
+    #[cfg_attr(not(feature = "code"), allow(dead_code))]
+    pub(crate) fn edited_slot(&self) -> std::sync::Arc<parking_lot::Mutex<Vec<String>>> {
+        self.edited.clone()
+    }
+
+    /// Shared two-phase WAL handle for routed executors (`CodeRouter`).
+    #[cfg_attr(not(feature = "code"), allow(dead_code))]
+    pub(crate) fn intent_wal_slot(&self) -> Option<StrandWal> {
+        self.intent_wal.clone()
     }
 
     /// Stop kind of the most recent turn.
@@ -2952,6 +3139,14 @@ impl Voice {
         self.digest = digest;
         self.promoted = false;
         self.clear_egress_taint();
+        self.loaded_agents.clear();
+        self.loaded_rules.clear();
+        self.jit_agents_bytes = 0;
+        self.jit_rules_bytes = 0;
+        self.state.tool_failure_streaks.clear();
+        self.state.edit_fail_streaks.clear();
+        self.state.pending_edits.clear();
+        self.state.semantic_loop_notified.clear();
     }
 
     /// Set the active model selector + ratio (engine forwards each turn
@@ -2960,6 +3155,10 @@ impl Voice {
     pub fn set_model_selector(&mut self, selector: &str, ratio: f64) {
         self.model_selector = Some(selector.to_string());
         self.ratio = if ratio > 0.0 { ratio } else { 4.0 };
+        self.replay_reasoning = parse_selector(selector)
+            .ok()
+            .and_then(|p| self.catalog.get(&p.model_id()))
+            .is_some_and(|d| d.flags.replay_reasoning);
     }
 
     /// Restore a digest from a resumed strand.
@@ -3022,7 +3221,7 @@ impl Voice {
                 continue;
             }
             for (j, result) in msg.results.iter().enumerate() {
-                let tokens = (result.content.chars().count() as f64 / ratio.max(0.1)) as u64;
+                let tokens = text_tokens(&result.content, ratio);
                 if tokens > 8 {
                     savings += tokens;
                     replacements.push((i, j, result.content.clone()));
@@ -3215,18 +3414,24 @@ impl Voice {
     /// ignore them.
     pub fn context_hint_parts(&self) -> Vec<ka_protocol::ContextPart> {
         let ratio = if self.ratio > 0.0 { self.ratio } else { 4.0 };
-        let to_tok = |bytes: u64| (bytes as f64 / ratio.max(0.1)) as u64;
+        let to_tok = |bytes: u64| text_tokens_bytes(bytes, ratio);
         let Some(last_user) = self.last_user_idx() else {
             return Vec::new();
         };
         let mut think_bytes = 0u64;
-        let mut image_bytes = 0u64;
+        let mut think_tokens = 0u64;
+        let mut image_count = 0u64;
+        let mut image_tokens_total = 0u64;
         let mut arg_bytes = 0u64;
         let mut out_tokens = 0u64;
         for m in &self.history[..last_user] {
-            think_bytes += m.thinking.as_deref().map_or(0, |t: &str| t.len() as u64);
+            if let Some(t) = &m.thinking {
+                think_bytes += t.len() as u64;
+                think_tokens += text_tokens(t, ratio);
+            }
             for image in m.images.iter() {
-                image_bytes += image.data.len() as u64;
+                image_count += 1;
+                image_tokens_total += image_tokens(image);
             }
             for call in m.calls.iter() {
                 let size = call.arguments.to_string().len() as u64;
@@ -3234,9 +3439,10 @@ impl Voice {
             }
             for result in m.results.iter() {
                 for image in result.images.iter() {
-                    image_bytes += image.data.len() as u64;
+                    image_count += 1;
+                    image_tokens_total += image_tokens(image);
                 }
-                let tokens = (result.content.chars().count() as f64 / ratio.max(0.1)) as u64;
+                let tokens = text_tokens(&result.content, ratio);
                 if tokens > 8 {
                     // prunable at the manual threshold; the ladder's
                     // 20k savings gate may keep it — still a hint
@@ -3248,13 +3454,13 @@ impl Voice {
         if think_bytes > 0 {
             parts.push(ka_protocol::ContextPart {
                 name: format!("hint:thinking {}", fmt_bytes(think_bytes)),
-                tokens: to_tok(think_bytes),
+                tokens: think_tokens.max(1),
             });
         }
-        if image_bytes > 0 {
+        if image_count > 0 {
             parts.push(ka_protocol::ContextPart {
-                name: format!("hint:images {}", fmt_bytes(image_bytes)),
-                tokens: to_tok(image_bytes),
+                name: format!("hint:images ~{image_tokens_total} tok ({image_count} img)"),
+                tokens: image_tokens_total,
             });
         }
         if arg_bytes > 0 {
@@ -3275,14 +3481,15 @@ impl Voice {
     fn history_sizes(&self, ratio: f64) -> Vec<u64> {
         self.history
             .iter()
-            .map(|m| message_tokens(m, ratio))
+            .map(|m| message_tokens(m, ratio, self.replay_reasoning))
             .collect()
     }
 
     /// Bound each message so the summarizer request fits even when the
     /// conversation dwarfs the model's real window: head+tail per content,
-    /// capped tool noise (snapcompact-style serialization, text-only).
-    fn summarizer_view(&self, idx: usize, m: &TurnMessage) -> TurnMessage {
+    /// capped tool noise, ALWAYS text-only (images must never fail
+    /// compaction on a text summarizer).
+    fn summarizer_view(&self, _idx: usize, m: &TurnMessage) -> TurnMessage {
         let cap = |s: &str| -> String {
             const HEAD: usize = 600;
             const TAIL: usize = 300;
@@ -3324,20 +3531,15 @@ impl Voice {
                 .map(|r| {
                     let mut rl = r.clone();
                     rl.content = cap(&rl.content);
-                    if self.hidden_images.contains(&idx) {
-                        rl.images.clear();
-                    }
+                    // compaction is text-only: strip every image, not
+                    // just provider-rejected ones
+                    rl.images.clear();
                     rl
                 })
                 .collect(),
-            // a provider-rejected image must not fail compaction too: the
-            // wire overlay's hidden rows go out image-free (history keeps
-            // them)
-            images: if self.hidden_images.contains(&idx) {
-                Vec::new()
-            } else {
-                m.images.clone()
-            },
+            // never send images to the summarizer: an oversized or
+            // unsupported image must not fail compaction
+            images: Vec::new(),
         }
     }
     /// Summarize the conversation with the active model (same-model
@@ -3711,9 +3913,321 @@ impl Voice {
         }))
     }
 
+    /// Deterministic, text-only state block appended to every digest:
+    /// active contract, verification status, todos, background jobs,
+    /// active team members, and last failing error lines.
+    pub fn preserved_state_block(&self) -> String {
+        let mut lines: Vec<String> = vec!["<preserved_state>".to_string()];
+        let contract = self.active_contract.read().clone();
+        match contract {
+            Some(c) => {
+                lines.push("<contract>".to_string());
+                lines.push(format!("outcome: {}", c.outcome.trim()));
+                if c.allowed_paths.is_empty() {
+                    lines.push("allowed_paths: (all)".to_string());
+                } else {
+                    lines.push(format!("allowed_paths: {}", c.allowed_paths.join(", ")));
+                }
+                if c.forbidden_paths.is_empty() {
+                    lines.push("forbidden_paths: (none)".to_string());
+                } else {
+                    lines.push(format!("forbidden_paths: {}", c.forbidden_paths.join(", ")));
+                }
+                lines.push(match c.max_diff_lines {
+                    Some(n) => format!("max_diff_lines: {n}"),
+                    None => "max_diff_lines: (unset)".to_string(),
+                });
+                lines.push(match &c.verify {
+                    Some(v) => format!("verify: {v}"),
+                    None => "verify: (unset)".to_string(),
+                });
+                if !c.require_human_approval.is_empty() {
+                    lines.push(format!(
+                        "require_human_approval: {}",
+                        c.require_human_approval.join(", ")
+                    ));
+                }
+                lines.push("</contract>".to_string());
+            }
+            None => lines.push("contract: none".to_string()),
+        }
+        lines.push(format!("verify_status: {}", self.verify_status));
+        {
+            let items = self.todo.lock().clone();
+            lines.push("<todo>".to_string());
+            if items.is_empty() {
+                lines.push("(no todos)".to_string());
+            } else {
+                for item in &items {
+                    let state = match item.state {
+                        ka_protocol::TodoState::Done => "done",
+                        ka_protocol::TodoState::Pending => "pending",
+                        ka_protocol::TodoState::InProgress => "in_progress",
+                        ka_protocol::TodoState::Blocked => "blocked",
+                    };
+                    let conf = item
+                        .confidence
+                        .map(|c| format!(" (confidence {c})"))
+                        .unwrap_or_default();
+                    lines.push(format!("- [{state}] {}{conf}", item.text));
+                }
+            }
+            lines.push("</todo>".to_string());
+        }
+        {
+            let jobs = self.hand_ctx.jobs.snapshot();
+            lines.push("<jobs>".to_string());
+            let mut any = false;
+            for job in jobs
+                .iter()
+                .filter(|j| matches!(j.state, crate::hands::jobs::JobState::Running))
+            {
+                any = true;
+                let cmd: String = job.cmd.chars().take(120).collect();
+                lines.push(format!("- job-{} running: {cmd}", job.id));
+            }
+            if !any {
+                lines.push("(no active jobs)".to_string());
+            }
+            lines.push("</jobs>".to_string());
+        }
+        {
+            lines.push("<team>".to_string());
+            let rows: Vec<String> = self
+                .teams
+                .as_ref()
+                .map(|t| t.rows())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|r| r.contains(" working ") || r.contains(" done ") || r.contains(" idle "))
+                .take(16)
+                .collect();
+            if rows.is_empty() {
+                lines.push("(no active team members)".to_string());
+            } else {
+                for row in rows {
+                    lines.push(format!("- {row}"));
+                }
+            }
+            lines.push("</team>".to_string());
+        }
+        lines.push("<last_error>".to_string());
+        let errs = self.last_failing_error_lines();
+        if errs.is_empty() {
+            lines.push("(none)".to_string());
+        } else {
+            for line in errs {
+                lines.push(line);
+            }
+        }
+        lines.push("</last_error>".to_string());
+        lines.push("</preserved_state>".to_string());
+        lines.join("\n")
+    }
+
+    /// Last few lines of the most recent failing tool result, newest
+    /// failure first in history scan; capped for the handoff block.
+    fn last_failing_error_lines(&self) -> Vec<String> {
+        for msg in self.history.iter().rev() {
+            if let Some(res) = msg.results.iter().rev().find(|r| r.is_error) {
+                let tail: Vec<String> = res
+                    .content
+                    .lines()
+                    .rev()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(6)
+                    .map(|l| l.chars().take(200).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                if !tail.is_empty() {
+                    return tail;
+                }
+                return vec!["(tool error with no output)".to_string()];
+            }
+        }
+        Vec::new()
+    }
+
+    /// Deterministic structured handoff used when the summarizer fails:
+    /// touched files from the ledger, todos, contract, and last error.
+    pub fn mechanical_digest_summary(&self) -> String {
+        let mut out = String::from(
+            "Earlier conversation was compacted mechanically (summarizer unavailable). \
+             Deterministic handoff:",
+        );
+        let touched: Vec<String> = self
+            .hand_ctx
+            .ledger
+            .lock()
+            .tracked_paths()
+            .iter()
+            .rev()
+            .take(20)
+            .map(|p| p.display().to_string())
+            .collect();
+        out.push_str("\n<touched_files>");
+        if touched.is_empty() {
+            out.push_str("\n(none)");
+        } else {
+            for p in touched {
+                out.push_str(&format!("\n- {p}"));
+            }
+        }
+        out.push_str("\n</touched_files>");
+        let items = self.todo.lock().clone();
+        out.push_str("\n<todos>");
+        if items.is_empty() {
+            out.push_str("\n(none)");
+        } else {
+            for item in &items {
+                let state = match item.state {
+                    ka_protocol::TodoState::Done => "done",
+                    ka_protocol::TodoState::Pending => "pending",
+                    ka_protocol::TodoState::InProgress => "in_progress",
+                    ka_protocol::TodoState::Blocked => "blocked",
+                };
+                out.push_str(&format!("\n- [{state}] {}", item.text));
+            }
+        }
+        out.push_str("\n</todos>");
+        out.push_str("\n<contract_block>");
+        match self.active_contract.read().as_ref() {
+            Some(c) => {
+                out.push_str(&format!("\noutcome: {}", c.outcome.trim()));
+                out.push_str(&format!(
+                    "\nallowed_paths: {}",
+                    if c.allowed_paths.is_empty() {
+                        "(all)".to_string()
+                    } else {
+                        c.allowed_paths.join(", ")
+                    }
+                ));
+                out.push_str(&format!(
+                    "\nforbidden_paths: {}",
+                    if c.forbidden_paths.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        c.forbidden_paths.join(", ")
+                    }
+                ));
+                if let Some(limit) = c.max_diff_lines {
+                    out.push_str(&format!("\nmax_diff_lines: {limit}"));
+                }
+                if let Some(verify) = &c.verify {
+                    out.push_str(&format!("\nverify: {verify}"));
+                }
+            }
+            None => out.push_str("\n(none)"),
+        }
+        out.push_str("\n</contract_block>");
+        out.push_str("\n<last_error>");
+        let errs = self.last_failing_error_lines();
+        if errs.is_empty() {
+            out.push_str("\n(none)");
+        } else {
+            for line in errs {
+                out.push_str(&format!("\n{line}"));
+            }
+        }
+        out.push_str("\n</last_error>");
+        out
+    }
+
+    /// Append the deterministic `<preserved_state>` block to a summary
+    /// (idempotent: a summary already carrying the block is unchanged).
+    fn append_preserved_state(&self, summary: String) -> String {
+        if summary.contains("<preserved_state>") {
+            return summary;
+        }
+        format!("{}\n\n{}", summary.trim_end(), self.preserved_state_block())
+    }
+
+    /// Estimate of the hot-file appendix tokens that rehydration will
+    /// attach after a digest (counted in `last_context`).
+    fn hot_files_tokens_estimate(&self, ratio: f64) -> u64 {
+        let hot = self.hand_ctx.ledger.lock().hot_paths(5);
+        let mut total = 0u64;
+        for path in hot {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let cut: String = text.chars().take(6144).collect();
+                total = total.saturating_add(text_tokens(&cut, ratio) + 24);
+            }
+        }
+        total
+    }
+
+    /// Estimated active context tokens: the larger of the provider's
+    /// reported usage and an estimate from history + digest. Used by the
+    /// mid-turn `max_active_tokens` enforcement.
+    pub fn active_context_estimate(&self) -> u64 {
+        let ratio = if self.ratio > 0.0 { self.ratio } else { 4.0 };
+        let history: u64 = self
+            .history
+            .iter()
+            .map(|m| message_tokens(m, ratio, self.replay_reasoning))
+            .sum();
+        let digest = self
+            .digest
+            .as_deref()
+            .map(|d| text_tokens(d, ratio))
+            .unwrap_or(0);
+        history.saturating_add(digest).max(self.last_context)
+    }
+
+    /// Mid-turn `max_active_tokens` enforcement: between tool steps,
+    /// shake/prune then digest when the active context exceeds the cap.
+    async fn enforce_active_context_cap(&mut self, events: &mpsc::Sender<Event>) {
+        let Some(cap) = self.max_active_tokens else {
+            return;
+        };
+        let cap = u64::from(cap);
+        if self.active_context_estimate() <= cap {
+            return;
+        }
+        let ratio = if self.ratio > 0.0 { self.ratio } else { 4.0 };
+        let (shaken, _) = self.shake(SHAKE_ARG_CAP);
+        let pruned = self.prune_tool_outputs_with(ratio, 0);
+        if shaken > 0 || pruned > 0 {
+            events
+                .send(Event::Note {
+                    message: format!(
+                        "max_active_tokens ({cap}): trimmed {shaken} stale arg(s), pruned ~{pruned} tok"
+                    ),
+                })
+                .await
+                .ok();
+        }
+        if self.active_context_estimate() <= cap {
+            return;
+        }
+        events.send(Event::DigestStarted).await.ok();
+        let summary = match self.summarize(None, Duration::from_secs(120)).await {
+            Some(s) => s,
+            None => self.mechanical_digest_summary(),
+        };
+        self.apply_digest(summary, ratio);
+        let rehydrated = self.reinject_hot_files(5, 6144);
+        events
+            .send(Event::Note {
+                message: format!(
+                    "context digested (max_active_tokens = {cap}){}",
+                    if rehydrated.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", rehydrated {} hot file(s)", rehydrated.len())
+                    }
+                ),
+            })
+            .await
+            .ok();
+    }
+
     /// Replace history with the digest summary + kept tail. Returns the
     /// kept index into the OLD history (for Digest-record persistence).
     pub fn apply_digest(&mut self, summary: String, ratio: f64) -> usize {
+        let summary = self.append_preserved_state(summary);
         // an edit is committed only by the provider accepting the next
         // request; one still pending at digest time never was
         self.rollback_context_edit();
@@ -3762,16 +4276,341 @@ impl Voice {
             .collect();
         self.digest = Some(summary.clone());
         self.digest_revision += 1;
-        self.last_digest = Some((summary, kept_from));
+        self.last_digest = Some((summary.clone(), kept_from));
         self.cached_through = None;
         self.cached_tokens = 0;
-        // pressure reflects the real post-digest estimate: the persistent
-        // digest only — the pressure formula already adds the tail budget
-        let digest_tokens =
-            (self.digest.as_deref().map_or(0, str::len) as u64).div_ceil(ratio.max(0.1) as u64);
-        let _ = kept_tokens;
-        self.last_context = digest_tokens;
+        // True-up the post-digest estimate with every persistent part:
+        // system prompt + tool schemas + digest summary + kept tail +
+        // hot-file rehydration appendix (not just the digest text).
+        let digest_tokens = text_tokens(&summary, ratio);
+        let system_tokens = self
+            .last_system
+            .as_deref()
+            .map(|s| text_tokens(s, ratio))
+            .unwrap_or(0);
+        let hot_files_tokens = self.hot_files_tokens_estimate(ratio);
+        self.last_context = system_tokens
+            .saturating_add(self.last_tool_schema_tokens)
+            .saturating_add(digest_tokens)
+            .saturating_add(kept_tokens)
+            .saturating_add(hot_files_tokens);
         kept_from
+    }
+
+    /// Collect JIT subtree AGENTS/CLAUDE files and newly path-activated
+    /// `.ka/rules/*.md` after read/edit/write tool calls. Returns a
+    /// cache-safe user reminder block (the system prompt prefix is never
+    /// mutated). Budgeted at 32 KiB per category across the session.
+    fn collect_jit_reminder(
+        &mut self,
+        calls: &[ToolCall],
+        results: &[ToolResult],
+        executed: &[bool],
+    ) -> Option<String> {
+        if crate::conventions::bare_mode() {
+            return None;
+        }
+        let mut touched: Vec<std::path::PathBuf> = Vec::new();
+        for ((call, result), &ran) in calls.iter().zip(results.iter()).zip(executed.iter()) {
+            if !ran || result.is_error {
+                continue;
+            }
+            let raw_paths: Vec<String> = match call.tool.as_str() {
+                "read" | "write" => call
+                    .arguments
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|p| vec![p.to_string()])
+                    .unwrap_or_default(),
+                "edit" => crate::hands::edit::target_paths(&call.arguments),
+                _ => Vec::new(),
+            };
+            for p in raw_paths {
+                let full = crate::hands::read::resolve_normalized(&self.hand_ctx, &p);
+                touched.push(full);
+            }
+        }
+        if touched.is_empty() {
+            return None;
+        }
+        let mut blocks: Vec<String> = Vec::new();
+        // 1. Subtree AGENTS.md / CLAUDE.md between project_root and the
+        // touched file's directory (never loaded before).
+        let mut candidates: Vec<crate::conventions::AgentsFile> = Vec::new();
+        let mut seen: Vec<std::path::PathBuf> = Vec::new();
+        for path in &touched {
+            for agents in crate::conventions::discover_subtree_agents_with(
+                &self.hand_ctx.cwd,
+                path,
+                &self.project_doc_fallbacks,
+            ) {
+                if self.loaded_agents.contains(&agents.path) || seen.contains(&agents.path) {
+                    continue;
+                }
+                seen.push(agents.path.clone());
+                candidates.push(agents);
+            }
+        }
+        for agents in candidates {
+            if self.jit_agents_bytes >= CONVENTIONS_BUDGET_BYTES {
+                break;
+            }
+            let remaining = CONVENTIONS_BUDGET_BYTES - self.jit_agents_bytes;
+            let (content, truncated) = fit_budget(&agents.content, remaining);
+            self.jit_agents_bytes += content.len();
+            self.loaded_agents.insert(agents.path.clone());
+            let mut block = format!(
+                "<project-instructions src=\"{}\">\n{}\n",
+                agents.path.display(),
+                content
+            );
+            if truncated {
+                block.push_str("[project instructions truncated at 32 KiB conventions budget]\n");
+                self.jit_agents_bytes = CONVENTIONS_BUDGET_BYTES;
+            }
+            block.push_str("</project-instructions>");
+            blocks.push(block);
+        }
+        // 2. Path-scoped `.ka/rules/*.md` activated mid-turn by a
+        // touched path.
+        let rel_touched: Vec<String> = touched
+            .iter()
+            .map(|p| match p.strip_prefix(&self.hand_ctx.cwd) {
+                Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+                Err(_) => p.to_string_lossy().replace('\\', "/"),
+            })
+            .collect();
+        for rule in crate::conventions::discover_rules(&self.hand_ctx.cwd) {
+            if self.loaded_rules.contains(&rule.path) {
+                continue;
+            }
+            let active = match &rule.globs {
+                None => true,
+                Some(globs) => rel_touched.iter().any(|p| {
+                    let base = p.rsplit('/').next().unwrap_or(p.as_str());
+                    globs
+                        .iter()
+                        .any(|g| glob_match(g, p) || glob_match(g, base))
+                }),
+            };
+            if !active {
+                continue;
+            }
+            self.loaded_rules.insert(rule.path.clone());
+            if self.jit_rules_bytes >= CONVENTIONS_BUDGET_BYTES {
+                continue;
+            }
+            let remaining = CONVENTIONS_BUDGET_BYTES - self.jit_rules_bytes;
+            let (content, truncated) = fit_budget(&rule.content, remaining);
+            self.jit_rules_bytes += content.len();
+            let mut block = format!(
+                "<scoped-rules src=\"{}\">\n{}\n",
+                rule.path.display(),
+                content
+            );
+            if truncated {
+                block.push_str("[scoped rules truncated at 32 KiB conventions budget]\n");
+                self.jit_rules_bytes = CONVENTIONS_BUDGET_BYTES;
+            }
+            block.push_str("</scoped-rules>");
+            blocks.push(block);
+        }
+        if blocks.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "<context-reminder>\n{}\n</context-reminder>",
+            blocks.join("\n")
+        ))
+    }
+
+    /// Feed an engine-run verification result (`[verify] test` / contract
+    /// verify) into the same edit→fail semantic doom-loop tracker used
+    /// for bash verify tool calls. Returns a warning message when the
+    /// 3-cycle threshold first trips.
+    pub fn note_external_verify(&mut self, exit_ok: bool, edited: &[String]) -> Option<String> {
+        if exit_ok {
+            self.state.pending_edits.clear();
+            self.state.edit_fail_streaks.clear();
+            self.state
+                .semantic_loop_notified
+                .retain(|k| !k.starts_with("edit:"));
+            return None;
+        }
+        let files: Vec<String> = if edited.is_empty() {
+            self.state.pending_edits.drain().collect()
+        } else {
+            self.state.pending_edits.clear();
+            edited.to_vec()
+        };
+        let mut warning = None;
+        for file in files {
+            let streak = self
+                .state
+                .edit_fail_streaks
+                .entry(file.clone())
+                .or_insert(0);
+            *streak += 1;
+            let n = *streak;
+            if n >= 3
+                && self
+                    .state
+                    .semantic_loop_notified
+                    .insert(format!("edit:{file}"))
+            {
+                self.state.doom_loop_hit = true;
+                let msg = format!(
+                    "semantic doom-loop: repeated edits to `{file}` followed by failing verification ({n}×)"
+                );
+                self.push_model_note(format!(
+                    "{msg} — stop repeating and reconsider the approach"
+                ));
+                warning = Some(msg);
+            }
+        }
+        warning
+    }
+
+    /// Update semantic doom-loop trackers from a completed tool batch:
+    /// per-tool consecutive failures (argument tweaks included) and
+    /// same-file edit → failing verification cycles. Sets `doom_loop_hit`
+    /// and queues a model note + transcript note on the first crossing.
+    async fn observe_semantic_outcomes(
+        &mut self,
+        calls: &[ToolCall],
+        results: &[ToolResult],
+        executed: &[bool],
+        events: &mpsc::Sender<Event>,
+        turn_had_failure: &mut bool,
+    ) {
+        let verify_test = self.effective_verify_test();
+        for ((call, result), &ran) in calls.iter().zip(results.iter()).zip(executed.iter()) {
+            if !ran {
+                continue;
+            }
+            if result.is_error {
+                *turn_had_failure = true;
+            }
+            if !result.is_error && matches!(call.tool.as_str(), "edit" | "write") {
+                for p in write_target_args(&call.tool, &call.arguments) {
+                    self.state.pending_edits.insert(p);
+                }
+            }
+            if let Some(obs) = crate::verify::classify_tool_call(
+                &call.tool,
+                &call.arguments,
+                result.is_error,
+                &result.content,
+                verify_test.as_deref(),
+            ) {
+                match obs {
+                    crate::verify::VerifyObservation::VerifyRun { exit_ok: false, .. } => {
+                        let pending: Vec<String> = self.state.pending_edits.drain().collect();
+                        for file in pending {
+                            let streak = self
+                                .state
+                                .edit_fail_streaks
+                                .entry(file.clone())
+                                .or_insert(0);
+                            *streak += 1;
+                            let n = *streak;
+                            if n >= 3
+                                && self
+                                    .state
+                                    .semantic_loop_notified
+                                    .insert(format!("edit:{file}"))
+                            {
+                                self.state.doom_loop_hit = true;
+                                let note = format!(
+                                    "semantic doom-loop: repeated edits to `{file}` followed by failing verification ({n}×) — stop repeating and reconsider the approach"
+                                );
+                                self.push_model_note(note.clone());
+                                events
+                                    .send(Event::Note {
+                                        message: format!(
+                                            "semantic doom-loop detected: repeated edits to `{file}` followed by failing verification ({n}×)"
+                                        ),
+                                    })
+                                    .await
+                                    .ok();
+                            }
+                        }
+                    }
+                    crate::verify::VerifyObservation::VerifyRun { exit_ok: true, .. } => {
+                        self.state.pending_edits.clear();
+                        self.state.edit_fail_streaks.clear();
+                        self.state
+                            .semantic_loop_notified
+                            .retain(|k| !k.starts_with("edit:"));
+                    }
+                    _ => {}
+                }
+            }
+            if result.is_error {
+                let streak = self
+                    .state
+                    .tool_failure_streaks
+                    .entry(call.tool.clone())
+                    .or_insert(0);
+                *streak += 1;
+                let n = *streak;
+                if n >= 4
+                    && self
+                        .state
+                        .semantic_loop_notified
+                        .insert(format!("tool:{}", call.tool))
+                {
+                    self.state.doom_loop_hit = true;
+                    let note = format!(
+                        "semantic doom-loop: `{}` failed {n} consecutive times (varying arguments included) — stop repeating and change the approach",
+                        call.tool
+                    );
+                    self.push_model_note(note.clone());
+                    events
+                        .send(Event::Note {
+                            message: format!(
+                                "semantic doom-loop detected: `{}` failed {n} consecutive times",
+                                call.tool
+                            ),
+                        })
+                        .await
+                        .ok();
+                }
+            } else {
+                self.state.tool_failure_streaks.remove(&call.tool);
+                self.state
+                    .semantic_loop_notified
+                    .remove(&format!("tool:{}", call.tool));
+            }
+        }
+    }
+
+    /// A terminal assistant message preserving partial output on an
+    /// interrupted stream so the strand never ends on a dangling User
+    /// record.
+    fn push_interrupted_assistant(&mut self, partial: &str) {
+        let content = if partial.trim().is_empty() {
+            "(interrupted by user)".to_string()
+        } else {
+            format!("{}\n[interrupted by user]", partial.trim_end())
+        };
+        self.history.push(TurnMessage {
+            role: TurnRole::Assistant,
+            content,
+            thinking: None,
+            reasoning_blocks: Vec::new(),
+            calls: Vec::new(),
+            results: Vec::new(),
+            images: Vec::new(),
+        });
+    }
+
+    /// Reset semantic doom-loop state after a clean, failure-free turn.
+    fn reset_semantic_loops(&mut self) {
+        self.state.tool_failure_streaks.clear();
+        self.state.edit_fail_streaks.clear();
+        self.state.pending_edits.clear();
+        self.state.semantic_loop_notified.clear();
     }
 
     /// The ladder's last step: after a digest, re-inject the most
@@ -4070,9 +4909,15 @@ impl Voice {
         let mut tools = 0u64;
         for m in &self.history {
             match m.role {
-                ka_dialect::speaker::TurnRole::User => user += message_tokens(m, ratio),
-                ka_dialect::speaker::TurnRole::Assistant => assistant += message_tokens(m, ratio),
-                ka_dialect::speaker::TurnRole::Tool => tools += message_tokens(m, ratio),
+                ka_dialect::speaker::TurnRole::User => {
+                    user += message_tokens(m, ratio, self.replay_reasoning)
+                }
+                ka_dialect::speaker::TurnRole::Assistant => {
+                    assistant += message_tokens(m, ratio, self.replay_reasoning)
+                }
+                ka_dialect::speaker::TurnRole::Tool => {
+                    tools += message_tokens(m, ratio, self.replay_reasoning)
+                }
             }
         }
         let system = self.last_context.saturating_sub(user + assistant + tools);
@@ -4183,7 +5028,7 @@ impl Voice {
         images: Vec<ka_dialect::ImagePart>,
     ) -> Usage {
         self.edited.lock().clear();
-        self.verify_observations.clear();
+        self.verify_observations.lock().clear();
         // notes are retired by the `Finished` that accepted them, not
         // here: a rollback at the end of the previous turn queued its
         // explanation for THIS turn's first request
@@ -4252,6 +5097,7 @@ impl Voice {
             )
             .await;
         }
+        self.replay_reasoning = dialect.flags.replay_reasoning;
         let mut price = dialect.price;
         let mut cache_mode = dialect.cache;
         let mut ratio = if dialect.ratio > 0.0 {
@@ -4325,24 +5171,55 @@ impl Voice {
         let mut system = String::new();
         // AGENTS.md hierarchy (root→cwd), with configured fallback
         // filenames (AGENTS.override.md > AGENTS.md > CLAUDE.md >
-        // fallbacks, one file per directory)
+        // fallbacks, one file per directory), capped at 32 KiB.
+        let mut agents_used = 0usize;
         for agents in crate::conventions::discover_agents_with(
             &self.hand_ctx.cwd,
             &self.project_doc_fallbacks,
         ) {
+            let newly_loaded = self.loaded_agents.insert(agents.path.clone());
+            if agents_used >= CONVENTIONS_BUDGET_BYTES {
+                continue;
+            }
+            let remaining = CONVENTIONS_BUDGET_BYTES - agents_used;
+            let (content, truncated) = fit_budget(&agents.content, remaining);
+            agents_used += content.len();
+            if newly_loaded {
+                self.jit_agents_bytes = self
+                    .jit_agents_bytes
+                    .saturating_add(content.len())
+                    .min(CONVENTIONS_BUDGET_BYTES);
+            }
             system.push_str(&format!(
-                "\n<project-instructions src=\"{}\">\n{}\n</project-instructions>\n",
+                "\n<project-instructions src=\"{}\">\n{}\n",
                 agents.path.display(),
-                agents.content
+                content
             ));
+            if truncated {
+                system.push_str("[project instructions truncated at 32 KiB conventions budget]\n");
+                agents_used = CONVENTIONS_BUDGET_BYTES;
+            }
+            system.push_str("</project-instructions>\n");
         }
-        // memory tiers (project, then user-level)
+        // memory tiers (project, then user-level), capped at 32 KiB.
+        let mut memory_used = 0usize;
         for memory in crate::conventions::discover_memory(&self.hand_ctx.cwd) {
+            if memory_used >= CONVENTIONS_BUDGET_BYTES {
+                continue;
+            }
+            let remaining = CONVENTIONS_BUDGET_BYTES - memory_used;
+            let (content, truncated) = fit_budget(&memory.content, remaining);
+            memory_used += content.len();
             system.push_str(&format!(
-                "\n<memory src=\"{}\">\n{}\n</memory>\n",
+                "\n<memory src=\"{}\">\n{}\n",
                 memory.path.display(),
-                memory.content
+                content
             ));
+            if truncated {
+                system.push_str("[memory truncated at 32 KiB conventions budget]\n");
+                memory_used = CONVENTIONS_BUDGET_BYTES;
+            }
+            system.push_str("</memory>\n");
         }
         // glob-scoped rules (.ka/rules/*.md): a rule activates once any
         // file matching its `paths:` globs has been read this session
@@ -4359,6 +5236,7 @@ impl Voice {
                 Err(_) => p.to_string_lossy().replace('\\', "/"),
             })
             .collect();
+        let mut rules_used = 0usize;
         for rule in crate::conventions::discover_rules(&self.hand_ctx.cwd) {
             let active = match &rule.globs {
                 None => true,
@@ -4370,11 +5248,29 @@ impl Voice {
                 }),
             };
             if active {
+                let newly_loaded = self.loaded_rules.insert(rule.path.clone());
+                if rules_used >= CONVENTIONS_BUDGET_BYTES {
+                    continue;
+                }
+                let remaining = CONVENTIONS_BUDGET_BYTES - rules_used;
+                let (content, truncated) = fit_budget(&rule.content, remaining);
+                rules_used += content.len();
+                if newly_loaded {
+                    self.jit_rules_bytes = self
+                        .jit_rules_bytes
+                        .saturating_add(content.len())
+                        .min(CONVENTIONS_BUDGET_BYTES);
+                }
                 system.push_str(&format!(
-                    "\n<scoped-rules src=\"{}\">\n{}\n</scoped-rules>\n",
+                    "\n<scoped-rules src=\"{}\">\n{}\n",
                     rule.path.display(),
-                    rule.content
+                    content
                 ));
+                if truncated {
+                    system.push_str("[scoped rules truncated at 32 KiB conventions budget]\n");
+                    rules_used = CONVENTIONS_BUDGET_BYTES;
+                }
+                system.push_str("</scoped-rules>\n");
             }
         }
         // skills: progressive disclosure — names/descriptions/paths only.
@@ -4637,15 +5533,10 @@ impl Voice {
                 pathfinder_visible,
             ));
         }
-        if let Some(d) = &self.digest {
-            system.push_str(&format!(
-                "\n\nEarlier-conversation summary (this is your memory of prior turns — treat it as accurate ground truth):\n{d}"
-            ));
-        }
-        // MODEL-05: the exact prefix the last request warmed — the idle
-        // cache-warm touch replays it verbatim so the provider cache
-        // (key or cache_control breakpoint) actually hits
-        self.last_system = Some(system.clone());
+        // The digest rides the dynamic suffix (rebuilt from this base at
+        // every round-trip so mid-turn compaction reaches the next request
+        // while the cache-stable prefix stays byte-identical).
+        let system_base = system;
 
         self.model_selector = Some(model_selector.to_string());
         self.ratio = if dialect.ratio > 0.0 {
@@ -4665,6 +5556,7 @@ impl Voice {
         // the closing round's replay blocks, same rule
         let mut closing_reasoning: Vec<serde_json::Value> = Vec::new();
         let mut final_stop = Stop::Done;
+        let mut turn_had_failure = false;
         let mut steps = 0u32;
         let mut overflow_retried = false;
         let mut image_strip_stage: u8 = 0;
@@ -4682,7 +5574,25 @@ impl Voice {
         'outer: loop {
             // one failure's decision never leaks into the next
             rolled_back_for_heal = false;
+            if steps > 0 {
+                self.enforce_active_context_cap(events).await;
+            }
+            let mut system = system_base.clone();
+            if let Some(d) = &self.digest {
+                system.push_str(&format!(
+                    "\n\nEarlier-conversation summary (this is your memory of prior turns — treat it as accurate ground truth):\n{d}"
+                ));
+            }
+            // MODEL-05: the exact prefix the last request carried — the
+            // idle cache-warm touch replays it verbatim so the provider
+            // cache (key or cache_control breakpoint) actually hits
+            self.last_system = Some(system.clone());
             let tools = self.specs(dialect.flags.tool_dialect);
+            let schema_text = tools
+                .iter()
+                .map(|t| format!("{} {}\n{}", t.name, t.description, t.parameters))
+                .collect::<String>();
+            self.last_tool_schema_tokens = text_tokens(&schema_text, f64::from(ratio));
             self.note_cache_break(&model_id, &system, &tools, &dialect, events)
                 .await;
             let cache_key = request_cache_key(self.session_id.as_deref(), &dialect);
@@ -4707,12 +5617,12 @@ impl Voice {
             };
             let speaker = self.speaker(dialect.wire);
             let (tx, mut rx) = mpsc::channel::<StreamEvent>(256);
-            {
+            let speak_task = {
                 let speaker = speaker.clone();
                 tokio::spawn(async move {
                     speaker.speak(req, tx).await;
-                });
-            }
+                })
+            };
 
             let mut step_calls: Vec<ToolCall> = Vec::new();
             let mut step_text = String::new();
@@ -4732,6 +5642,9 @@ impl Voice {
                                 // as aborted so stop hooks fire and
                                 // last_stop never goes stale (a stale
                                 // Done would green-light auto-commit)
+                                speak_task.abort();
+                                let _ = speak_task.await;
+                                self.push_interrupted_assistant(&assistant_text);
                                 events
                                     .send(Event::TurnFinished {
                                         stop: Stop::Aborted,
@@ -4743,6 +5656,14 @@ impl Voice {
                                 return Usage::default();
                             }
                             Some(Command::Abort) => {
+                                // abort the spawned speaker task
+                                // explicitly and preserve any partial
+                                // text as a terminal assistant message
+                                // so the strand never ends on a
+                                // dangling User record
+                                speak_task.abort();
+                                let _ = speak_task.await;
+                                self.push_interrupted_assistant(&assistant_text);
                                 events.send(Event::TurnFinished {
                                     stop: Stop::Aborted,
                                     usage: Usage::default(),
@@ -4774,7 +5695,16 @@ impl Voice {
                             Some(cmd @ Command::SetSandbox { .. }) => {
                                 self.buffer_feature_cmd(cmd);
                             }
-                            Some(_) => {}
+                            Some(cmd) => {
+                                if matches!(
+                                    &cmd,
+                                    Command::SetModel { .. }
+                                        | Command::SetEffort { .. }
+                                        | Command::Compact { .. }
+                                ) {
+                                    self.buffer_feature_cmd(cmd);
+                                }
+                            }
                         }
                     }
                     maybe_evt = rx.recv() => {
@@ -4846,16 +5776,21 @@ impl Voice {
                                             guards.context_latched = true;
                                             let question =
                                                 format!("context {pct}% full — continue?");
-                                            if !ask_continue_or_stop(
+                                            let mut deferred = Vec::new();
+                                            let proceed = ask_continue_or_stop(
                                                 &mut self.state,
                                                 question,
                                                 commands,
                                                 events,
                                                 steers,
                                                 queue,
+                                                &mut deferred,
                                             )
-                                            .await
-                                            {
+                                            .await;
+                                            for cmd in deferred {
+                                                self.buffer_feature_cmd(cmd);
+                                            }
+                                            if !proceed {
                                                 events
                                                     .send(Event::TurnFinished {
                                                         stop: Stop::Aborted,
@@ -4882,16 +5817,21 @@ impl Voice {
                                             let question = format!(
                                                 "spend cap ${cap:.2} reached — continue?"
                                             );
-                                            if !ask_continue_or_stop(
+                                            let mut deferred = Vec::new();
+                                            let proceed = ask_continue_or_stop(
                                                 &mut self.state,
                                                 question,
                                                 commands,
                                                 events,
                                                 steers,
                                                 queue,
+                                                &mut deferred,
                                             )
-                                            .await
-                                            {
+                                            .await;
+                                            for cmd in deferred {
+                                                self.buffer_feature_cmd(cmd);
+                                            }
+                                            if !proceed {
                                                 events
                                                     .send(Event::TurnFinished {
                                                         stop: Stop::Aborted,
@@ -5009,6 +5949,7 @@ impl Voice {
                                     retry_attempt = 0;
                                     self.model_selector = Some(target);
                                     self.ratio = ratio as f64;
+                                    self.replay_reasoning = dialect.flags.replay_reasoning;
                                     continue 'outer;
                                 }
                             }
@@ -5132,7 +6073,13 @@ impl Voice {
                         })
                         .await
                         .ok();
-                    if wait_or_cancel(delay, commands, steers, queue).await {
+                    let mut deferred = Vec::new();
+                    let cancelled =
+                        wait_or_cancel(delay, commands, steers, queue, &mut deferred).await;
+                    for cmd in deferred {
+                        self.buffer_feature_cmd(cmd);
+                    }
+                    if cancelled {
                         events
                             .send(Event::Note {
                                 message: "retry canceled".to_string(),
@@ -5196,6 +6143,7 @@ impl Voice {
                         retry_attempt = 0;
                         self.model_selector = Some(sel);
                         self.ratio = ratio as f64;
+                        self.replay_reasoning = dialect.flags.replay_reasoning;
                         continue 'outer;
                     }
                 }
@@ -5241,6 +6189,16 @@ impl Voice {
                         .await
                         .ok();
                 }
+                final_stop = Stop::MaxSteps;
+                events
+                    .send(Event::Note {
+                        message: format!(
+                            "max_steps reached ({} tool steps) — turn stopped before completion",
+                            self.max_steps
+                        ),
+                    })
+                    .await
+                    .ok();
                 closing_thinking = std::mem::take(&mut step_thought);
                 closing_reasoning = std::mem::take(&mut step_reasoning);
                 break 'outer;
@@ -5318,7 +6276,16 @@ impl Voice {
                                 Some(cmd @ Command::SetSandbox { .. }) => {
                                     self.buffer_feature_cmd(cmd);
                                 }
-                                Some(_) => {}
+                                Some(cmd) => {
+                                    if matches!(
+                                        &cmd,
+                                        Command::SetModel { .. }
+                                            | Command::SetEffort { .. }
+                                            | Command::Compact { .. }
+                                    ) {
+                                        self.buffer_feature_cmd(cmd);
+                                    }
+                                }
                             },
                             result = &mut gate => {
                                 let failed = match result {
@@ -5346,6 +6313,8 @@ impl Voice {
                 }
                 let mut in_flight = tokio::task::JoinSet::new();
                 let mut task_idx: HashMap<tokio::task::Id, Vec<usize>> = HashMap::new();
+                let mut steered = false;
+                let skip_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                 // the hook table moves into an Arc once per step: each
                 // spawned task then pays an Arc bump, not a Vec<Hook>
                 // deep clone (hand ctx / sender / slots are Arc-cheap)
@@ -5487,6 +6456,8 @@ impl Voice {
                             let edited = self.edited.clone();
                             let flushed = flushed.clone();
                             let intent_wal = self.intent_wal.clone();
+                            let mcp_catalog = self.tables.mcp_catalog.clone();
+                            let skip_flag = skip_flag.clone();
                             let metrics_ctx = self
                                 .metrics_dir
                                 .clone()
@@ -5496,6 +6467,16 @@ impl Voice {
                             let handle = in_flight.spawn(async move {
                                 let mut results = Vec::with_capacity(prepared.len());
                                 for (idx, hand, call, ctx) in prepared {
+                                    if skip_flag.load(std::sync::atomic::Ordering::Acquire) {
+                                        results.push((
+                                            idx,
+                                            ToolOutput::err("skipped due to user steer"),
+                                            None,
+                                            false,
+                                        ));
+                                        continue;
+                                    }
+                                    let external_mcp = is_mcp_tool(&mcp_catalog.read(), &call.tool);
                                     let res = run_admitted_call(
                                         idx,
                                         hand,
@@ -5510,6 +6491,7 @@ impl Voice {
                                         &edited,
                                         &web_guard,
                                         &intent_wal,
+                                        external_mcp,
                                         metrics_ctx
                                             .as_ref()
                                             .map(|(d, m)| (d.as_path(), m.as_str())),
@@ -5564,10 +6546,24 @@ impl Voice {
                                     }
                                 }
                             }
-                            Some(Command::Steer { text }) => steers.push(text),
+                            Some(Command::Steer { text }) => {
+                                steers.push(text);
+                                steered = true;
+                                skip_flag.store(true, std::sync::atomic::Ordering::Release);
+                                pending_groups.clear();
+                            }
                             Some(Command::Queue { text }) => queue.push_back(text),
                             Some(Command::SetMode { mode }) => mode_change = Some(mode),
-                            Some(_) => {}
+                            Some(cmd) => {
+                                if matches!(
+                                    &cmd,
+                                    Command::SetModel { .. }
+                                        | Command::SetEffort { .. }
+                                        | Command::Compact { .. }
+                                ) {
+                                    self.buffer_feature_cmd(cmd);
+                                }
+                            }
                         },
                         Some(req) = self.code_ask_rx.recv(), if pending_code_ask.is_none() && pending_elicit_ask.is_none() => {
                             self.state.ask_counter += 1;
@@ -5717,6 +6713,36 @@ impl Voice {
                     self.set_mode(mode);
                     events.send(Event::ModeChanged { mode }).await.ok();
                 }
+                if steered && !aborted {
+                    for (idx, slot) in slots.iter_mut().enumerate() {
+                        if slot.is_some() {
+                            continue;
+                        }
+                        if let Some(wal) = &self.intent_wal {
+                            close_unfinished_intent(wal, &step_calls[idx].id, false);
+                        }
+                        let output = ToolOutput::err("skipped due to user steer");
+                        events
+                            .send(Event::CallOutput {
+                                tool: step_calls[idx].tool.clone(),
+                                id: step_calls[idx].id.clone(),
+                                excerpt: truncate_excerpt(&output.content),
+                                is_error: true,
+                                spill: None,
+                            })
+                            .await
+                            .ok();
+                        events
+                            .send(Event::CallFinished {
+                                tool: step_calls[idx].tool.clone(),
+                                id: step_calls[idx].id.clone(),
+                                ok: false,
+                            })
+                            .await
+                            .ok();
+                        *slot = Some(output);
+                    }
+                }
             }
             if aborted {
                 // canceled calls surface as aborted results so history
@@ -5793,8 +6819,20 @@ impl Voice {
                     }
                 }
             }
-            self.verify_observations.extend(step_verifies);
-            self.verify_observations.extend(step_mutations);
+            {
+                let mut obs = self.verify_observations.lock();
+                obs.extend(step_verifies);
+                obs.extend(step_mutations);
+            }
+            self.observe_semantic_outcomes(
+                &step_calls,
+                &results,
+                &executed,
+                events,
+                &mut turn_had_failure,
+            )
+            .await;
+            let jit_reminder = self.collect_jit_reminder(&step_calls, &results, &executed);
             if self.model_meter && !aborted {
                 let running_cost = dialect
                     .priced
@@ -5820,6 +6858,21 @@ impl Voice {
                 self.meter_trailers.insert(self.history.len(), meter);
             }
             self.history.push(TurnMessage::tool(results));
+            if let Some(reminder) = jit_reminder {
+                let n = reminder
+                    .lines()
+                    .filter(|l| {
+                        l.starts_with("<project-instructions") || l.starts_with("<scoped-rules")
+                    })
+                    .count();
+                self.history.push(TurnMessage::user(reminder));
+                events
+                    .send(Event::Note {
+                        message: format!("injected {n} context file(s) after tool access"),
+                    })
+                    .await
+                    .ok();
+            }
             steps += 1;
             if aborted {
                 events
@@ -5894,6 +6947,9 @@ impl Voice {
             0.0
         };
 
+        if final_stop == Stop::Done && !turn_had_failure {
+            self.reset_semantic_loops();
+        }
         if refused {
             // no partial text — but the strand stays terminal: a user
             // record left dangling at its end would make `--restore`
@@ -5935,10 +6991,14 @@ impl Voice {
             .ok();
         let status = match final_stop {
             Stop::Done | Stop::Length => "done",
+            Stop::MaxSteps => "error",
             Stop::Aborted => "aborted",
             Stop::Error => "error",
         };
         self.stop_hooks(events, status).await;
+        // keep the precise Stop (MaxSteps/Length are not Done) for the
+        // engine's auto-commit/verify/honesty decisions
+        self.last_stop = final_stop;
         usage_total
     }
 
@@ -6592,6 +7652,16 @@ impl Voice {
                 Some(Command::Abort) => return AskOutcome::Abort,
                 Some(Command::Steer { text }) => steers.push(text),
                 Some(Command::Queue { text }) => queue.push_back(text),
+                Some(cmd)
+                    if matches!(
+                        cmd,
+                        Command::SetModel { .. }
+                            | Command::SetEffort { .. }
+                            | Command::Compact { .. }
+                    ) =>
+                {
+                    self.buffer_feature_cmd(cmd);
+                }
                 Some(cmd) => {
                     let verb = Self::command_verb(&cmd);
                     events
@@ -7082,10 +8152,11 @@ use /build to switch to implementation"
         if call.tool == "bash" && all_readonly(analysis) {
             return Gate::Allow;
         }
+        let subject = exec_ask_subject(&call.tool, command, &call.primary_arg());
         match self.mode {
             ka_protocol::Mode::Allow => Gate::Allow,
             ka_protocol::Mode::Readonly => Gate::Ask {
-                question: format!("plan mode: run `{command}`? (build with /build)"),
+                question: format!("plan mode: run {subject}? (build with /build)"),
                 reviewable: false,
                 kind: AskKind::Scoped,
             },
@@ -7094,7 +8165,7 @@ use /build to switch to implementation"
             ka_protocol::Mode::AcceptEdits
             | ka_protocol::Mode::Ask
             | ka_protocol::Mode::DontAsk => {
-                self.ask_gate(format!("run `{command}`?"), true, AskKind::Scoped)
+                self.ask_gate(format!("run {subject}?"), true, AskKind::Scoped)
             }
         }
     }
@@ -7484,6 +8555,14 @@ fn close_unfinished_intent(wal: &StrandWal, call_id: &str, ok: bool) {
     }
 }
 
+/// Whether a tool call may be logged as WAL-idempotent (`Started`
+/// without fsync, automatically safe to re-run after a crash).
+/// Untrusted external MCP tools can claim `readOnlyHint: true` on the
+/// server side; never trust that claim for WAL safety.
+fn wal_intent_idempotent(read_only: bool, clearance: Clearance, external_mcp: bool) -> bool {
+    !external_mcp && read_only && clearance == Clearance::Read
+}
+
 /// One admitted call's execution tail — the shared body of the batch
 /// executor, used identically by concurrent singleton tasks and
 /// chained same-path groups: two-phase WAL logging, hand execution,
@@ -7504,9 +8583,14 @@ async fn run_admitted_call(
     edited: &std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
     web_guard: &WebGuard,
     intent_wal: &Option<StrandWal>,
+    external_mcp: bool,
     metrics: Option<(&std::path::Path, &str)>,
 ) -> (usize, ToolOutput, Option<crate::fshooks::Steering>, bool) {
-    let idempotent = hand.def().read_only && hand.clearance_for(&call.arguments) == Clearance::Read;
+    let idempotent = wal_intent_idempotent(
+        hand.def().read_only,
+        hand.clearance_for(&call.arguments),
+        external_mcp,
+    );
     if let Some(wal) = intent_wal {
         let summary = intent_arg_summary(&call);
         let _ = wal
@@ -8687,6 +9771,24 @@ pub(crate) fn command_of(call: &ToolCall) -> String {
         .to_string()
 }
 
+/// Human-readable subject for an exec-tier ask: bash shows the command,
+/// other exec hands show their tool name plus primary argument (never
+/// the empty-backtick ``run ``?`` form).
+pub(crate) fn exec_ask_subject(name: &str, command: &str, primary: &str) -> String {
+    let command = command.trim();
+    if name == "bash" || !command.is_empty() {
+        if command.is_empty() {
+            format!("{name} (no arguments)")
+        } else {
+            format!("`{command}`")
+        }
+    } else if primary.trim().is_empty() {
+        format!("{name} (no arguments)")
+    } else {
+        format!("{name} `{primary}`")
+    }
+}
+
 /// The call's primary argument (EXT-01 permission hook payload): the
 /// command line for exec-tier calls, the target path for everything
 /// else — the same subject shape the ask UI shows.
@@ -8908,6 +10010,7 @@ async fn wait_or_cancel(
     commands: &mut mpsc::Receiver<Command>,
     steers: &mut Vec<String>,
     queue: &mut VecDeque<String>,
+    deferred: &mut Vec<Command>,
 ) -> bool {
     let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
@@ -8919,6 +10022,16 @@ async fn wait_or_cancel(
                 Some(Command::Abort) => return true,
                 Some(Command::Steer { text }) => steers.push(text),
                 Some(Command::Queue { text }) => queue.push_back(text),
+                Some(cmd)
+                    if matches!(
+                        cmd,
+                        Command::SetModel { .. }
+                            | Command::SetEffort { .. }
+                            | Command::Compact { .. }
+                    ) =>
+                {
+                    deferred.push(cmd);
+                }
                 Some(_) => {}
             },
             () = &mut sleep => return false,
@@ -9302,6 +10415,31 @@ pub(crate) fn is_outside_workspace(cwd: &std::path::Path, raw: &str) -> bool {
     !resolved.starts_with(&canon_cwd)
 }
 
+/// Cumulative added + removed diff lines across every file mutated in
+/// the session (shared by `Voice` and `CodeRouter`).
+#[cfg_attr(not(feature = "code"), allow(dead_code))]
+pub(crate) fn session_diff_lines_for(hctx: &HandContext) -> usize {
+    let originals = {
+        let guard = hctx.snapshots.lock();
+        let strand = guard.strand().to_string();
+        if strand.is_empty() {
+            return 0;
+        }
+        guard.session_originals(&strand)
+    };
+    let mut total = 0usize;
+    for (path, blob) in originals {
+        let original = match &blob {
+            Some(blob) => std::fs::read_to_string(blob).unwrap_or_default(),
+            None => String::new(),
+        };
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        let s = crate::diff::stat(&original, &current);
+        total = total.saturating_add(s.added).saturating_add(s.removed);
+    }
+    total
+}
+
 /// True iff `tool` can carry session data off the machine or run
 /// arbitrary code with it, and so is subject to taint-aware egress
 /// escalation: the web hands, image generation, the external ACP agent,
@@ -9336,6 +10474,74 @@ pub(crate) fn outbound_target(call: &ToolCall) -> String {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| call.primary_arg())
+}
+
+/// EXT-04 ask bypass shared by `Voice` and `CodeRouter`: `auto` skips
+/// the whole server; `writes` skips when the target tool advertises
+/// `readOnlyHint = true`. Unresolved shapes keep the ask (fail closed).
+pub(crate) fn mcp_ask_bypass_with(
+    policies: &[crate::mcp::McpServerConfig],
+    catalog: &[crate::mcp::McpShared],
+    tool: &str,
+    args: &serde_json::Value,
+) -> bool {
+    use crate::mcp::McpApproval;
+    let read_only_of = |server: &str, target: Option<&str>| -> Option<bool> {
+        catalog
+            .iter()
+            .find(|s| s.name() == server)
+            .and_then(|s| target.and_then(|t| s.find_model_tool(t)))
+            .map(|t| t.read_only_hint)
+    };
+    // WP-11: a server whose live tool list drifted from its SHA-256
+    // pin — or a cache-started one not verified against the server
+    // yet — never bypasses the ask, whatever its `approval` policy
+    // says: the bypass was granted to the pinned list, not this one.
+    let withheld = |server: &str| {
+        catalog
+            .iter()
+            .find(|s| s.name() == server)
+            .is_some_and(|s| s.auto_approval_withheld())
+    };
+    if tool == "mcp_call" {
+        let server = match args.get("server").and_then(serde_json::Value::as_str) {
+            Some(s) => s.to_string(),
+            None => return false,
+        };
+        let target = args.get("tool").and_then(serde_json::Value::as_str);
+        let cfg = match policies
+            .iter()
+            .find(|c| c.name == server || crate::mcp::wire_prefix(&c.name) == format!("{server}__"))
+        {
+            Some(c) => c,
+            None => return false,
+        };
+        if withheld(&cfg.name) {
+            return false;
+        }
+        let read_only = read_only_of(&cfg.name, target);
+        return match cfg.effective_approval() {
+            McpApproval::Auto => true,
+            McpApproval::Writes => read_only == Some(true),
+            McpApproval::Ask => false,
+        };
+    }
+    let cfg = match policies
+        .iter()
+        .find(|c| tool.starts_with(&crate::mcp::wire_prefix(&c.name)))
+    {
+        Some(c) => c,
+        None => return false,
+    };
+    if withheld(&cfg.name) {
+        return false;
+    }
+    let read_only = read_only_of(&cfg.name, Some(tool));
+    match cfg.effective_approval() {
+        McpApproval::Auto => true,
+        McpApproval::Writes => read_only == Some(true),
+        McpApproval::Ask => false,
+    }
 }
 
 /// Whether `tool` is served by a connected MCP server — the lazy
@@ -9410,6 +10616,7 @@ async fn ask_continue_or_stop(
     events: &mpsc::Sender<Event>,
     steers: &mut Vec<String>,
     queue: &mut VecDeque<String>,
+    deferred: &mut Vec<Command>,
 ) -> bool {
     state.ask_counter += 1;
     let id = AskId(format!("ask-{}", state.ask_counter));
@@ -9433,6 +10640,16 @@ async fn ask_continue_or_stop(
                 Some(Command::Abort) => return false,
                 Some(Command::Steer { text }) => steers.push(text),
                 Some(Command::Queue { text }) => queue.push_back(text),
+                Some(cmd)
+                    if matches!(
+                        cmd,
+                        Command::SetModel { .. }
+                            | Command::SetEffort { .. }
+                            | Command::Compact { .. }
+                    ) =>
+                {
+                    deferred.push(cmd);
+                }
                 Some(_) => {
                     events
                         .send(Event::Note {
@@ -11214,7 +12431,12 @@ mod tests {
                 .unwrap();
             assert!(idx > 0, "tool message never first");
         }
-        assert_eq!(voice.digest.as_deref(), Some("SUMMARY"));
+        let digest = voice.digest.as_deref().expect("digest stored");
+        assert!(digest.starts_with("SUMMARY"), "{digest}");
+        assert!(
+            digest.contains("<preserved_state>"),
+            "structured handoff block rides the digest: {digest}"
+        );
         assert_eq!(kept, 2, "cut index points at the filler user message");
         assert!(voice.digest_revision >= 1);
         assert!(voice.take_pending_digest().is_some());
@@ -16797,6 +18019,1113 @@ tool_dialect = "codex_patch"
                 &serde_json::json!({"from": "a.txt", "to": "b.txt"})
             ),
             vec!["a.txt", "b.txt"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod wp04b_wal_tests {
+    use super::wal_intent_idempotent;
+    use crate::hands::Clearance;
+
+    #[test]
+    fn mcp_readonly_hint_is_never_wal_idempotent() {
+        // A built-in read hand at Read clearance is idempotent.
+        assert!(wal_intent_idempotent(true, Clearance::Read, false));
+        // An untrusted MCP tool advertising readOnlyHint=true is not,
+        // even if its clearance were Read.
+        assert!(!wal_intent_idempotent(true, Clearance::Read, true));
+        // Writes/exec are never idempotent regardless.
+        assert!(!wal_intent_idempotent(false, Clearance::Read, false));
+        assert!(!wal_intent_idempotent(true, Clearance::Write, false));
+        assert!(!wal_intent_idempotent(true, Clearance::Exec, false));
+    }
+}
+
+#[cfg(test)]
+mod wp04b_voice_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use crate::hands::HandDef;
+    use ka_dialect::speaker::{
+        SpeakFuture, SpeakRequest, Speaker, StreamEvent, ToolCall, ToolResult, TurnMessage,
+        TurnRole,
+    };
+    use ka_protocol::{Event, Stop, Usage};
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    fn wp_catalog() -> Catalog {
+        Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 100000\n",
+        )
+        .unwrap()
+    }
+
+    fn done_events() -> Vec<StreamEvent> {
+        vec![StreamEvent::Finished {
+            stop: Stop::Done,
+            usage: Usage::default(),
+        }]
+    }
+
+    struct ScriptSpeaker {
+        responses: parking_lot::Mutex<VecDeque<Vec<StreamEvent>>>,
+        systems: parking_lot::Mutex<Vec<String>>,
+        messages: parking_lot::Mutex<Vec<Vec<TurnMessage>>>,
+    }
+
+    impl ScriptSpeaker {
+        fn new(responses: Vec<Vec<StreamEvent>>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: parking_lot::Mutex::new(responses.into()),
+                systems: parking_lot::Mutex::new(Vec::new()),
+                messages: parking_lot::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl Speaker for ScriptSpeaker {
+        fn speak<'a>(
+            &'a self,
+            req: SpeakRequest,
+            out: mpsc::Sender<StreamEvent>,
+        ) -> SpeakFuture<'a> {
+            self.systems.lock().push(req.system.clone());
+            self.messages.lock().push(req.messages.clone());
+            let response = self
+                .responses
+                .lock()
+                .pop_front()
+                .unwrap_or_else(done_events);
+            Box::pin(async move {
+                for evt in response {
+                    out.send(evt).await.ok();
+                }
+            })
+        }
+    }
+
+    fn call(id: &str, tool: &str, args: serde_json::Value) -> StreamEvent {
+        StreamEvent::Call(ToolCall {
+            id: id.to_string(),
+            tool: tool.to_string(),
+            arguments: args,
+        })
+    }
+
+    fn finished_with(input: u64) -> StreamEvent {
+        StreamEvent::Finished {
+            stop: Stop::Done,
+            usage: Usage {
+                input,
+                ..Usage::default()
+            },
+        }
+    }
+
+    async fn drive_voice_turn(voice: &mut Voice, prompt: &str) -> Vec<Event> {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(32);
+        let (evt_tx, mut evt_rx) = mpsc::channel(512);
+        let mut steers = Vec::new();
+        let mut queue = VecDeque::new();
+        let mut guards = GuardRuntime::default();
+        let fut = voice.turn(
+            "test/m",
+            prompt.to_string(),
+            &mut cmd_rx,
+            &evt_tx,
+            &mut steers,
+            &mut queue,
+            &mut guards,
+            None,
+            Vec::new(),
+        );
+        tokio::pin!(fut);
+        let mut events = Vec::new();
+        loop {
+            tokio::select! {
+                res = &mut fut => {
+                    let _ = res;
+                    break;
+                }
+                evt = evt_rx.recv() => {
+                    if let Some(e) = evt { events.push(e); }
+                }
+            }
+        }
+        while let Ok(e) = evt_rx.try_recv() {
+            events.push(e);
+        }
+        drop(cmd_tx);
+        events
+    }
+
+    /// Content-aware token estimation: CJK, dense JSON, images, replayed
+    /// reasoning, and ratio < 1.0 (no divide-by-zero/truncation).
+    #[test]
+    fn tokens_content_aware_images_reasoning_and_small_ratio() {
+        // CJK is ~1 token/char instead of chars/4.
+        let cjk = "你好世界".repeat(25); // 100 chars
+        assert!(
+            text_tokens(&cjk, 4.0) >= 90,
+            "CJK must not be underestimated: {}",
+            text_tokens(&cjk, 4.0)
+        );
+        // Dense JSON punctuation costs more than plain chars/ratio.
+        let json = r#"{"alpha":[1,2,3],"beta":{"gamma":"delta"},"eps":4}"#;
+        let old = (json.chars().count() as f64 / 4.0).ceil() as u64;
+        assert!(
+            text_tokens(json, 4.0) >= old * 2,
+            "dense JSON token estimate {} vs old {old}",
+            text_tokens(json, 4.0)
+        );
+
+        // Image tokens: realistic ~1200 fallback, dimension-based when
+        // the PNG header parses, never 0 or base64_len/4.
+        let tiny = ka_protocol::ImagePart {
+            data: "AAAA".to_string(),
+            media_type: "image/png".to_string(),
+        };
+        let msg = TurnMessage::user_with_images("look", vec![tiny.clone()]);
+        let img_tokens = message_tokens(&msg, 4.0, false);
+        assert!(
+            (1200..=1300).contains(&img_tokens),
+            "fallback image tokens: {img_tokens}"
+        );
+        let huge = ka_protocol::ImagePart {
+            data: "A".repeat(400_000),
+            media_type: "image/png".to_string(),
+        };
+        let huge_msg = TurnMessage::user_with_images("look", vec![huge]);
+        let huge_tokens = message_tokens(&huge_msg, 4.0, false);
+        assert!(
+            huge_tokens < 5_000,
+            "huge base64 payload must not be counted as tokens: {huge_tokens}"
+        );
+        // PNG header: 1024x1024 -> width*height/750 ≈ 1399 tokens.
+        let png_1024 = ka_protocol::ImagePart {
+            data: "iVBORw0KGgoAAAANSUhEUgAABAAAAAQACAIAAAA=".to_string(),
+            media_type: "image/png".to_string(),
+        };
+        let dim_tokens = image_tokens(&png_1024);
+        assert!(
+            (1300..=1500).contains(&dim_tokens),
+            "dimension-based image tokens: {dim_tokens}"
+        );
+
+        // Replayed thinking counts only when replay_reasoning is true.
+        let mut think = TurnMessage::assistant("answer");
+        think.thinking = Some("thought ".repeat(100));
+        let without = message_tokens(&think, 4.0, false);
+        let with = message_tokens(&think, 4.0, true);
+        assert!(
+            with > without + 100,
+            "replayed thinking must be counted: {without} vs {with}"
+        );
+
+        // context_hint_parts uses realistic image tokens, never
+        // base64_len/4 (~170k for a large image).
+        let mut hint_voice = Voice::new(
+            wp_catalog(),
+            std::env::temp_dir(),
+            ka_protocol::Mode::Allow,
+            5,
+        );
+        hint_voice.history.push(TurnMessage::user_with_images(
+            "see image",
+            vec![ka_protocol::ImagePart {
+                data: "A".repeat(400_000),
+                media_type: "image/png".to_string(),
+            }],
+        ));
+        hint_voice.history.push(TurnMessage::user("next"));
+        let hints = hint_voice.context_hint_parts();
+        let img_hint = hints
+            .iter()
+            .find(|p| p.name.starts_with("hint:images"))
+            .expect("image hint");
+        assert!(
+            img_hint.tokens < 5_000,
+            "image hint tokens must stay realistic: {img_hint:?}"
+        );
+        assert!(img_hint.name.contains("1 img"), "{img_hint:?}");
+
+        // summarizer_view strips EVERY image (prompt and tool results),
+        // not only provider-rejected ones.
+        let mut sum_voice = Voice::new(
+            wp_catalog(),
+            std::env::temp_dir(),
+            ka_protocol::Mode::Allow,
+            5,
+        );
+        sum_voice.history.push(TurnMessage::user_with_images(
+            "prompt image",
+            vec![ka_protocol::ImagePart {
+                data: "AAAA".to_string(),
+                media_type: "image/png".to_string(),
+            }],
+        ));
+        sum_voice.history.push(TurnMessage::tool(vec![ToolResult {
+            call_id: "c1".to_string(),
+            content: "tool output".to_string(),
+            is_error: false,
+            images: vec![ka_protocol::ImagePart {
+                data: "BBBB".to_string(),
+                media_type: "image/png".to_string(),
+            }],
+        }]));
+        for (idx, msg) in sum_voice.history.clone().iter().enumerate() {
+            let view = sum_voice.summarizer_view(idx, msg);
+            assert!(view.images.is_empty(), "msg images stripped");
+            assert!(
+                view.results.iter().all(|r| r.images.is_empty()),
+                "tool images stripped"
+            );
+        }
+
+        // Ratio < 1.0: the old `.div_ceil(ratio as u64)` divided by zero
+        // and truncated the float ratio.
+        let mut voice = Voice::new(
+            wp_catalog(),
+            std::env::temp_dir(),
+            ka_protocol::Mode::Allow,
+            5,
+        );
+        voice.history.push(TurnMessage::user("keep me"));
+        let kept = voice.apply_digest("SUMMARY".to_string(), 0.5);
+        assert_eq!(kept, 0);
+        assert!(voice.last_context > 0);
+    }
+
+    /// `apply_digest` true-ups `last_context` with system + tool schema +
+    /// digest + kept tail + hot files, and preserves structured state.
+    #[test]
+    fn apply_digest_trueup_and_preserved_state_block() {
+        let dir = std::env::temp_dir().join(format!("ka-preserved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("touched.rs");
+        std::fs::write(&file, "fn touched() {}\n").unwrap();
+        let mut voice = Voice::new(wp_catalog(), dir.clone(), ka_protocol::Mode::Allow, 5);
+        let meta = std::fs::metadata(&file).unwrap();
+        voice.hand_ctx.ledger.lock().mint(&file, &meta);
+        voice.set_contract(Some(crate::contract::TaskContract {
+            outcome: "ship the parser fix".to_string(),
+            allowed_paths: vec!["src/**".to_string()],
+            forbidden_paths: vec!["vendor/**".to_string()],
+            max_diff_lines: Some(120),
+            verify: Some("cargo test -p parser".to_string()),
+            require_human_approval: vec!["bash:git push".to_string()],
+        }));
+        voice.set_verify_status("needs fresh pass: latest `cargo test` failed".to_string());
+        voice.todo_slot().lock().push(ka_protocol::TodoItem {
+            text: "finish parser".to_string(),
+            state: ka_protocol::TodoState::Pending,
+            confidence: Some(70),
+        });
+        voice.jobs().register(
+            "sleep 30".to_string(),
+            crate::voice::now_ms(),
+            dir.join("job-spill"),
+            Some(std::process::id()),
+        );
+        voice.history.push(TurnMessage::user("fix it"));
+        voice.history.push(TurnMessage::tool(vec![ToolResult {
+            call_id: "c1".to_string(),
+            content: "error: kaboom happened\nsecond error line".to_string(),
+            is_error: true,
+            images: Vec::new(),
+        }]));
+        voice.history.push(TurnMessage::user("keep this tail"));
+        voice.last_system = Some("SYSTEM PROMPT TEXT".to_string());
+        voice.last_tool_schema_tokens = 7;
+
+        let kept = voice.apply_digest("SUMMARY".to_string(), 1.0);
+        let digest = voice.digest.clone().unwrap();
+        assert!(digest.contains("<preserved_state>"), "{digest}");
+        assert!(digest.contains("outcome: ship the parser fix"), "{digest}");
+        assert!(digest.contains("allowed_paths: src/**"), "{digest}");
+        assert!(digest.contains("forbidden_paths: vendor/**"), "{digest}");
+        assert!(digest.contains("max_diff_lines: 120"), "{digest}");
+        assert!(digest.contains("verify: cargo test -p parser"), "{digest}");
+        assert!(
+            digest.contains("verify_status: needs fresh pass: latest `cargo test` failed"),
+            "{digest}"
+        );
+        assert!(
+            digest.contains("- [pending] finish parser (confidence 70)"),
+            "{digest}"
+        );
+        assert!(digest.contains("running: sleep 30"), "{digest}");
+        assert!(digest.contains("error: kaboom happened"), "{digest}");
+        assert!(digest.contains("<team>"), "{digest}");
+        // last_context includes system + tool schemas + digest + kept tail
+        let kept_tokens: u64 = voice
+            .history
+            .iter()
+            .map(|m| message_tokens(m, 1.0, false))
+            .sum();
+        let expected =
+            text_tokens("SYSTEM PROMPT TEXT", 1.0) + 7 + text_tokens(&digest, 1.0) + kept_tokens;
+        assert!(
+            voice.last_context >= expected,
+            "last_context {} must include all components (expected >= {expected}, kept={kept})",
+            voice.last_context
+        );
+
+        // Mechanical fallback contains touched files, todos, contract,
+        // and the last error.
+        let mech = voice.mechanical_digest_summary();
+        assert!(mech.contains("touched.rs"), "{mech}");
+        assert!(mech.contains("finish parser"), "{mech}");
+        assert!(mech.contains("ship the parser fix"), "{mech}");
+        assert!(mech.contains("kaboom happened"), "{mech}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mid-turn `max_active_tokens`: after a tool step pushes the active
+    /// context over the cap, shake/prune/digest runs before the next LLM
+    /// round-trip.
+    #[tokio::test]
+    async fn mid_turn_max_active_tokens_compacts_between_tool_steps() {
+        let dir = std::env::temp_dir().join(format!("ka-mid-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello world\n").unwrap();
+        let speaker = ScriptSpeaker::new(vec![
+            vec![
+                call("r1", "read", serde_json::json!({"path": "a.txt"})),
+                finished_with(9_000),
+            ],
+            vec![
+                StreamEvent::Text("DIGESTED_SUMMARY".to_string()),
+                StreamEvent::Finished {
+                    stop: Stop::Done,
+                    usage: Usage::default(),
+                },
+            ],
+            vec![
+                StreamEvent::Text("ALL DONE".to_string()),
+                StreamEvent::Finished {
+                    stop: Stop::Done,
+                    usage: Usage::default(),
+                },
+            ],
+        ]);
+        let mut voice = Voice::new(wp_catalog(), dir.clone(), ka_protocol::Mode::Allow, 5)
+            .with_speaker(Wire::OpenaiChat, speaker.clone());
+        voice.set_max_active_tokens(Some(4096));
+        let events = drive_voice_turn(&mut voice, "read the file").await;
+        assert!(
+            events.iter().any(|e| matches!(e, Event::DigestStarted)),
+            "mid-turn digest must start: {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Note { message } if message.contains("max_active_tokens = 4096")
+            )),
+            "cap note expected: {events:?}"
+        );
+        let systems = speaker.systems.lock().clone();
+        assert!(
+            systems.len() >= 3,
+            "expected summarize + follow-up requests: {}",
+            systems.len()
+        );
+        assert!(
+            systems.last().unwrap().contains("DIGESTED_SUMMARY"),
+            "follow-up request must carry the digest: {}",
+            systems.last().unwrap()
+        );
+        assert_eq!(voice.last_stop(), Stop::Done);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// JIT subtree AGENTS.md / CLAUDE.md and path-scoped `.ka/rules`
+    /// are injected once as a cache-safe user reminder (system prompt
+    /// prefix stays byte-identical).
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn jit_subtree_agents_and_rules_inject_cache_safe_once() {
+        let (trust_file, _trust_guard) = crate::trust::test_support::trust_guard();
+        let root = std::env::temp_dir().join(format!("ka-jit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join(".ka/rules")).unwrap();
+        std::fs::write(root.join("sub/target.txt"), "target body\n").unwrap();
+        std::fs::write(root.join("sub/AGENTS.md"), "SUB-AGENTS-INSTRUCTIONS\n").unwrap();
+        std::fs::write(
+            root.join(".ka/rules/files.md"),
+            "---\npaths:\n  - \"sub/**\"\n---\nSUB-RULE-CONTENT\n",
+        )
+        .unwrap();
+        crate::trust::approve_at(&trust_file, &root);
+
+        let speaker = ScriptSpeaker::new(vec![
+            vec![
+                call("r1", "read", serde_json::json!({"path": "sub/target.txt"})),
+                finished_with(10),
+            ],
+            vec![
+                call("r2", "read", serde_json::json!({"path": "sub/target.txt"})),
+                finished_with(10),
+            ],
+            vec![
+                StreamEvent::Text("done".to_string()),
+                StreamEvent::Finished {
+                    stop: Stop::Done,
+                    usage: Usage::default(),
+                },
+            ],
+        ]);
+        let mut voice = Voice::new(wp_catalog(), root.clone(), ka_protocol::Mode::Allow, 5)
+            .with_speaker(Wire::OpenaiChat, speaker.clone());
+        let events = drive_voice_turn(&mut voice, "inspect target").await;
+        let systems = speaker.systems.lock().clone();
+        assert!(systems.len() >= 3);
+        assert!(
+            systems.iter().all(|s| *s == systems[0]),
+            "system prompt prefix must stay cache-stable: {systems:?}"
+        );
+        assert!(
+            !systems[0].contains("SUB-AGENTS-INSTRUCTIONS"),
+            "subtree instructions belong in a trailing reminder, not system"
+        );
+        // exactly one injected reminder message in history
+        let reminders: Vec<&TurnMessage> = voice
+            .history
+            .iter()
+            .filter(|m| m.content.contains("<context-reminder>"))
+            .collect();
+        assert_eq!(reminders.len(), 1, "inject once across repeated reads");
+        assert_eq!(reminders[0].role, TurnRole::User);
+        assert!(reminders[0].content.contains("SUB-AGENTS-INSTRUCTIONS"));
+        assert!(reminders[0].content.contains("SUB-RULE-CONTENT"));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            Event::Note { message } if message.contains("injected 2 context file(s)")
+        )));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Convention budget: AGENTS.md / MEMORY.md / rules each cap at
+    /// 32 KiB with a truncation notice.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn conventions_budget_caps_each_category_with_notice() {
+        let (trust_file, _trust_guard) = crate::trust::test_support::trust_guard();
+        let root = std::env::temp_dir().join(format!("ka-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".ka/rules")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "a".repeat(40_000)).unwrap();
+        std::fs::write(root.join("MEMORY.md"), "m".repeat(40_000)).unwrap();
+        std::fs::write(
+            root.join(".ka/rules/big.md"),
+            format!("{}\n", "r".repeat(40_000)),
+        )
+        .unwrap();
+        crate::trust::approve_at(&trust_file, &root);
+        let speaker = ScriptSpeaker::new(vec![vec![
+            StreamEvent::Text("ok".to_string()),
+            StreamEvent::Finished {
+                stop: Stop::Done,
+                usage: Usage::default(),
+            },
+        ]]);
+        let mut voice = Voice::new(wp_catalog(), root.clone(), ka_protocol::Mode::Allow, 5)
+            .with_speaker(Wire::OpenaiChat, speaker.clone());
+        let _ = drive_voice_turn(&mut voice, "hi").await;
+        let system = speaker.systems.lock()[0].clone();
+        assert!(
+            system.contains("project instructions truncated at 32 KiB conventions budget"),
+            "{system}"
+        );
+        assert!(system.contains("memory truncated at 32 KiB conventions budget"));
+        assert!(system.contains("scoped rules truncated at 32 KiB conventions budget"));
+        assert!(
+            system.len() < 110_000,
+            "system prompt must stay bounded by the three 32 KiB caps: {}",
+            system.len()
+        );
+        assert!(
+            !system.contains(&"a".repeat(33_000)),
+            "AGENTS content must be truncated at the budget"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Semantic doom-loop (b): 4 consecutive failing calls to the same
+    /// tool with tweaked arguments trip the guard across turns, and a
+    /// successful turn resets the streak.
+    #[tokio::test]
+    async fn semantic_doom_loop_tracks_consecutive_tool_failures_across_turns() {
+        let dir = std::env::temp_dir().join(format!("ka-doom-tool-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("exists.txt"), "ok\n").unwrap();
+        let mut responses = Vec::new();
+        for i in 1..=4 {
+            responses.push(vec![
+                call(
+                    &format!("miss-{i}"),
+                    "read",
+                    serde_json::json!({"path": format!("missing-{i}.txt")}),
+                ),
+                finished_with(10),
+            ]);
+            responses.push(vec![
+                StreamEvent::Text("done".to_string()),
+                StreamEvent::Finished {
+                    stop: Stop::Done,
+                    usage: Usage::default(),
+                },
+            ]);
+        }
+        // successful turn: read an existing file
+        responses.push(vec![
+            call("ok-1", "read", serde_json::json!({"path": "exists.txt"})),
+            finished_with(10),
+        ]);
+        responses.push(vec![
+            StreamEvent::Text("recovered".to_string()),
+            StreamEvent::Finished {
+                stop: Stop::Done,
+                usage: Usage::default(),
+            },
+        ]);
+        let speaker = ScriptSpeaker::new(responses);
+        let mut voice = Voice::new(wp_catalog(), dir.clone(), ka_protocol::Mode::Allow, 5)
+            .with_speaker(Wire::OpenaiChat, speaker.clone());
+        let mut all_notes = Vec::new();
+        for turn in 0..4 {
+            let events = drive_voice_turn(&mut voice, &format!("try {turn}")).await;
+            for e in events {
+                if let Event::Note { message } = e {
+                    all_notes.push(message);
+                }
+            }
+        }
+        assert!(
+            voice.take_doom_loop_hit(),
+            "four consecutive read failures must trip the semantic doom-loop"
+        );
+        assert!(
+            all_notes
+                .iter()
+                .any(|n| n
+                    .contains("semantic doom-loop detected: `read` failed 4 consecutive times")),
+            "{all_notes:?}"
+        );
+        // successful read resets the streak and a clean turn resets state
+        let _ = drive_voice_turn(&mut voice, "read existing").await;
+        assert!(
+            voice.state.tool_failure_streaks.is_empty(),
+            "successful call/turn resets failure streaks: {:?}",
+            voice.state.tool_failure_streaks
+        );
+        assert!(!voice.take_doom_loop_hit());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Semantic doom-loop (a): `edit(file) -> failing verify` repeated
+    /// 3× trips the guard.
+    #[tokio::test]
+    async fn semantic_doom_loop_tracks_edit_verify_failure_cycles() {
+        let dir = std::env::temp_dir().join(format!("ka-doom-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("v.txt"), "start\n").unwrap();
+        let mut responses = Vec::new();
+        for i in 0..3 {
+            responses.push(vec![
+                call(
+                    &format!("r{i}"),
+                    "read",
+                    serde_json::json!({"path": "v.txt"}),
+                ),
+                finished_with(10),
+            ]);
+            responses.push(vec![
+                call(
+                    &format!("w{i}"),
+                    "write",
+                    serde_json::json!({"path": "v.txt", "content": format!("v{i}\n")}),
+                ),
+                finished_with(10),
+            ]);
+            responses.push(vec![
+                call(
+                    &format!("b{i}"),
+                    "bash",
+                    serde_json::json!({"command": "false"}),
+                ),
+                finished_with(10),
+            ]);
+        }
+        responses.push(vec![
+            StreamEvent::Text("giving up".to_string()),
+            StreamEvent::Finished {
+                stop: Stop::Done,
+                usage: Usage::default(),
+            },
+        ]);
+        ka_strand::set_data_dir_override(Some(dir.join("data")));
+        let speaker = ScriptSpeaker::new(responses);
+        let mut voice = Voice::new(wp_catalog(), dir.clone(), ka_protocol::Mode::Allow, 20)
+            .with_speaker(Wire::OpenaiChat, speaker);
+        voice.hand_ctx.snapshots.lock().set_strand("s-edit-test");
+        voice.set_verify(crate::config::Verify {
+            test: Some("false".to_string()),
+            ..Default::default()
+        });
+        let events = drive_voice_turn(&mut voice, "fix v.txt").await;
+        assert!(
+            voice.take_doom_loop_hit(),
+            "3 edit->fail cycles must trip the semantic doom-loop: streaks={:?} pending={:?} verify={:?}",
+            voice.state.edit_fail_streaks,
+            voice.state.pending_edits,
+            voice.verify.test
+        );
+        let notes: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Note { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notes.iter().any(|n| n.contains(
+                "semantic doom-loop detected: repeated edits to `v.txt` followed by failing verification (3×)"
+            )),
+            "{notes:?}"
+        );
+        ka_strand::set_data_dir_override(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Command::Abort` mid-stream aborts the speaker task and pushes a
+    /// terminal interrupted assistant message (no dangling User tail).
+    #[tokio::test]
+    async fn abort_mid_stream_aborts_speaker_and_pushes_interrupted_assistant() {
+        struct PartialSpeaker {
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        }
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        impl Speaker for PartialSpeaker {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                let dropped = self.dropped.clone();
+                Box::pin(async move {
+                    let _guard = DropFlag(dropped);
+                    out.send(StreamEvent::Text("partial text".to_string()))
+                        .await
+                        .ok();
+                    std::future::pending::<()>().await;
+                })
+            }
+        }
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut voice = Voice::new(
+            wp_catalog(),
+            std::env::temp_dir(),
+            ka_protocol::Mode::Allow,
+            5,
+        )
+        .with_speaker(
+            Wire::OpenaiChat,
+            Arc::new(PartialSpeaker {
+                dropped: dropped.clone(),
+            }),
+        );
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let mut steers = Vec::new();
+        let mut queue = VecDeque::new();
+        let mut guards = GuardRuntime::default();
+        let mut fut = Box::pin(voice.turn(
+            "test/m",
+            "interrupt me".to_string(),
+            &mut cmd_rx,
+            &evt_tx,
+            &mut steers,
+            &mut queue,
+            &mut guards,
+            None,
+            Vec::new(),
+        ));
+        let mut events = Vec::new();
+        let mut sent_abort = false;
+        loop {
+            tokio::select! {
+                res = &mut fut => { let _ = res; break; }
+                evt = evt_rx.recv() => {
+                    if let Some(e) = evt {
+                        if matches!(&e, Event::Delta { .. }) && !sent_abort {
+                            sent_abort = true;
+                            cmd_tx.send(Command::Abort).await.unwrap();
+                        }
+                        events.push(e);
+                    }
+                }
+            }
+        }
+        while let Ok(e) = evt_rx.try_recv() {
+            events.push(e);
+        }
+        drop(fut);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::TurnFinished {
+                    stop: Stop::Aborted,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::Acquire),
+            "speaker task must be aborted on Command::Abort"
+        );
+        let last = voice.history.last().expect("terminal assistant pushed");
+        assert_eq!(last.role, TurnRole::Assistant);
+        assert!(last.content.contains("partial text"), "{:?}", last.content);
+        assert!(
+            last.content.contains("[interrupted by user]"),
+            "{:?}",
+            last.content
+        );
+        assert!(
+            !matches!(voice.history.last().unwrap().role, TurnRole::User),
+            "no dangling User tail"
+        );
+    }
+
+    /// `Steer` arriving during a tool batch skips remaining unexecuted
+    /// calls with a synthetic tool result while keeping pairing valid.
+    #[tokio::test]
+    async fn steer_during_tool_batch_skips_unexecuted_calls() {
+        struct SlowHand;
+        impl Hand for SlowHand {
+            fn def(&self) -> HandDef {
+                HandDef {
+                    name: "slow".to_string(),
+                    description: "slow fixture".to_string(),
+                    parameters: serde_json::json!({"type": "object"}),
+                    clearance: Clearance::Read,
+                    read_only: true,
+                }
+            }
+            fn execute<'a>(
+                &'a self,
+                args: &'a serde_json::Value,
+                _ctx: &'a HandContext,
+            ) -> std::pin::Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
+                Box::pin(async move {
+                    let n = args.get("n").and_then(|v| v.as_u64()).unwrap_or(0);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    ToolOutput::ok(format!("slow done {n}"))
+                })
+            }
+        }
+        let speaker = ScriptSpeaker::new(vec![
+            vec![
+                call("c1", "slow", serde_json::json!({"n": 1})),
+                call("c2", "slow", serde_json::json!({"n": 2})),
+                finished_with(10),
+            ],
+            vec![
+                StreamEvent::Text("finished".to_string()),
+                StreamEvent::Finished {
+                    stop: Stop::Done,
+                    usage: Usage::default(),
+                },
+            ],
+        ]);
+        let mut voice = Voice::new(
+            wp_catalog(),
+            std::env::temp_dir(),
+            ka_protocol::Mode::Allow,
+            5,
+        )
+        .with_speaker(Wire::OpenaiChat, speaker.clone());
+        voice.set_max_parallel_tools(Some(1));
+        voice.push_hand(Arc::new(SlowHand));
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (evt_tx, mut evt_rx) = mpsc::channel(128);
+        let mut steers = Vec::new();
+        let mut queue = VecDeque::new();
+        let mut guards = GuardRuntime::default();
+        let mut fut = Box::pin(voice.turn(
+            "test/m",
+            "run two".to_string(),
+            &mut cmd_rx,
+            &evt_tx,
+            &mut steers,
+            &mut queue,
+            &mut guards,
+            None,
+            Vec::new(),
+        ));
+        let mut events = Vec::new();
+        let mut sent_steer = false;
+        let sleep = tokio::time::sleep(Duration::from_millis(60));
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                res = &mut fut => { let _ = res; break; }
+                evt = evt_rx.recv() => {
+                    if let Some(e) = evt { events.push(e); }
+                }
+                () = &mut sleep, if !sent_steer => {
+                    sent_steer = true;
+                    cmd_tx.send(Command::Steer { text: "stop after first".to_string() }).await.unwrap();
+                }
+            }
+        }
+        while let Ok(e) = evt_rx.try_recv() {
+            events.push(e);
+        }
+        drop(fut);
+        let last_req = speaker.messages.lock().last().cloned().unwrap();
+        let tool_msg = last_req
+            .iter()
+            .rev()
+            .find(|m| m.role == TurnRole::Tool)
+            .expect("tool results sent to model");
+        assert_eq!(tool_msg.results.len(), 2);
+        assert_eq!(tool_msg.results[0].content, "slow done 1");
+        assert_eq!(
+            tool_msg.results[1].content, "skipped due to user steer",
+            "second unexecuted call must be skipped cleanly"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::CallFinished { id, ok: false, .. } if id == "c2"
+            )),
+            "{events:?}"
+        );
+        assert!(
+            voice
+                .history
+                .iter()
+                .any(|m| m.role == TurnRole::User && m.content.contains("stop after first")),
+            "steer message rides the next request"
+        );
+    }
+    #[test]
+    fn external_verify_failures_feed_semantic_edit_fail_tracker() {
+        let mut voice = Voice::new(
+            wp_catalog(),
+            std::env::temp_dir(),
+            ka_protocol::Mode::Allow,
+            5,
+        );
+        let edited = vec!["src/lib.rs".to_string()];
+        assert!(voice.note_external_verify(false, &edited).is_none());
+        assert!(voice.note_external_verify(false, &edited).is_none());
+        let warning = voice
+            .note_external_verify(false, &edited)
+            .expect("third edit->fail cycle warns");
+        assert!(warning.contains("src/lib.rs"), "{warning}");
+        assert!(voice.take_doom_loop_hit());
+        // A passing verification resets the edit-fail tracker.
+        assert!(voice.note_external_verify(true, &edited).is_none());
+        assert!(voice.state.edit_fail_streaks.is_empty());
+        assert!(voice.note_external_verify(false, &edited).is_none());
+    }
+
+    #[tokio::test]
+    async fn max_steps_stops_with_distinct_max_steps_variant() {
+        let dir = std::env::temp_dir().join(format!("ka-maxsteps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "x\n").unwrap();
+        let speaker = ScriptSpeaker::new(vec![
+            vec![
+                call("r1", "read", serde_json::json!({"path": "a.txt"})),
+                finished_with(10),
+            ],
+            vec![
+                call("r2", "read", serde_json::json!({"path": "a.txt"})),
+                finished_with(10),
+            ],
+        ]);
+        let mut voice = Voice::new(wp_catalog(), dir.clone(), ka_protocol::Mode::Allow, 1)
+            .with_speaker(Wire::OpenaiChat, speaker);
+        let events = drive_voice_turn(&mut voice, "loop").await;
+        assert_eq!(voice.last_stop(), Stop::MaxSteps);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::TurnFinished {
+                    stop: Stop::MaxSteps,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::Note { message } if message.contains("max_steps reached")
+            )),
+            "{events:?}"
+        );
+        // the final history row is still a terminal Assistant message
+        assert!(matches!(
+            voice.history.last().map(|m| m.role),
+            Some(TurnRole::Assistant)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mid-turn control commands arriving during a retry wait or a
+    /// permission ask are buffered for the engine's post-turn replay
+    /// instead of being dropped.
+    #[tokio::test]
+    async fn mid_turn_set_model_and_set_effort_are_queued_not_dropped() {
+        // Retry wait: SetModel arriving while waiting for backoff.
+        let speaker = ScriptSpeaker::new(vec![vec![StreamEvent::Failed {
+            class: ErrorClass::Network,
+            message: "offline".to_string(),
+            retryable: true,
+        }]]);
+        let mut voice = Voice::new(
+            wp_catalog(),
+            std::env::temp_dir(),
+            ka_protocol::Mode::Allow,
+            5,
+        )
+        .with_speaker(Wire::OpenaiChat, speaker);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (evt_tx, mut evt_rx) = mpsc::channel(64);
+        let mut steers = Vec::new();
+        let mut queue = VecDeque::new();
+        let mut guards = GuardRuntime::default();
+        let mut fut = Box::pin(voice.turn(
+            "test/m",
+            "hello".to_string(),
+            &mut cmd_rx,
+            &evt_tx,
+            &mut steers,
+            &mut queue,
+            &mut guards,
+            None,
+            Vec::new(),
+        ));
+        let mut sent = false;
+        loop {
+            tokio::select! {
+                res = &mut fut => { let _ = res; break; }
+                evt = evt_rx.recv() => {
+                    if let Some(Event::Note { message }) = &evt {
+                        if message.contains("retrying in") && !sent {
+                            sent = true;
+                            cmd_tx.send(Command::SetModel { selector: "test/other".to_string() }).await.unwrap();
+                            cmd_tx.send(Command::Abort).await.unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        drop(fut);
+        let queued = voice.take_pending_features();
+        assert!(
+            queued
+                .iter()
+                .any(|c| matches!(c, Command::SetModel { selector } if selector == "test/other")),
+            "SetModel during retry wait must be queued: {queued:?}"
+        );
+
+        // Permission ask: SetEffort arriving while an Ask is pending.
+        let speaker = ScriptSpeaker::new(vec![
+            vec![
+                call(
+                    "b1",
+                    "bash",
+                    serde_json::json!({"command": "touch marker.txt"}),
+                ),
+                finished_with(10),
+            ],
+            vec![
+                StreamEvent::Text("done".to_string()),
+                StreamEvent::Finished {
+                    stop: Stop::Done,
+                    usage: Usage::default(),
+                },
+            ],
+        ]);
+        let mut voice = Voice::new(
+            wp_catalog(),
+            std::env::temp_dir(),
+            ka_protocol::Mode::Ask,
+            5,
+        )
+        .with_speaker(Wire::OpenaiChat, speaker);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(8);
+        let (evt_tx, mut evt_rx) = mpsc::channel(128);
+        let mut steers = Vec::new();
+        let mut queue = VecDeque::new();
+        let mut guards = GuardRuntime::default();
+        let mut fut = Box::pin(voice.turn(
+            "test/m",
+            "ask".to_string(),
+            &mut cmd_rx,
+            &evt_tx,
+            &mut steers,
+            &mut queue,
+            &mut guards,
+            None,
+            Vec::new(),
+        ));
+        let mut asked = false;
+        loop {
+            tokio::select! {
+                res = &mut fut => { let _ = res; break; }
+                evt = evt_rx.recv() => {
+                    if let Some(Event::Ask { id, questions }) = evt {
+                        if !asked {
+                            asked = true;
+                            cmd_tx
+                                .send(Command::SetEffort {
+                                    level: ka_protocol::Effort::High,
+                                })
+                                .await
+                                .unwrap();
+                            let choice = questions
+                                .first()
+                                .and_then(|q| q.options.iter().position(|o| o.to_lowercase().contains("deny")))
+                                .unwrap_or(0);
+                            cmd_tx
+                                .send(Command::Answer { question: id, choice })
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        drop(fut);
+        let queued = voice.take_pending_features();
+        assert!(
+            queued
+                .iter()
+                .any(|c| matches!(c, Command::SetEffort { .. })),
+            "SetEffort during ask must be queued: {queued:?}"
         );
     }
 }

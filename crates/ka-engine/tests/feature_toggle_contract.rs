@@ -1301,3 +1301,95 @@ async fn model_meter_rides_step_boundaries_on_the_wire_only() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `tool:code` disabled at startup can be re-enabled mid-session via
+/// `SetFeature`: the hand registers unconditionally (hidden by the
+/// FeatureSlot) so enabling makes it visible and callable again.
+#[cfg(feature = "code")]
+#[tokio::test]
+async fn code_hand_can_be_reenabled_mid_session() {
+    let dir = tmp_dir("code-reenable");
+    let rec = Rec::new();
+    let cfg = ka_engine::Config {
+        cwd: Some(dir.to_string_lossy().into_owned()),
+        features: ka_engine::config::Features {
+            disable: vec!["tool:code".to_string()],
+            allow: Vec::new(),
+        },
+        ..Default::default()
+    };
+    let mut handle = ka_engine::spawn_with_speaker(
+        cfg,
+        test_catalog(),
+        ka_engine::StrandChoice::New,
+        ka_dialect::Wire::OpenaiChat,
+        rec.clone(),
+    );
+    settle(&mut handle, prompt("hi"), on_idle).await;
+    assert!(
+        !rec.tool_names
+            .lock()
+            .last()
+            .unwrap()
+            .contains(&"code".to_string()),
+        "tool:code disabled at startup must be hidden: {:?}",
+        rec.tool_names.lock()
+    );
+    settle(&mut handle, set_feature("tool:code", true), on_idle).await;
+    rec.arm(vec![(
+        "code",
+        serde_json::json!({"script": "return 40 + 2"}),
+    )]);
+    let events = settle(&mut handle, prompt("run code"), on_idle).await;
+    assert!(
+        rec.tool_names
+            .lock()
+            .last()
+            .unwrap()
+            .contains(&"code".to_string()),
+        "re-enabled code hand must be offered: {:?}",
+        rec.tool_names.lock()
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::CallOutput { tool, is_error, excerpt, .. }
+                if tool == "code" && !is_error && excerpt.contains("42")
+        )),
+        "re-enabled code hand must execute: {events:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `posture = "local"` core hands include jobs (bash auto-background
+/// polling) and code_map at the model-facing surface.
+#[tokio::test]
+async fn local_posture_offers_jobs_and_code_map_core_hands() {
+    let dir = tmp_dir("posture-local");
+    let parsed = ka_engine::Config::parse_layer("posture = \"local\"\n", "project").unwrap();
+    let cfg = ka_engine::Config {
+        cwd: Some(dir.to_string_lossy().into_owned()),
+        ..parsed
+    };
+    let rec = Rec::new();
+    let mut handle = ka_engine::spawn_with_speaker(
+        cfg,
+        test_catalog(),
+        ka_engine::StrandChoice::New,
+        ka_dialect::Wire::OpenaiChat,
+        rec.clone(),
+    );
+    settle(&mut handle, prompt("hi"), on_idle).await;
+    let names = rec.tool_names.lock().last().cloned().expect("one request");
+    let core = ka_engine::config::LOCAL_CORE_HANDS;
+    assert!(
+        names.iter().all(|n| core.contains(&n.as_str())),
+        "only local core hands: {names:?}"
+    );
+    for hand in core {
+        assert!(names.iter().any(|n| n == hand), "{hand} offered: {names:?}");
+    }
+    assert!(names.iter().any(|n| n == "jobs"), "{names:?}");
+    assert!(names.iter().any(|n| n == "code_map"), "{names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -184,7 +184,11 @@ impl FeatureToggles {
             let hit = match spec {
                 FeatureSpec::Tool(name) => tool == name,
                 FeatureSpec::Agents => {
-                    tool == "delegate" || tool == "tasks" || tool == "external_agent"
+                    tool == "delegate"
+                        || tool == "tasks"
+                        || tool == "external_agent"
+                        || tool == "team"
+                        || tool == "pathfinder"
                 }
                 FeatureSpec::Web => tool == "web_search" || tool == "web_fetch",
                 FeatureSpec::Lsp => tool.starts_with("lsp_"),
@@ -423,7 +427,16 @@ mod tests {
     #[test]
     fn feature_words_hide_their_hands() {
         let t = toggles(&[FeatureSpec::Agents, FeatureSpec::Web, FeatureSpec::Debug]);
-        for tool in ["delegate", "tasks", "web_search", "web_fetch", "debug"] {
+        for tool in [
+            "delegate",
+            "tasks",
+            "external_agent",
+            "team",
+            "pathfinder",
+            "web_search",
+            "web_fetch",
+            "debug",
+        ] {
             assert!(
                 t.hidden_reason(tool).is_some(),
                 "{tool} must be hidden by its feature word"

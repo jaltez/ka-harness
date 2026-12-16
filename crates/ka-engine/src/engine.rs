@@ -1482,6 +1482,21 @@ async fn run(
         .classifier
         .timeout_ms
         .map(std::time::Duration::from_millis);
+    #[cfg(feature = "code")]
+    let code_max_parallel = config.effective_max_parallel_tools();
+    #[cfg(feature = "code")]
+    let code_metrics_dir = config
+        .metrics
+        .effective_local_log()
+        .then(ka_strand::data_dir);
+    #[cfg(feature = "code")]
+    let code_metrics_model = config.model.clone().unwrap_or_default();
+    #[cfg(feature = "code")]
+    let code_mcp_policies = if crate::conventions::bare_mode() {
+        Vec::new()
+    } else {
+        config.mcp.clone()
+    };
     // The posture-derived default allowlist is config, captured once
     // here before the config is consumed: `minimal` and `local` without an
     // explicit `[features] allow` derive one. Feature snapshots suppress
@@ -1656,6 +1671,7 @@ async fn run(
         };
         // members inherit the parent's egress taint
         table.with_egress_taint(ctx.voice.egress_tainted_slot());
+        ctx.voice.set_team_table(table.clone());
         ctx.voice.push_hand(std::sync::Arc::new(
             crate::hands::teams::TeamsHand::new(table.clone())
                 .with_session_env(ctx.voice.session_env_slot()),
@@ -1738,8 +1754,8 @@ async fn run(
     );
 
     // web search + fetch hands (search only when a provider is set;
-    // stripped on leaf team members)
-    if !leaf {
+    // stripped on leaf team members and --safe-mode)
+    if !leaf && !crate::conventions::bare_mode() {
         for hand in crate::hands::web::hands(search_providers, web_allow_private) {
             ctx.voice.push_hand(hand);
         }
@@ -1748,25 +1764,29 @@ async fn run(
     // resolution (env/dotenv/keyring ladder) — an unkeyed config never
     // shows the tool; the `generate_image` feature toggle can still
     // hide a registered one mid-session (stripped on leaf members)
-    if !leaf {
+    if !leaf && !crate::conventions::bare_mode() {
         if let Some(gen_cfg) = gen_image_cfg {
             ctx.voice.push_hand(std::sync::Arc::new(
                 crate::hands::generate_image::GenerateImageHand::new(gen_cfg),
             ));
         }
     }
+    // safe mode gates off network/external-facing research and image
+    // generation hands: web_search, web_fetch, generate_image, pathfinder.
+    // (Registration above already skips web/generate_image in bare mode;
+    // pathfinder is in the base registry, so strip it here.)
+    if crate::conventions::bare_mode() {
+        ctx.voice
+            .remove_hands(&["web_search", "web_fetch", "generate_image", "pathfinder"]);
+    }
     // code hand (TOOL-04): one JavaScript script per call orchestrating
     // ka tools, only the final value back to the model. Gated on the
     // `code` CARGO feature (default-OFF — the default binary stays
-    // byte-identical), safe mode, leaf status, and the session
-    // `tool:code` runtime toggle.
+    // byte-identical), safe mode, and leaf status; the `tool:code`
+    // session toggle hides/unhides it through the shared FeatureSlot so
+    // `SetFeature enabled=true` can re-enable it mid-session.
     #[cfg(feature = "code")]
-    if !crate::conventions::bare_mode()
-        && !leaf
-        && !features
-            .read()
-            .is_disabled(&ka_protocol::FeatureSpec::Tool("code".into()))
-    {
+    if !crate::conventions::bare_mode() && !leaf {
         let (code_rules, code_prompt_policy, code_allowed_tools) = code_gate;
         let fast_role = classifier_model
             .clone()
@@ -1796,6 +1816,15 @@ async fn run(
         router = router.with_egress_tainted(ctx.voice.egress_tainted_slot());
         router = router.with_contract(ctx.voice.contract_slot());
         router = router.with_mcp_catalog(ctx.voice.tables().mcp_catalog.clone());
+        router = router.with_max_parallel(code_max_parallel);
+        router = router.with_edited(ctx.voice.edited_slot());
+        router = router.with_verify_observations(ctx.voice.verify_observations_slot());
+        router = router.with_intent_wal(ctx.voice.intent_wal_slot());
+        router = router.with_metrics(
+            code_metrics_dir,
+            ctx.state.model.clone().unwrap_or(code_metrics_model),
+        );
+        router = router.with_mcp_policies(code_mcp_policies);
         if code_cfg.interactive_asks == Some(true) {
             router = router.with_ask_bridge(ctx.voice.code_ask_sender());
         }
@@ -2763,6 +2792,26 @@ async fn emit_inventory(ctx: &Ctx) {
         .ok();
 }
 
+/// Re-sync the live team member template after a strand switch restored
+/// model/features/sandbox/contract settings.
+fn sync_team_template_live(ctx: &Ctx) {
+    let Some(teams) = &ctx.teams else {
+        return;
+    };
+    let model = ctx.state.model.clone();
+    let (disabled, allow, sandbox) = ctx.voice.features_snapshot();
+    let contract = ctx.state.active_contract_source.clone();
+    teams.update_member_template(|cfg| {
+        cfg.model = model;
+        cfg.features.disable = disabled;
+        cfg.features.allow = allow;
+        if let Some(mode) = sandbox {
+            cfg.sandbox.mode = Some(mode);
+        }
+        cfg.spec.contract = contract;
+    });
+}
+
 /// Persist the toggle snapshot to the strand (last record wins on
 /// resume), announce it, and refresh the inventory card. The positive
 /// allowlist rides the same record as `allow:<entry>` strings
@@ -2907,6 +2956,16 @@ async fn apply_feature_toggle(ctx: &mut Ctx, spec: &ka_protocol::FeatureSpec, en
         ctx.events.send(Event::Note { message: note }).await.ok();
     }
     if ctx.voice.set_feature(spec, enabled) {
+        if let Some(teams) = &ctx.teams {
+            let toggles = ctx.voice.feature_slot();
+            let toggles = toggles.read();
+            let disabled = toggles.disabled_specs();
+            let allow = toggles.allow_entries();
+            teams.update_member_template(|cfg| {
+                cfg.features.disable = disabled;
+                cfg.features.allow = allow;
+            });
+        }
         persist_features(ctx).await;
     }
 }
@@ -2961,6 +3020,11 @@ async fn apply_sandbox_mode(ctx: &mut Ctx, mode: &str) {
             // posture rides the engine-owned slot
             ctx.voice.pathfinder_slot().write().policy.sandbox =
                 Some(ctx.voice.sandbox_policy().clone());
+            if let Some(teams) = &ctx.teams {
+                let mut sandbox = ctx.sandbox_cfg.clone();
+                sandbox.mode = Some(mode.to_string());
+                teams.update_member_template(|cfg| cfg.sandbox = sandbox);
+            }
             persist_features(ctx).await;
         }
         Err(e) => {
@@ -3237,6 +3301,90 @@ async fn handle_command(
                         apply_feature_toggle(ctx, &spec, enabled).await;
                     }
                     Command::SetSandbox { mode } => apply_sandbox_mode(ctx, &mode).await,
+                    Command::SetModel { selector } => {
+                        let selector = expand_role_selector(&ctx.roles_cfg, &selector);
+                        let previous = ctx.state.model.clone();
+                        ctx.voice
+                            .lifecycle_hook(
+                                crate::config::HookEvent::PreModelSwitch,
+                                serde_json::json!({
+                                    "event": "pre_model_switch",
+                                    "from": previous,
+                                    "to": selector,
+                                }),
+                                &ctx.events,
+                            )
+                            .await;
+                        ctx.state.model = Some(selector.clone());
+                        ctx.voice.pathfinder_slot().write().model = Some(selector.clone());
+                        if let Some(teams) = &ctx.teams {
+                            teams.update_member_template(|cfg| {
+                                cfg.model = Some(selector.clone());
+                            });
+                        }
+                        #[cfg(feature = "code")]
+                        if let Some(router) = &ctx.code_router {
+                            router.set_metrics_model(selector.clone());
+                        }
+                        let _ = ctx.strand.lock().append(ka_strand::Record::Change {
+                            id: ka_strand::new_record_id(),
+                            model: Some(selector.clone()),
+                            effort: None,
+                            mode: None,
+                            features: None,
+                            sandbox: None,
+                        });
+                        ctx.events
+                            .send(Event::ModelChanged {
+                                selector: selector.clone(),
+                            })
+                            .await
+                            .ok();
+                        ctx.voice
+                            .lifecycle_hook(
+                                crate::config::HookEvent::PostModelSwitch,
+                                serde_json::json!({
+                                    "event": "post_model_switch",
+                                    "from": previous,
+                                    "to": selector,
+                                }),
+                                &ctx.events,
+                            )
+                            .await;
+                        ctx.events
+                            .send(Event::EffortChanged {
+                                level: ctx.state.effort.unwrap_or(ka_protocol::Effort::Off),
+                            })
+                            .await
+                            .ok();
+                    }
+                    Command::SetEffort { level } => {
+                        let name = effort_name(level);
+                        ctx.state.effort = Some(level);
+                        ctx.voice.set_effort(Some(name.to_string()));
+                        if let Some(teams) = &ctx.teams {
+                            teams.update_member_template(|cfg| cfg.effort = Some(level));
+                        }
+                        let _ = ctx.strand.lock().append(ka_strand::Record::Change {
+                            id: ka_strand::new_record_id(),
+                            model: None,
+                            effort: Some(level),
+                            mode: None,
+                            features: None,
+                            sandbox: None,
+                        });
+                        ctx.events.send(Event::EffortChanged { level }).await.ok();
+                    }
+                    Command::Compact { focus } => {
+                        run_digest(
+                            &mut ctx.voice,
+                            &mut ctx.state,
+                            &ctx.strand,
+                            &ctx.events,
+                            focus,
+                        )
+                        .await;
+                    }
                     _ => {}
                 }
             }
@@ -3382,6 +3530,13 @@ async fn handle_command(
                 .await;
             ctx.state.model = Some(selector.clone());
             ctx.voice.pathfinder_slot().write().model = Some(selector.clone());
+            if let Some(teams) = &ctx.teams {
+                teams.update_member_template(|cfg| cfg.model = Some(selector.clone()));
+            }
+            #[cfg(feature = "code")]
+            if let Some(router) = &ctx.code_router {
+                router.set_metrics_model(selector.clone());
+            }
             let _ = ctx.strand.lock().append(ka_strand::Record::Change {
                 id: ka_strand::new_record_id(),
                 model: Some(selector.clone()),
@@ -3479,6 +3634,9 @@ async fn handle_command(
             let name = effort_name(level);
             ctx.state.effort = Some(level);
             ctx.voice.set_effort(Some(name.to_string()));
+            if let Some(teams) = &ctx.teams {
+                teams.update_member_template(|cfg| cfg.effort = Some(level));
+            }
             let _ = ctx.strand.lock().append(ka_strand::Record::Change {
                 id: ka_strand::new_record_id(),
                 model: None,
@@ -3847,6 +4005,11 @@ async fn handle_command(
                         Ok((fresh, _)) => {
                             let id = strand_id(&fresh.lock());
                             ctx.strand = fresh;
+                            if let Some(teams) = &ctx.teams {
+                                let guard = ctx.strand.lock();
+                                teams.scope_to_strand(&guard);
+                            }
+                            sync_team_template_live(ctx);
                             // the transfer strand already carries its
                             // "(transfer)" Title — keep it; a second
                             // auto-title would leave resume and the
@@ -3950,6 +4113,11 @@ async fn handle_command(
             {
                 Ok((fresh, _)) => {
                     ctx.strand = fresh;
+                    if let Some(teams) = &ctx.teams {
+                        let guard = ctx.strand.lock();
+                        teams.scope_to_strand(&guard);
+                    }
+                    sync_team_template_live(ctx);
                     // fresh sessions stay completely silent — only an
                     // existing-session switch earns one terse note
                     if !matches!(choice, StrandChoice::New) {
@@ -3993,6 +4161,11 @@ async fn handle_command(
                     {
                         Ok((fresh, _)) => {
                             ctx.strand = fresh;
+                            if let Some(teams) = &ctx.teams {
+                                let guard = ctx.strand.lock();
+                                teams.scope_to_strand(&guard);
+                            }
+                            sync_team_template_live(ctx);
                             // the fork carries the "(fork)" placeholder title:
                             // let the fast-role auto-title replace it
                             ctx.state.needs_title = true;
@@ -4610,6 +4783,12 @@ async fn handle_command(
                                 ctx.voice.set_contract(Some(contract.clone()));
                                 ctx.state.active_contract = Some(contract);
                                 ctx.state.active_contract_source = Some(raw.to_string());
+                                if let Some(teams) = &ctx.teams {
+                                    let raw = raw.to_string();
+                                    teams.update_member_template(|cfg| {
+                                        cfg.spec.contract = Some(raw);
+                                    });
+                                }
                                 ctx.events.send(Event::Note { message: summary }).await.ok();
                             }
                             Err(e) => {
@@ -4639,6 +4818,9 @@ async fn handle_command(
                     let had = ctx.state.active_contract.take().is_some();
                     ctx.state.active_contract_source = None;
                     ctx.voice.set_contract(None);
+                    if let Some(teams) = &ctx.teams {
+                        teams.update_member_template(|cfg| cfg.spec.contract = None);
+                    }
                     let message = if had {
                         "contract · off".to_string()
                     } else {
@@ -4937,19 +5119,27 @@ struct AttachRecovery {
     unsafe_side_effects: Vec<ka_strand::ToolIntent>,
 }
 
-/// Format a user-facing warning listing every interrupted non-idempotent tool
-/// call detected on crash recovery.
+/// Format a user-facing warning listing every non-idempotent tool call
+/// (interrupted or already completed) detected on crash recovery.
 fn format_unsafe_intents_warning(intents: &[ka_strand::ToolIntent]) -> String {
     let mut lines = vec![format!(
-        "⚠ {} interrupted non-idempotent tool call(s) detected — side effects may have partially completed on disk before the crash:",
+        "⚠ {} non-idempotent tool call(s) detected from an interrupted turn — workspace side effects may have partially or fully landed before the crash:",
         intents.len()
     )];
     for intent in intents {
+        let phase = if intent.phase == ka_strand::ToolIntentPhase::Finished {
+            " [completed]"
+        } else {
+            ""
+        };
         if intent.arg_summary.is_empty() {
-            lines.push(format!("  - {} (call_id: {})", intent.tool, intent.call_id));
+            lines.push(format!(
+                "  - {}{phase} (call_id: {})",
+                intent.tool, intent.call_id
+            ));
         } else {
             lines.push(format!(
-                "  - {} [{}] (call_id: {})",
+                "  - {} [{}]{phase} (call_id: {})",
                 intent.tool, intent.arg_summary, intent.call_id
             ));
         }
@@ -4960,8 +5150,9 @@ fn format_unsafe_intents_warning(intents: &[ka_strand::ToolIntent]) -> String {
     lines.join("\n")
 }
 
-/// Record `Aborted` intents for every pending interrupted non-idempotent tool
-/// call once the user acknowledges them, healing the strand cleanly on disk.
+/// Record `Aborted` intents for unfinished (`Started`) non-idempotent tool
+/// calls once the user acknowledges them, healing the strand cleanly on disk.
+/// Completed (`Finished`) intents are already resolved and stay untouched.
 fn acknowledge_unsafe_intents(state: &mut EngineState, strand: &crate::voice::StrandWal) {
     let intents = std::mem::take(&mut state.pending_unsafe_intents);
     if intents.is_empty() {
@@ -4969,7 +5160,9 @@ fn acknowledge_unsafe_intents(state: &mut EngineState, strand: &crate::voice::St
     }
     let mut guard = strand.lock();
     for intent in &intents {
-        let _ = guard.record_tool_aborted(&intent.call_id, &intent.tool, intent.idempotent);
+        if intent.phase == ka_strand::ToolIntentPhase::Started {
+            let _ = guard.record_tool_aborted(&intent.call_id, &intent.tool, intent.idempotent);
+        }
     }
 }
 
@@ -4986,15 +5179,16 @@ async fn attach_strand(
     let mut strand = resolve_strand(choice, cwd, &state.history)
         .map_err(|e| -> DynError { format!("strand: {e}").into() })?;
     // Two-phase WAL crash inspection BEFORE `synthesize_aborted` closes any
-    // dangling user turn: partition unfinished `Started` intents into safe
-    // read-only/idempotent calls vs non-idempotent side-effecting calls.
-    let pending_prompt = strand.pending_user_prompt();
-    let unfinished = strand.unfinished_tool_intents();
-    let (safe_to_retry, unsafe_side_effects): (Vec<_>, Vec<_>) =
-        unfinished.into_iter().partition(|i| i.idempotent);
+    // dangling user turn: safe read-only/idempotent unfinished calls heal
+    // automatically; any non-idempotent intent — interrupted mid-call OR
+    // completed in an earlier step before the crash — pauses auto-replay.
+    let plan = strand.restore_plan();
+    let pending_prompt = plan.pending_prompt.clone();
+    let safe_to_retry = plan.safe_to_retry();
     for intent in &safe_to_retry {
         let _ = strand.record_tool_aborted(&intent.call_id, &intent.tool, intent.idempotent);
     }
+    let unsafe_side_effects = plan.unsafe_intents();
     state.pending_unsafe_intents = unsafe_side_effects.clone();
     // interrupted-turn synthesis — observable when something was recovered
     let recovered = strand.synthesize_aborted().unwrap_or(false);
@@ -5002,6 +5196,7 @@ async fn attach_strand(
     // the strand we just attached to
     state.checkpoints.lock().clear();
     state.verify_tracker.reset();
+    voice.set_verify_status(state.verify_tracker.status_summary());
     state.honesty_retries = 0;
     state.verify_unavailable_noted = false;
     // a steer is scoped to the strand it arrived in: replaying it into
@@ -6274,10 +6469,18 @@ async fn record_branch_summary(
      was working on, what it accomplished, and what was left unfinished. Reply with only the \
      summary.";
     const BRANCH_TAIL_CAP: usize = 8_000;
-    let Some(fast) = state.roles.fast.clone() else {
+    // Prefer `[roles] fast`, but fall back to the session's active
+    // model when no fast role is configured (a configured session can
+    // still summarize its abandoned branch).
+    let Some(fast) = state
+        .roles
+        .fast
+        .clone()
+        .or_else(|| voice.model_selector_cloned())
+    else {
         events
             .send(Event::Note {
-                message: "branch summary unavailable: no [roles] fast configured".to_string(),
+                message: "branch summary unavailable: no model configured".to_string(),
             })
             .await
             .ok();
@@ -6509,6 +6712,7 @@ async fn run_digest(
     };
     let _ = model;
     let ratio = voice_ratio(voice);
+    voice.set_verify_status(state.verify_tracker.status_summary());
     // pre_compact hook (roadmap 9.2): advisory only — the digest runs
     // regardless; clean stdout may steer or note
     voice
@@ -6588,9 +6792,7 @@ async fn run_digest(
                 })
                 .await
                 .ok();
-            let summary = "Earlier conversation was truncated automatically (summarizer \
-unavailable). The most recent exchange follows; re-read files you need."
-                .to_string();
+            let summary = voice.mechanical_digest_summary();
             voice.apply_digest(summary, ratio);
             persist_delta(voice, state, &mut strand.lock(), None);
             reinject_after_digest(voice, events).await;
@@ -6723,7 +6925,8 @@ async fn dispatch_turn(
             .await
     } else {
         let mut history = std::mem::take(&mut voice.history);
-        let (usage, stop) = turn_canned(commands, events, state, &mut history, text, cwd).await;
+        let (usage, stop) =
+            turn_canned(commands, events, state, voice, &mut history, text, cwd).await;
         voice.history = history;
         // canned turns get the same stop-hook + last_stop treatment as
         // model turns
@@ -6824,6 +7027,7 @@ async fn dispatch_turn(
             .lock()
             .append(state.verify_tracker.verify_run_record(ev));
     }
+    voice.set_verify_status(state.verify_tracker.status_summary());
 
     // [verify] test loop (aider's auto-test): after a turn that edited
     // files, run the configured test command; a failure feeds the
@@ -6898,6 +7102,16 @@ async fn dispatch_turn(
                             }
                             Some(Command::Steer { text }) => state.steers.push(text),
                             Some(Command::Queue { text }) => state.queue.push_back(text),
+                            Some(cmd)
+                                if matches!(
+                                    cmd,
+                                    Command::SetModel { .. }
+                                        | Command::SetEffort { .. }
+                                        | Command::Compact { .. }
+                                ) =>
+                            {
+                                voice.buffer_feature_cmd(cmd);
+                            }
                             Some(_) => {}
                         },
                         out = &mut test_fut => break Some(out),
@@ -6948,6 +7162,7 @@ async fn dispatch_turn(
                             .lock()
                             .append(state.verify_tracker.verify_run_record(&ev));
                         state.verify_fail_streak = 0;
+                        let _ = voice.note_external_verify(true, &edited);
                         voice.set_routing_debug_phase(false);
                         events
                             .send(Event::Note {
@@ -6973,6 +7188,17 @@ async fn dispatch_turn(
                             .append(state.verify_tracker.verify_run_record(&ev));
                         state.verify_fail_streak += 1;
                         voice.set_routing_debug_phase(true);
+                        if let Some(msg) = voice.note_external_verify(false, &edited) {
+                            events
+                                .send(Event::Note {
+                                    message: format!("semantic doom-loop detected: {msg}"),
+                                })
+                                .await
+                                .ok();
+                            if state.routing.doom_loop_enabled() {
+                                maybe_escalate(state, strand, events, "doom_loop").await;
+                            }
+                        }
                         if let Some(threshold) = state.routing.verify_fail_threshold() {
                             if state.verify_fail_streak >= threshold {
                                 maybe_escalate(
@@ -7016,6 +7242,8 @@ async fn dispatch_turn(
             }
         }
     }
+
+    voice.set_verify_status(state.verify_tracker.status_summary());
 
     // Deterministic Done-Claim Honesty Guard & False-Compliance Warning:
     // skip when we already delegated to a recursive verify-fix turn or
@@ -7950,6 +8178,7 @@ async fn turn_canned(
     commands: &mut mpsc::Receiver<Command>,
     events: &mpsc::Sender<Event>,
     state: &mut EngineState,
+    voice: &mut Voice,
     history: &mut Vec<ka_dialect::speaker::TurnMessage>,
     text: String,
     cwd: &std::path::Path,
@@ -7991,10 +8220,14 @@ async fn turn_canned(
                         break;
                     }
                     Some(other) => {
-                        // canned path: only queue-side effects are safe here
+                        // canned path: queue-side effects are safe here;
+                        // control commands replay after the turn settles
                         match other {
                             Command::Steer { text } => state.steers.push(text),
                             Command::Queue { text } => state.queue.push_back(text),
+                            Command::SetModel { .. }
+                            | Command::SetEffort { .. }
+                            | Command::Compact { .. } => voice.buffer_feature_cmd(other),
                             Command::Abort => {}
                             _ => {}
                         }
@@ -14264,5 +14497,384 @@ require_human_approval = ["bash"]
 
         drop(handle2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Multi-step WAL safety: step 1 completed a mutating `write`
+    /// (`Started` + `Finished`), then the process died before the turn
+    /// persisted its tool results. `unfinished_tool_intents()` is empty,
+    /// yet restore must still pause and require confirmation because the
+    /// workspace was already mutated.
+    #[tokio::test]
+    async fn restore_after_completed_mutating_step_pauses_before_replay() {
+        struct CountingSpeaker(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl Speaker for CountingSpeaker {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    out.send(StreamEvent::Text("should not replay".into()))
+                        .await
+                        .ok();
+                    out.send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage::default(),
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+        let base = std::env::temp_dir().join(format!("ka-wal-multistep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        ka_strand::set_data_dir_override(Some(base.join("data")));
+
+        let mut strand = ka_strand::StrandFile::create(&dir, None).unwrap();
+        strand
+            .append(ka_strand::Record::Message {
+                id: ka_strand::new_record_id(),
+                role: ka_strand::Role::User,
+                content: "edit src/a.rs then read src/b.rs".into(),
+                calls: Vec::new(),
+                results: Vec::new(),
+                thinking: None,
+                images: Vec::new(),
+            })
+            .unwrap();
+        strand
+            .record_tool_started("write-step1", "write", "src/a.rs", false)
+            .unwrap();
+        strand
+            .record_tool_finished("write-step1", "write", false, true)
+            .unwrap();
+        // step 2 never finished; no tool results were persisted
+        strand
+            .record_tool_started("read-step2", "read", "src/b.rs", true)
+            .unwrap();
+        let path = strand.path().map(std::path::Path::to_path_buf).unwrap();
+        drop(strand);
+
+        let opened = ka_strand::StrandFile::open(&path).unwrap();
+        assert!(
+            opened
+                .unfinished_tool_intents()
+                .iter()
+                .all(|i| i.idempotent),
+            "no unfinished non-idempotent intent exists"
+        );
+        let mutated = opened.mutated_intents_since_last_assistant();
+        assert_eq!(mutated.len(), 1, "{mutated:?}");
+        assert_eq!(mutated[0].call_id, "write-step1");
+        assert_eq!(mutated[0].phase, ka_strand::ToolIntentPhase::Finished);
+        assert!(opened.restore_plan().requires_confirmation());
+        drop(opened);
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cfg = Config {
+            cwd: Some(dir.display().to_string()),
+            model: Some("test/m".into()),
+            ..Config::default()
+        };
+        let mut handle = spawn_with_speaker(
+            cfg,
+            catalog(),
+            StrandChoice::Restore(path.clone()),
+            ka_dialect::Wire::OpenaiChat,
+            std::sync::Arc::new(CountingSpeaker(calls.clone())),
+        );
+        let mut seen = Vec::new();
+        let ask_id = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+                .await
+                .expect("timed out waiting for restore ask")
+                .expect("engine closed early");
+            if let Event::Ask { id, .. } = &ev {
+                let id = id.clone();
+                seen.push(ev);
+                break id;
+            }
+            seen.push(ev);
+        };
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "completed mutation must block silent auto-replay"
+        );
+        let notes: Vec<String> = seen
+            .iter()
+            .filter_map(|e| match e {
+                Event::Note { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notes.iter().any(|n| n.contains("write")
+                && n.contains("src/a.rs")
+                && n.contains("write-step1")
+                && n.contains("[completed]")),
+            "warning must surface the completed mutating intent: {notes:?}"
+        );
+
+        // Pause: acknowledge, no replay, and the WAL needs no Aborted
+        // marker for an already-Finished intent.
+        handle
+            .commands
+            .send(Command::Answer {
+                question: ask_id,
+                choice: 1,
+            })
+            .await
+            .unwrap();
+        let mut tail = Vec::new();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), handle.events.recv())
+                .await
+                .expect("timed out waiting for idle")
+                .expect("engine closed early");
+            let done = matches!(ev, Event::Idle);
+            tail.push(ev);
+            if done {
+                break;
+            }
+        }
+        drop(handle);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "pausing must not replay the dangling turn: {tail:?}"
+        );
+        assert!(
+            !tail.iter().any(|e| matches!(e, Event::Ask { .. })),
+            "no second ask after acknowledgment: {tail:?}"
+        );
+
+        ka_strand::set_data_dir_override(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `record_branch_summary` falls back to the active session model
+    /// when `[roles] fast` is not configured.
+    #[tokio::test]
+    async fn branch_summary_falls_back_to_active_model_without_fast_role() {
+        struct TextSpeaker {
+            models: parking_lot::Mutex<Vec<String>>,
+            systems: parking_lot::Mutex<Vec<String>>,
+        }
+        impl Speaker for TextSpeaker {
+            fn speak<'a>(
+                &'a self,
+                req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                self.models.lock().push(req.model_id.clone());
+                self.systems.lock().push(req.system.clone());
+                Box::pin(async move {
+                    out.send(StreamEvent::Text("branch summary text".into()))
+                        .await
+                        .ok();
+                    out.send(StreamEvent::Finished {
+                        stop: Stop::Done,
+                        usage: Usage::default(),
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+        let base = std::env::temp_dir().join(format!("ka-branch-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        ka_strand::set_data_dir_override(Some(base.join("data")));
+        let speaker = Arc::new(TextSpeaker {
+            models: parking_lot::Mutex::new(Vec::new()),
+            systems: parking_lot::Mutex::new(Vec::new()),
+        });
+        let cfg = Config {
+            cwd: Some(work.display().to_string()),
+            model: Some("test/m".into()),
+            mode: Some(Mode::Allow),
+            ..Default::default()
+        };
+        let mut h = spawn_with_speaker(
+            cfg,
+            catalog(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            speaker.clone(),
+        );
+        async fn wait_idle(h: &mut EngineHandle) -> Vec<Event> {
+            let mut events = Vec::new();
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(5), h.events.recv())
+                    .await
+                    .expect("timed out waiting for Idle")
+                    .expect("engine closed early");
+                let done = matches!(ev, Event::Idle);
+                events.push(ev);
+                if done {
+                    break;
+                }
+            }
+            events
+        }
+        for text in ["first question", "second question"] {
+            h.commands
+                .send(Command::Prompt {
+                    text: text.into(),
+                    schema: None,
+                    images: Vec::new(),
+                    allowed_tools: None,
+                    model: None,
+                    skills: Vec::new(),
+                })
+                .await
+                .unwrap();
+            let _ = wait_idle(&mut h).await;
+        }
+        h.commands.send(Command::Rewind { turns: 1 }).await.unwrap();
+        let seen = wait_idle(&mut h).await;
+        let notes: Vec<String> = seen
+            .iter()
+            .filter_map(|e| match e {
+                Event::Note { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notes.contains(&"branch summary saved to the strand".to_string()),
+            "branch summary must be saved via active model: {notes:?}"
+        );
+        assert!(
+            speaker
+                .systems
+                .lock()
+                .iter()
+                .any(|sys| sys.contains("abandoned conversation branches")),
+            "the active model must receive the branch summary system prompt"
+        );
+        assert!(
+            speaker.models.lock().iter().all(|m| m == "test/m"),
+            "active model used: {:?}",
+            speaker.models.lock()
+        );
+        let strands = ka_strand::list(&work).unwrap();
+        let records = ka_strand::read(&strands[0].path).unwrap();
+        let summaries: Vec<_> = records
+            .iter()
+            .filter_map(|r| match r {
+                ka_strand::Record::Custom { ns, data, .. }
+                    if ns == ka_strand::BRANCH_SUMMARY_NS =>
+                {
+                    Some(data.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(summaries.len(), 1, "{summaries:?}");
+        assert!(
+            summaries[0]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("branch summary"))
+        );
+        drop(h);
+        ka_strand::set_data_dir_override(None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    /// A control command arriving during a mid-turn retry/backoff wait
+    /// is buffered by the voice and replayed by the engine once the
+    /// turn settles (never silently dropped).
+    #[tokio::test]
+    async fn mid_turn_queued_set_model_replays_after_turn() {
+        struct FailThenSpeak;
+        impl Speaker for FailThenSpeak {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                Box::pin(async move {
+                    out.send(StreamEvent::Failed {
+                        class: ka_protocol::ErrorClass::Network,
+                        message: "offline".into(),
+                        retryable: true,
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+        let catalog = Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 100000\n\n[dialects.\"test/other\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 100000\n",
+        )
+        .unwrap();
+        let base = std::env::temp_dir().join(format!("ka-midturn-cmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        ka_strand::set_data_dir_override(Some(base.join("data")));
+        let cfg = Config {
+            cwd: Some(work.display().to_string()),
+            model: Some("test/m".into()),
+            mode: Some(Mode::Allow),
+            ..Default::default()
+        };
+        let mut h = spawn_with_speaker(
+            cfg,
+            catalog.clone(),
+            StrandChoice::New,
+            ka_dialect::Wire::OpenaiChat,
+            Arc::new(FailThenSpeak),
+        );
+        h.commands
+            .send(Command::Prompt {
+                text: "go".into(),
+                schema: None,
+                images: Vec::new(),
+                allowed_tools: None,
+                model: None,
+                skills: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let mut sent = false;
+        let mut saw_model_changed = false;
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(10), h.events.recv())
+                .await
+                .expect("timed out waiting for turn events")
+                .expect("engine closed early");
+            if let Event::Note { message } = &ev {
+                if message.contains("retrying in") && !sent {
+                    sent = true;
+                    h.commands
+                        .send(Command::SetModel {
+                            selector: "test/other".into(),
+                        })
+                        .await
+                        .unwrap();
+                    h.commands.send(Command::Abort).await.unwrap();
+                }
+            }
+            if let Event::ModelChanged { selector } = &ev {
+                if sent && selector == "test/other" {
+                    saw_model_changed = true;
+                }
+            }
+            if matches!(ev, Event::Idle) {
+                break;
+            }
+        }
+        assert!(sent, "retry wait note observed");
+        assert!(
+            saw_model_changed,
+            "queued SetModel must replay after the turn settles"
+        );
+        drop(h);
+        ka_strand::set_data_dir_override(None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

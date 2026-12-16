@@ -1303,6 +1303,46 @@ fn split_session_config(
     }
 }
 
+/// Headless `--restore` decision: refuse automatic replay when the
+/// dangling turn carries ANY non-idempotent tool intent — unfinished
+/// (interrupted mid-call) OR completed in an earlier step of the crashed
+/// turn — because the workspace may already be mutated. Otherwise return
+/// the dangling user prompt to re-send.
+fn headless_restore_prompt(strand: &ka_strand::StrandFile) -> Result<String, String> {
+    let plan = strand.restore_plan();
+    let unsafe_intents = plan.unsafe_intents();
+    if !unsafe_intents.is_empty() {
+        let list: Vec<String> = unsafe_intents
+            .iter()
+            .map(|i| {
+                let phase = if i.phase == ka_strand::ToolIntentPhase::Finished {
+                    " [completed]"
+                } else {
+                    ""
+                };
+                if i.arg_summary.is_empty() {
+                    format!("{} ({call_id:}){phase}", i.tool, call_id = i.call_id)
+                } else {
+                    format!(
+                        "{} [{}] ({call_id:}){phase}",
+                        i.tool,
+                        i.arg_summary,
+                        call_id = i.call_id
+                    )
+                }
+            })
+            .collect();
+        return Err(format!(
+            "--restore refused in headless mode: {} non-idempotent tool call(s) may have partially or fully completed on disk ({}). Inspect workspace state before continuing (or run interactive `ka --restore`).",
+            unsafe_intents.len(),
+            list.join(", ")
+        ));
+    }
+    plan.pending_prompt.ok_or_else(|| {
+        "--restore: no interrupted turn to restore (the last turn completed)".to_string()
+    })
+}
+
 /// Defaults < user (unless skipped) < profile < project (if trusted) <
 /// extra files < env (`KA_*` per-key layer) < flags.
 fn load_config(
@@ -1341,35 +1381,17 @@ fn load_config(
         }
     }
 
-    if let Ok(model) = std::env::var("KA_MODEL") {
-        if !model.is_empty() {
-            cfg.model = Some(model);
-        }
-    }
-    if let Ok(mode) = std::env::var("KA_MODE") {
-        if !mode.is_empty() {
-            cfg.mode = Some(parse_mode(&mode)?);
-        }
-    }
     // CFG-02: `KA_<KEY>` env layer — one variable per settable key,
     // `__` spells the dot (`KA_TUI__MOUSE=native` → `tui.mouse`).
     // Unknown suffixes are ignored (the KA_ namespace also carries
     // runtime vars: KA_DATA_DIR, KA_HOOK, KA_SERVE_TOKEN, KA_TTY, ...);
     // a known key with a bad value is a hard error naming the variable.
-    // The layer sits above the file layers, below flags.
-    for (var, value) in std::env::vars() {
-        let Some(suffix) = var.strip_prefix("KA_") else {
-            continue;
-        };
-        if suffix.is_empty() || var.as_str() == "KA_MODEL" || var.as_str() == "KA_MODE" {
-            continue;
-        }
-        let key = suffix.to_lowercase().replace("__", ".");
-        if !known_config_key(&key) {
-            continue;
-        }
-        apply_config_key(&mut cfg, &key, &value).map_err(|e| format!("{var}: {e}"))?;
-    }
+    // The layer sits above the file layers, below flags. Collected and
+    // sorted first, then validated ONCE after every key lands so
+    // cross-field checks (classifier soft/hard thresholds) never depend
+    // on env-var iteration order.
+    let env_layer: Vec<(String, String)> = std::env::vars().collect();
+    apply_ka_env_layer(&mut cfg, &env_layer)?;
     if let Some(model) = flag_model {
         cfg.model = Some(model);
     }
@@ -1654,9 +1676,55 @@ fn config_set(key: &str, value: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Apply the `KA_<KEY>` environment layer deterministically: sort by
+/// variable name, apply every recognized key, then validate the merged
+/// config once. Ordering matters for paired thresholds (e.g.
+/// `KA_CLASSIFIER__SOFT_DENY_THRESHOLD` + `KA_CLASSIFIER__HARD_DENY_THRESHOLD`),
+/// so per-key cross-field checks are deferred to the final validate.
+fn apply_ka_env_layer(cfg: &mut Config, vars: &[(String, String)]) -> Result<(), String> {
+    let mut vars: Vec<&(String, String)> = vars.iter().collect();
+    vars.sort_by(|a, b| a.0.cmp(&b.0));
+    for (var, value) in vars {
+        if var == "KA_MODEL" {
+            if !value.is_empty() {
+                cfg.model = Some(value.clone());
+            }
+            continue;
+        }
+        if var == "KA_MODE" {
+            if !value.is_empty() {
+                cfg.mode = Some(parse_mode(value).map_err(|e| format!("{var}: {e}"))?);
+            }
+            continue;
+        }
+        let Some(suffix) = var.strip_prefix("KA_") else {
+            continue;
+        };
+        if suffix.is_empty() {
+            continue;
+        }
+        let key = suffix.to_lowercase().replace("__", ".");
+        if !known_config_key(&key) {
+            continue;
+        }
+        apply_config_key_inner(cfg, &key, value, false).map_err(|e| format!("{var}: {e}"))?;
+    }
+    cfg.validate_merged()
+        .map_err(|e| format!("KA_* env layer: {e}"))
+}
+
 /// Apply one `ka config set` key onto a config layer. The match IS the
 /// key table: adding a key here is the whole change.
 fn apply_config_key(cfg: &mut Config, key: &str, value: &str) -> Result<(), String> {
+    apply_config_key_inner(cfg, key, value, true)
+}
+
+fn apply_config_key_inner(
+    cfg: &mut Config,
+    key: &str,
+    value: &str,
+    check_cross: bool,
+) -> Result<(), String> {
     if !known_config_key(key) {
         return Err(format!(
             "unknown key {key:?} — see `ka config schema`; list-of-table keys \
@@ -1680,6 +1748,19 @@ are file-edited only"
             cfg.effort = parse_effort(Some(value))?;
         }
         "mode" => cfg.mode = Some(parse_mode(value)?),
+        "service_tier" => {
+            cfg.service_tier = match value {
+                "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
+        "max_steps" => cfg.max_steps = Some(parse_value(key, value)?),
+        "cwd" => {
+            cfg.cwd = match value {
+                "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
         "roles.default" => cfg.roles.default = Some(value.to_string()),
         "roles.fast" => cfg.roles.fast = Some(value.to_string()),
         "tui.header_glyph" => cfg.tui.header_glyph = Some(value.to_string()),
@@ -1697,6 +1778,52 @@ are file-edited only"
             });
         }
         "tui.herdr" => cfg.tui.herdr = Some(parse_bool(key, value)?),
+        "tui.theme" => {
+            cfg.tui.theme = match value {
+                "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
+        "tui.title" => cfg.tui.title = Some(parse_bool(key, value)?),
+        "tui.osc_resume" => cfg.tui.osc_resume = Some(parse_bool(key, value)?),
+        "tui.status_line" => {
+            let segments = list(value);
+            if segments.is_empty() {
+                cfg.tui.status_line = None;
+            } else {
+                const STATUS_SEGMENTS: &[&str] = &[
+                    "model", "mode", "session", "effort", "context", "cost", "tokens", "cache",
+                    "toggles", "update", "diff",
+                ];
+                for segment in &segments {
+                    if !STATUS_SEGMENTS.contains(&segment.as_str()) {
+                        return Err(format!(
+                            "-- {key}: unknown segment {segment:?} (expected one of: {})",
+                            STATUS_SEGMENTS.join(", ")
+                        ));
+                    }
+                }
+                cfg.tui.status_line = Some(segments);
+            }
+        }
+        "tui.notify_on" => {
+            let events = list(value);
+            if events.is_empty() {
+                cfg.tui.notify_on = None;
+            } else {
+                const NOTIFY_EVENTS: &[&str] = &["turn_finished", "ask"];
+                for event in &events {
+                    if !NOTIFY_EVENTS.contains(&event.as_str()) {
+                        return Err(format!(
+                            "-- {key}: unknown event {event:?} (expected one of: {})",
+                            NOTIFY_EVENTS.join(", ")
+                        ));
+                    }
+                }
+                cfg.tui.notify_on = Some(events);
+            }
+        }
+        "tui.notify_unfocused" => cfg.tui.notify_unfocused = Some(parse_bool(key, value)?),
         "tui.diff_dock" => cfg.tui.diff_dock = Some(parse_bool(key, value)?),
         "tui.diff_budget_lines" => cfg.tui.diff_budget_lines = Some(parse_value(key, value)?),
         "tools.max_parallel" => {
@@ -1709,6 +1836,8 @@ are file-edited only"
             cfg.tools.bash.background_after_ms = Some(parse_value(key, value)?)
         }
         "tools.read.max_image_mb" => cfg.tools.read.max_image_mb = Some(parse_value(key, value)?),
+        "tools.bash.output_filter" => cfg.tools.bash.output_filter = Some(parse_bool(key, value)?),
+        "tools.read.line_hashes" => cfg.tools.read.line_hashes = Some(parse_bool(key, value)?),
         "tools.web.allow_private_hosts" => {
             cfg.tools.web.allow_private_hosts = Some(parse_bool(key, value)?)
         }
@@ -1725,10 +1854,70 @@ are file-edited only"
             });
         }
         "git.auto_commit" => cfg.git.auto_commit = Some(parse_bool(key, value)?),
-        "guards.spend_usd" => cfg.guards.spend_usd = Some(parse_value(key, value)?),
-        "guards.context_pct" => cfg.guards.context_pct = Some(parse_value(key, value)?),
+        "git.commit_role" => {
+            cfg.git.commit_role = match value {
+                "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
+        "git.trailers" => cfg.git.trailers = list(value),
+        "permissions.allow" => cfg.permissions.allow = list(value),
+        "permissions.profile" => {
+            cfg.permissions.profile = match value {
+                "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
+        "permissions.prompt_policy" => {
+            cfg.permissions.prompt_policy = Some(match value {
+                "ask" => ka_engine::config::PromptPolicy::Ask,
+                "deny" => ka_engine::config::PromptPolicy::Deny,
+                other => {
+                    return Err(format!("-- {key}: expected ask|deny, got {other:?}"));
+                }
+            });
+        }
+        "guards.spend_usd" => {
+            let v: f64 = parse_value(key, value)?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!(
+                    "-- {key}: expected finite value >= 0.0, got {value:?}"
+                ));
+            }
+            cfg.guards.spend_usd = Some(v);
+        }
+        "guards.context_pct" => {
+            let pct: u64 = parse_value(key, value)?;
+            if !(1..=100).contains(&pct) {
+                return Err(format!(
+                    "-- {key}: expected integer in 1..=100, got {value:?}"
+                ));
+            }
+            cfg.guards.context_pct = Some(pct);
+        }
         "guards.auto_review" => cfg.guards.auto_review = Some(parse_bool(key, value)?),
+        "guards.auto_review_tier" => {
+            cfg.guards.auto_review_tier = Some(match value {
+                "exec" => ka_engine::config::AutoReviewTier::Exec,
+                "exec+write" => ka_engine::config::AutoReviewTier::ExecWrite,
+                other => {
+                    return Err(format!("-- {key}: expected exec|exec+write, got {other:?}"));
+                }
+            });
+        }
+        "guards.injection_check" => cfg.guards.injection_check = Some(parse_bool(key, value)?),
         "context.promote" => cfg.context.promote = Some(parse_bool(key, value)?),
+        "context.prewalk" => cfg.context.prewalk = Some(parse_bool(key, value)?),
+        "context.cache_warming" => {
+            cfg.context.cache_warming = match value {
+                "off" | "idle" => Some(value.to_string()),
+                "unset" | "" => None,
+                other => {
+                    return Err(format!("-- {key}: expected off|idle, got {other:?}"));
+                }
+            };
+        }
+        "context.cache_firewall" => cfg.context.cache_firewall = Some(parse_bool(key, value)?),
         "context.model_meter" => cfg.context.model_meter = Some(parse_bool(key, value)?),
         "context.model_edit" => cfg.context.model_edit = Some(parse_bool(key, value)?),
         "context.max_active_tokens" => {
@@ -1754,6 +1943,15 @@ are file-edited only"
                 "off" | "unset" | "" => None,
                 other => Some(parse_value(key, other)?),
             };
+            if let Some(pct) = parsed {
+                if (key == "context.autocompact_pct" || key == "context.idle_compact_pct")
+                    && !(1..=100).contains(&pct)
+                {
+                    return Err(format!(
+                        "-- {key}: expected integer in 1..=100, got {value:?}"
+                    ));
+                }
+            }
             match key {
                 "context.autocompact_pct" => cfg.context.autocompact_pct = parsed,
                 "context.idle_minutes" => cfg.context.idle_minutes = parsed,
@@ -1781,6 +1979,11 @@ are file-edited only"
             }
             cfg.sandbox.mode = Some(value.to_string());
         }
+        "sandbox.net_allow_domains" => cfg.sandbox.net_allow_domains = list(value),
+        "sandbox.net_deny_domains" => cfg.sandbox.net_deny_domains = list(value),
+        "sandbox.protect_git_internals" => {
+            cfg.sandbox.protect_git_internals = Some(parse_bool(key, value)?)
+        }
         "snapshots.mode" => {
             cfg.snapshots.mode = Some(match value {
                 "files" => ka_engine::config::SnapshotMode::Files,
@@ -1805,6 +2008,7 @@ are file-edited only"
             };
             cfg.shell.env = Some(mode);
         }
+        "shell.env_keep" => cfg.shell.env_keep = list(value),
         "lsp.enable" => cfg.lsp.enable = Some(parse_bool(key, value)?),
         "lsp.write_through" => cfg.lsp.write_through = Some(parse_bool(key, value)?),
         "debug.enable" => cfg.debug.enable = Some(parse_bool(key, value)?),
@@ -1816,8 +2020,118 @@ are file-edited only"
             cfg.verify.max_honesty_retries = Some(parse_value(key, value)?)
         }
         "spec.contract" => cfg.spec.contract = Some(value.to_string()),
+        "delegate.team_max" => cfg.delegate.team_max = Some(parse_value(key, value)?),
+        "code.timeout_ms" => {
+            let ms: u64 = parse_value(key, value)?;
+            if ms == 0 {
+                return Err(format!("-- {key}: must be >= 1"));
+            }
+            cfg.code.timeout_ms = Some(ms);
+        }
+        "code.memory_mb" => {
+            let mb: u32 = parse_value(key, value)?;
+            if mb == 0 {
+                return Err(format!("-- {key}: must be >= 1"));
+            }
+            cfg.code.memory_mb = Some(mb);
+        }
+        "code.interactive_asks" => cfg.code.interactive_asks = Some(parse_bool(key, value)?),
+        "routing.explore_effort" | "routing.edit_effort" | "routing.debug_effort" => {
+            let parsed = match value {
+                "unset" | "" => None,
+                other => parse_effort(Some(other))?,
+            };
+            match key {
+                "routing.explore_effort" => cfg.routing.explore_effort = parsed,
+                "routing.edit_effort" => cfg.routing.edit_effort = parsed,
+                "routing.debug_effort" => cfg.routing.debug_effort = parsed,
+                _ => unreachable!("matched arm"),
+            }
+        }
+        "routing.escalate.to" => {
+            cfg.routing.escalate.to = match value {
+                "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
+        "routing.escalate.on" => {
+            let triggers = list(value);
+            for trigger in &triggers {
+                let ok = trigger == "doom_loop"
+                    || trigger
+                        .strip_prefix("verify_fail_streak:")
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .is_some_and(|n| n >= 1);
+                if !ok {
+                    return Err(format!(
+                        "-- {key}: unknown trigger {trigger:?} (expected \"doom_loop\" or \"verify_fail_streak:<N>\" with N >= 1)"
+                    ));
+                }
+            }
+            cfg.routing.escalate.on = triggers;
+        }
+        "routing.escalate.return_on" => {
+            let mode = match value {
+                "unset" | "" => None,
+                "verify_pass" | "turn_end" | "never" => Some(value.to_string()),
+                other => {
+                    return Err(format!(
+                        "-- {key}: expected verify_pass|turn_end|never, got {other:?}"
+                    ));
+                }
+            };
+            cfg.routing.escalate.return_on = mode;
+        }
+        "routing.escalate.max_escalations" => {
+            cfg.routing.escalate.max_escalations = Some(parse_value(key, value)?)
+        }
+        "history.persistence" => {
+            cfg.history.persistence = Some(match value {
+                "all" => ka_engine::config::HistoryPersistence::All,
+                "none" => ka_engine::config::HistoryPersistence::None,
+                other => {
+                    return Err(format!("-- {key}: expected all|none, got {other:?}"));
+                }
+            });
+        }
+        "history.max_bytes" => {
+            cfg.history.max_bytes = match value {
+                "unset" | "off" | "" => None,
+                other => Some(parse_value(key, other)?),
+            };
+        }
         "prompt.identity_file" => cfg.prompt.identity_file = Some(value.to_string()),
         "prompt.identity_inline" => cfg.prompt.identity_inline = Some(value.to_string()),
+        "generate_image.provider" => {
+            cfg.generate_image.provider = match value {
+                "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
+        "generate_image.api_key_env" => {
+            cfg.generate_image.api_key_env = match value {
+                "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
+        "generate_image.model" => {
+            cfg.generate_image.model = match value {
+                "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
+        "generate_image.output_dir" => {
+            cfg.generate_image.output_dir = match value {
+                "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
+        "generate_image.base_url" => {
+            cfg.generate_image.base_url = match value {
+                "unset" | "" => None,
+                other => Some(other.to_string()),
+            };
+        }
         "features.disable" => cfg.features.disable = list(value),
         "features.allow" => cfg.features.allow = list(value),
         "project_doc_fallback_filenames" => cfg.project_doc_fallback_filenames = list(value),
@@ -1851,6 +2165,32 @@ are file-edited only"
         "telemetry.include_content" => {
             cfg.telemetry.include_content = Some(parse_bool(key, value)?);
         }
+        "telemetry.otlp_headers" => {
+            let mut headers: Vec<(String, String)> = Vec::new();
+            for item in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let Some((name, val)) = item.split_once('=') else {
+                    return Err(format!(
+                        "-- {key}: expected comma-separated name=value pairs, got {item:?}"
+                    ));
+                };
+                let name = name.trim();
+                let val = val.trim();
+                if name.is_empty()
+                    || name.contains('\r')
+                    || name.contains('\n')
+                    || name.contains(':')
+                {
+                    return Err(format!("-- {key}: invalid header name {name:?}"));
+                }
+                if val.contains('\r') || val.contains('\n') {
+                    return Err(format!(
+                        "-- {key}: header {name:?} value must not contain newlines"
+                    ));
+                }
+                headers.push((name.to_string(), val.to_string()));
+            }
+            cfg.telemetry.otlp_headers = headers;
+        }
         "classifier.model" => {
             cfg.classifier.model = match value {
                 "off" | "unset" | "" => None,
@@ -1864,11 +2204,13 @@ are file-edited only"
                     "-- {key}: expected float in 0.0..=1.0, got {value:?}"
                 ));
             }
-            let hard = cfg.classifier.effective_hard_deny_threshold();
-            if hard < v {
-                return Err(format!(
-                    "-- {key}: soft_deny_threshold ({v}) exceeds hard_deny_threshold ({hard})"
-                ));
+            if check_cross {
+                let hard = cfg.classifier.effective_hard_deny_threshold();
+                if hard < v {
+                    return Err(format!(
+                        "-- {key}: soft_deny_threshold ({v}) exceeds hard_deny_threshold ({hard})"
+                    ));
+                }
             }
             cfg.classifier.soft_deny_threshold = Some(v);
         }
@@ -1879,11 +2221,13 @@ are file-edited only"
                     "-- {key}: expected float in 0.0..=1.0, got {value:?}"
                 ));
             }
-            let soft = cfg.classifier.effective_soft_deny_threshold();
-            if v < soft {
-                return Err(format!(
-                    "-- {key}: hard_deny_threshold ({v}) must be >= soft_deny_threshold ({soft})"
-                ));
+            if check_cross {
+                let soft = cfg.classifier.effective_soft_deny_threshold();
+                if v < soft {
+                    return Err(format!(
+                        "-- {key}: hard_deny_threshold ({v}) must be >= soft_deny_threshold ({soft})"
+                    ));
+                }
             }
             cfg.classifier.hard_deny_threshold = Some(v);
         }
@@ -1927,24 +2271,48 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "posture",
     "effort",
     "mode",
+    "service_tier",
+    "max_steps",
+    "cwd",
     "roles.default",
     "roles.fast",
     "shell.env",
+    "shell.env_keep",
     "tui.header_glyph",
     "tui.bell",
     "tui.notify",
     "tui.mouse",
     "tui.herdr",
+    "tui.theme",
+    "tui.title",
+    "tui.osc_resume",
+    "tui.status_line",
+    "tui.notify_on",
+    "tui.notify_unfocused",
+    "tui.diff_dock",
+    "tui.diff_budget_lines",
     "tools.max_parallel",
     "tools.bash.background_after_ms",
+    "tools.bash.output_filter",
     "tools.read.max_image_mb",
+    "tools.read.line_hashes",
     "tools.web.allow_private_hosts",
     "tools.mcp.discovery",
     "git.auto_commit",
+    "git.commit_role",
+    "git.trailers",
+    "permissions.allow",
+    "permissions.profile",
+    "permissions.prompt_policy",
     "guards.spend_usd",
     "guards.context_pct",
     "guards.auto_review",
+    "guards.auto_review_tier",
+    "guards.injection_check",
     "context.promote",
+    "context.prewalk",
+    "context.cache_warming",
+    "context.cache_firewall",
     "context.model_meter",
     "context.model_edit",
     "context.max_active_tokens",
@@ -1956,6 +2324,10 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "update.repo",
     "update.check",
     "sandbox.mode",
+    "sandbox.allow_write",
+    "sandbox.net_allow_domains",
+    "sandbox.net_deny_domains",
+    "sandbox.protect_git_internals",
     "snapshots.mode",
     "lsp.enable",
     "lsp.write_through",
@@ -1966,12 +2338,30 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "spec.contract",
     "prompt.identity_file",
     "prompt.identity_inline",
+    "generate_image.provider",
+    "generate_image.api_key_env",
+    "generate_image.model",
+    "generate_image.output_dir",
+    "generate_image.base_url",
+    "delegate.team_max",
+    "code.timeout_ms",
+    "code.memory_mb",
+    "code.interactive_asks",
+    "routing.explore_effort",
+    "routing.edit_effort",
+    "routing.debug_effort",
+    "routing.escalate.to",
+    "routing.escalate.on",
+    "routing.escalate.return_on",
+    "routing.escalate.max_escalations",
+    "history.persistence",
+    "history.max_bytes",
     "features.disable",
     "features.allow",
     "project_doc_fallback_filenames",
     "fallback.models",
-    "sandbox.allow_write",
     "telemetry.otlp_endpoint",
+    "telemetry.otlp_headers",
     "telemetry.file",
     "telemetry.service_name",
     "telemetry.include_content",
@@ -2023,6 +2413,9 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
             .map(|e| format!("{e:?}").to_lowercase())
             .unwrap_or_else(|| "(unset)".into())),
         "mode" => Ok(format!("{:?}", cfg.effective_mode()).to_lowercase()),
+        "service_tier" => Ok(s(&cfg.service_tier)),
+        "max_steps" => Ok(cfg.effective_max_steps().to_string()),
+        "cwd" => Ok(s(&cfg.cwd)),
         "roles.default" => Ok(s(&cfg.roles.default)),
         "roles.fast" => Ok(s(&cfg.roles.fast)),
         "tui.header_glyph" => Ok(s(&cfg.tui.header_glyph)),
@@ -2035,6 +2428,22 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         }
         .to_string()),
         "tui.herdr" => Ok(cfg.tui.herdr.unwrap_or(false).to_string()),
+        "tui.theme" => Ok(s(&cfg.tui.theme)),
+        "tui.title" => Ok(cfg.tui.title.unwrap_or(true).to_string()),
+        "tui.osc_resume" => Ok(cfg.tui.osc_resume.unwrap_or(true).to_string()),
+        "tui.status_line" => Ok(cfg
+            .tui
+            .status_line
+            .as_ref()
+            .map(|v| v.join(","))
+            .unwrap_or_else(|| "(default)".into())),
+        "tui.notify_on" => Ok(cfg
+            .tui
+            .notify_on
+            .as_ref()
+            .map(|v| v.join(","))
+            .unwrap_or_else(|| "(default)".into())),
+        "tui.notify_unfocused" => Ok(cfg.tui.notify_unfocused.unwrap_or(false).to_string()),
         "tui.diff_dock" => Ok(cfg.effective_diff_dock().to_string()),
         "tui.diff_budget_lines" => Ok(cfg
             .tui
@@ -2048,7 +2457,9 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         "tools.bash.background_after_ms" => {
             Ok(cfg.effective_bash_background_after_ms().to_string())
         }
+        "tools.bash.output_filter" => Ok(cfg.effective_bash_output_filter().to_string()),
         "tools.read.max_image_mb" => Ok(cfg.effective_max_image_mb().to_string()),
+        "tools.read.line_hashes" => Ok(cfg.effective_read_line_hashes().to_string()),
         "tools.web.allow_private_hosts" => Ok(cfg.effective_web_allow_private().to_string()),
         "tools.mcp.discovery" => Ok(match cfg.effective_mcp_discovery() {
             ka_engine::config::McpDiscovery::Eager => "eager",
@@ -2057,6 +2468,15 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         }
         .to_string()),
         "git.auto_commit" => Ok(cfg.git.auto_commit.unwrap_or(false).to_string()),
+        "git.commit_role" => Ok(s(&cfg.git.commit_role)),
+        "git.trailers" => Ok(cfg.git.trailers.join(",")),
+        "permissions.allow" => Ok(cfg.permissions.allow.join(",")),
+        "permissions.profile" => Ok(s(&cfg.permissions.profile)),
+        "permissions.prompt_policy" => Ok(match cfg.effective_prompt_policy() {
+            ka_engine::config::PromptPolicy::Ask => "ask",
+            ka_engine::config::PromptPolicy::Deny => "deny",
+        }
+        .to_string()),
         "guards.spend_usd" => Ok(cfg
             .guards
             .spend_usd
@@ -2068,7 +2488,16 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
             .map(|v| v.to_string())
             .unwrap_or_else(|| "(unset)".into())),
         "guards.auto_review" => Ok(cfg.guards.auto_review.unwrap_or(false).to_string()),
+        "guards.auto_review_tier" => Ok(match cfg.guards.auto_review_tier.unwrap_or_default() {
+            ka_engine::config::AutoReviewTier::Exec => "exec",
+            ka_engine::config::AutoReviewTier::ExecWrite => "exec+write",
+        }
+        .to_string()),
+        "guards.injection_check" => Ok(cfg.guards.injection_check.unwrap_or(false).to_string()),
         "context.promote" => Ok(cfg.effective_context_promote().to_string()),
+        "context.prewalk" => Ok(cfg.context.prewalk.unwrap_or(false).to_string()),
+        "context.cache_warming" => Ok(cfg.effective_cache_warming().to_string()),
+        "context.cache_firewall" => Ok(cfg.effective_cache_firewall().to_string()),
         "context.model_meter" => Ok(cfg.effective_model_meter().to_string()),
         "context.model_edit" => Ok(cfg.effective_model_edit().to_string()),
         "context.max_active_tokens" => Ok(cfg
@@ -2118,6 +2547,7 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
             Some(ShellEnvMode::Core) => "core".into(),
             Some(ShellEnvMode::None) => "none".into(),
         }),
+        "shell.env_keep" => Ok(cfg.shell.env_keep.join(",")),
         "lsp.enable" => Ok(cfg.lsp.enable.unwrap_or(false).to_string()),
         "lsp.write_through" => Ok(cfg.lsp.write_through.unwrap_or(false).to_string()),
         "debug.enable" => Ok(cfg.debug.enable.unwrap_or(false).to_string()),
@@ -2126,6 +2556,47 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         "verify.max_honesty_retries" => Ok(cfg.verify.effective_max_honesty_retries().to_string()),
         "spec.contract" => Ok(s(&cfg.spec.contract)),
         "prompt.identity_file" => Ok(s(&cfg.prompt.identity_file)),
+        "prompt.identity_inline" => Ok(s(&cfg.prompt.identity_inline)),
+        "generate_image.provider" => Ok(s(&cfg.generate_image.provider)),
+        "generate_image.api_key_env" => Ok(s(&cfg.generate_image.api_key_env)),
+        "generate_image.model" => Ok(s(&cfg.generate_image.model)),
+        "generate_image.output_dir" => Ok(s(&cfg.generate_image.output_dir)),
+        "generate_image.base_url" => Ok(s(&cfg.generate_image.base_url)),
+        "delegate.team_max" => Ok(cfg.effective_team_max().to_string()),
+        "code.timeout_ms" => Ok(cfg.code.effective_timeout_ms().to_string()),
+        "code.memory_mb" => Ok(cfg.code.effective_memory_mb().to_string()),
+        "code.interactive_asks" => Ok(cfg.code.interactive_asks.unwrap_or(false).to_string()),
+        "routing.explore_effort" => Ok(cfg
+            .routing
+            .explore_effort
+            .map(|e| format!("{e:?}").to_lowercase())
+            .unwrap_or_else(|| "(unset)".into())),
+        "routing.edit_effort" => Ok(cfg
+            .routing
+            .edit_effort
+            .map(|e| format!("{e:?}").to_lowercase())
+            .unwrap_or_else(|| "(unset)".into())),
+        "routing.debug_effort" => Ok(cfg
+            .routing
+            .debug_effort
+            .map(|e| format!("{e:?}").to_lowercase())
+            .unwrap_or_else(|| "(unset)".into())),
+        "routing.escalate.to" => Ok(s(&cfg.routing.escalate.to)),
+        "routing.escalate.on" => Ok(cfg.routing.escalate.on.join(",")),
+        "routing.escalate.return_on" => Ok(cfg.routing.effective_return_on().to_string()),
+        "routing.escalate.max_escalations" => {
+            Ok(cfg.routing.effective_max_escalations().to_string())
+        }
+        "history.persistence" => Ok(match cfg.effective_history_persistence() {
+            ka_engine::config::HistoryPersistence::All => "all",
+            ka_engine::config::HistoryPersistence::None => "none",
+        }
+        .to_string()),
+        "history.max_bytes" => Ok(cfg
+            .history
+            .max_bytes
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "(unset)".into())),
         "features.disable" => Ok(cfg.features.disable.join(",")),
         "features.allow" => {
             let allow = cfg.effective_features_allow();
@@ -2138,7 +2609,21 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
         "project_doc_fallback_filenames" => Ok(cfg.project_doc_fallback_filenames.join(",")),
         "fallback.models" => Ok(cfg.fallback.models.join(",")),
         "sandbox.allow_write" => Ok(cfg.sandbox.allow_write.join(",")),
+        "sandbox.net_allow_domains" => Ok(cfg.sandbox.net_allow_domains.join(",")),
+        "sandbox.net_deny_domains" => Ok(cfg.sandbox.net_deny_domains.join(",")),
+        "sandbox.protect_git_internals" => Ok(cfg
+            .sandbox
+            .protect_git_internals
+            .unwrap_or(true)
+            .to_string()),
         "telemetry.otlp_endpoint" => Ok(s(&cfg.telemetry.otlp_endpoint)),
+        "telemetry.otlp_headers" => Ok(cfg
+            .telemetry
+            .otlp_headers
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",")),
         "telemetry.file" => Ok(cfg
             .telemetry
             .file
@@ -3107,33 +3592,7 @@ async fn run_headless(
         let path = restore_path.ok_or("--restore: nothing to restore (no prior session)")?;
         let strand = ka_strand::StrandFile::open(&path)
             .map_err(|e| format!("--restore {}: {e}", path.display()))?;
-        let unsafe_intents: Vec<_> = strand
-            .unfinished_tool_intents()
-            .into_iter()
-            .filter(|i| !i.idempotent)
-            .collect();
-        if !unsafe_intents.is_empty() {
-            let list: Vec<String> = unsafe_intents
-                .iter()
-                .map(|i| {
-                    if i.arg_summary.is_empty() {
-                        format!("{} (call_id: {})", i.tool, i.call_id)
-                    } else {
-                        format!("{} [{}] (call_id: {})", i.tool, i.arg_summary, i.call_id)
-                    }
-                })
-                .collect();
-            return Err(format!(
-                "--restore refused in headless mode: {} interrupted non-idempotent tool call(s) may have partially completed on disk ({}). Inspect workspace state before continuing (or run interactive `ka --restore`).",
-                unsafe_intents.len(),
-                list.join(", ")
-            ));
-        }
-        Some(
-            strand
-                .pending_user_prompt()
-                .ok_or("--restore: no interrupted turn to restore (the last turn completed)")?,
-        )
+        Some(headless_restore_prompt(&strand)?)
     } else {
         prompt
     };
@@ -3723,7 +4182,7 @@ fn exit_code_for(
 ) -> Result<ExitCode, String> {
     match final_stop {
         Some(Stop::Aborted) => Ok(ExitCode::from(2)),
-        Some(Stop::Error) => Ok(ExitCode::from(1)),
+        Some(Stop::Error | Stop::MaxSteps) => Ok(ExitCode::from(1)),
         Some(_) => Ok(ExitCode::SUCCESS),
         None if idle_seen && stream_ended_cleanly => Ok(ExitCode::SUCCESS),
         None => Err("engine ended before the turn finished".to_string()),
@@ -3956,7 +4415,7 @@ impl StreamJsonPrinter {
         self.flush_streamed(&mut out);
         let (subtype, is_error) = match final_stop {
             Some(Stop::Aborted) => ("aborted", true),
-            Some(Stop::Error) | None => ("error", true),
+            Some(Stop::Error | Stop::MaxSteps) | None => ("error", true),
             _ => ("success", false),
         };
         let total_cost = self.total_cost;
@@ -4045,10 +4504,7 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
         Some(path) => {
             let strand = ka_strand::StrandFile::open(path)
                 .map_err(|e| format!("--restore {path:?}: {e}"))?;
-            let has_unsafe = strand
-                .unfinished_tool_intents()
-                .iter()
-                .any(|i| !i.idempotent);
+            let has_unsafe = strand.restore_plan().requires_confirmation();
             if has_unsafe {
                 // Non-idempotent crash: let the engine pause with a warning
                 // note + interactive confirmation instead of auto-sending.
@@ -7707,5 +8163,242 @@ mod init_import_tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         ka_strand::set_data_dir_override(None);
+    }
+}
+
+#[cfg(test)]
+mod wp04b_config_keys_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[test]
+    fn all_missing_config_keys_roundtrip_through_apply_and_get() {
+        let mut cfg = Config::default();
+        let set: &[(&str, &str)] = &[
+            ("tui.diff_dock", "true"),
+            ("tui.diff_budget_lines", "250"),
+            ("prompt.identity_inline", "Be terse."),
+            ("service_tier", "auto"),
+            ("max_steps", "42"),
+            ("cwd", "/tmp/ka-work"),
+            ("permissions.allow", "bash,edit"),
+            ("permissions.profile", "strict"),
+            ("permissions.prompt_policy", "deny"),
+            ("guards.auto_review_tier", "exec+write"),
+            ("guards.injection_check", "true"),
+            ("context.prewalk", "true"),
+            ("context.cache_warming", "idle"),
+            ("context.cache_firewall", "false"),
+            ("generate_image.provider", "openai"),
+            ("generate_image.api_key_env", "OPENAI_IMG"),
+            ("generate_image.model", "gpt-image-1"),
+            ("generate_image.output_dir", "images/out"),
+            ("generate_image.base_url", "http://127.0.0.1:9"),
+            ("sandbox.net_allow_domains", "example.com,docs.rs"),
+            ("sandbox.net_deny_domains", "evil.example"),
+            ("sandbox.protect_git_internals", "false"),
+            ("tui.theme", "solarized"),
+            ("tui.title", "false"),
+            ("tui.osc_resume", "false"),
+            ("tui.status_line", "model,diff,cost"),
+            ("tui.notify_on", "turn_finished,ask"),
+            ("tui.notify_unfocused", "true"),
+            ("tools.bash.output_filter", "false"),
+            ("tools.read.line_hashes", "false"),
+            ("shell.env_keep", "FOO,BAR"),
+            ("git.commit_role", "fast"),
+            ("git.trailers", "Assisted-by: ka,Co-authored-by: x"),
+            ("delegate.team_max", "4"),
+            ("code.timeout_ms", "5000"),
+            ("code.memory_mb", "8"),
+            ("code.interactive_asks", "true"),
+            ("routing.explore_effort", "low"),
+            ("routing.edit_effort", "medium"),
+            ("routing.debug_effort", "high"),
+            ("routing.escalate.to", "openai/gpt-5.1@high"),
+            ("routing.escalate.on", "doom_loop,verify_fail_streak:2"),
+            ("routing.escalate.return_on", "turn_end"),
+            ("routing.escalate.max_escalations", "2"),
+            ("history.persistence", "none"),
+            ("history.max_bytes", "1048576"),
+            ("telemetry.otlp_headers", "X-Trace=abc,X-Env=!env:FOO"),
+        ];
+        for (key, value) in set {
+            assert!(known_config_key(key), "{key} must be in KNOWN_CONFIG_KEYS");
+            apply_config_key(&mut cfg, key, value)
+                .unwrap_or_else(|e| panic!("apply {key}={value}: {e}"));
+        }
+        let expect: &[(&str, &str)] = &[
+            ("tui.diff_dock", "true"),
+            ("tui.diff_budget_lines", "250"),
+            ("prompt.identity_inline", "Be terse."),
+            ("service_tier", "auto"),
+            ("max_steps", "42"),
+            ("cwd", "/tmp/ka-work"),
+            ("permissions.allow", "bash,edit"),
+            ("permissions.profile", "strict"),
+            ("permissions.prompt_policy", "deny"),
+            ("guards.auto_review_tier", "exec+write"),
+            ("guards.injection_check", "true"),
+            ("context.prewalk", "true"),
+            ("context.cache_warming", "idle"),
+            ("context.cache_firewall", "false"),
+            ("generate_image.provider", "openai"),
+            ("generate_image.api_key_env", "OPENAI_IMG"),
+            ("generate_image.model", "gpt-image-1"),
+            ("generate_image.output_dir", "images/out"),
+            ("generate_image.base_url", "http://127.0.0.1:9"),
+            ("sandbox.net_allow_domains", "example.com,docs.rs"),
+            ("sandbox.net_deny_domains", "evil.example"),
+            ("sandbox.protect_git_internals", "false"),
+            ("tui.theme", "solarized"),
+            ("tui.title", "false"),
+            ("tui.osc_resume", "false"),
+            ("tui.status_line", "model,diff,cost"),
+            ("tui.notify_on", "turn_finished,ask"),
+            ("tui.notify_unfocused", "true"),
+            ("tools.bash.output_filter", "false"),
+            ("tools.read.line_hashes", "false"),
+            ("shell.env_keep", "FOO,BAR"),
+            ("git.commit_role", "fast"),
+            ("git.trailers", "Assisted-by: ka,Co-authored-by: x"),
+            ("delegate.team_max", "4"),
+            ("code.timeout_ms", "5000"),
+            ("code.memory_mb", "8"),
+            ("code.interactive_asks", "true"),
+            ("routing.explore_effort", "low"),
+            ("routing.edit_effort", "medium"),
+            ("routing.debug_effort", "high"),
+            ("routing.escalate.to", "openai/gpt-5.1@high"),
+            ("routing.escalate.on", "doom_loop,verify_fail_streak:2"),
+            ("routing.escalate.return_on", "turn_end"),
+            ("routing.escalate.max_escalations", "2"),
+            ("history.persistence", "none"),
+            ("history.max_bytes", "1048576"),
+            ("telemetry.otlp_headers", "X-Trace=abc,X-Env=!env:FOO"),
+        ];
+        for (key, expected) in expect {
+            assert_eq!(config_get(&cfg, key).unwrap(), *expected, "get {key}");
+        }
+        // Invalid values fail closed.
+        assert!(apply_config_key(&mut cfg, "context.autocompact_pct", "0").is_err());
+        assert!(apply_config_key(&mut cfg, "context.idle_compact_pct", "101").is_err());
+        assert!(apply_config_key(&mut cfg, "guards.context_pct", "0").is_err());
+        assert!(apply_config_key(&mut cfg, "guards.spend_usd", "-1").is_err());
+        assert!(apply_config_key(&mut cfg, "tui.status_line", "bogus").is_err());
+        assert!(apply_config_key(&mut cfg, "tui.notify_on", "bogus").is_err());
+        assert!(apply_config_key(&mut cfg, "routing.escalate.on", "vibes").is_err());
+        assert!(apply_config_key(&mut cfg, "routing.escalate.return_on", "always").is_err());
+        assert!(apply_config_key(&mut cfg, "history.persistence", "forever").is_err());
+        assert!(apply_config_key(&mut cfg, "telemetry.otlp_headers", "broken").is_err());
+        assert!(apply_config_key(&mut cfg, "code.timeout_ms", "0").is_err());
+        assert!(apply_config_key(&mut cfg, "code.memory_mb", "0").is_err());
+    }
+
+    /// The `KA_*` env layer is order-independent: paired classifier
+    /// thresholds apply together and validate once after all keys land.
+    #[test]
+    fn ka_env_layer_is_deterministic_and_validates_once() {
+        // Unsorted input that used to fail when HARD landed before SOFT:
+        // HARD=0.20 < default SOFT=0.45.
+        let vars = vec![
+            (
+                "KA_CLASSIFIER__HARD_DENY_THRESHOLD".to_string(),
+                "0.20".to_string(),
+            ),
+            (
+                "KA_CLASSIFIER__SOFT_DENY_THRESHOLD".to_string(),
+                "0.10".to_string(),
+            ),
+            ("KA_TUI__MOUSE".to_string(), "native".to_string()),
+        ];
+        let mut cfg = Config::default();
+        apply_ka_env_layer(&mut cfg, &vars).unwrap();
+        assert!((cfg.classifier.soft_deny_threshold.unwrap() - 0.10).abs() < 1e-9);
+        assert!((cfg.classifier.hard_deny_threshold.unwrap() - 0.20).abs() < 1e-9);
+        assert_eq!(cfg.tui.mouse, Some(ka_engine::config::MouseMode::Native));
+
+        // Inverted merged thresholds still fail after the final validate.
+        let bad = vec![
+            (
+                "KA_CLASSIFIER__SOFT_DENY_THRESHOLD".to_string(),
+                "0.90".to_string(),
+            ),
+            (
+                "KA_CLASSIFIER__HARD_DENY_THRESHOLD".to_string(),
+                "0.20".to_string(),
+            ),
+        ];
+        let mut cfg = Config::default();
+        let err = apply_ka_env_layer(&mut cfg, &bad).unwrap_err();
+        assert!(err.contains("hard_deny_threshold"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod wp04b_restore_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    fn user_message(content: &str) -> ka_strand::Record {
+        ka_strand::Record::Message {
+            id: ka_strand::new_record_id(),
+            role: ka_strand::Role::User,
+            content: content.to_string(),
+            calls: Vec::new(),
+            results: Vec::new(),
+            thinking: None,
+            images: Vec::new(),
+        }
+    }
+
+    /// Headless restore refuses when step 1 completed a non-idempotent
+    /// tool (Started+Finished) and the turn later crashed with no
+    /// unfinished intents left on disk.
+    #[test]
+    fn headless_restore_refuses_completed_mutating_step() {
+        let base = std::env::temp_dir().join(format!(
+            "ka-headless-restore-multistep-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        ka_strand::set_data_dir_override(Some(base.join("data")));
+
+        let mut strand = ka_strand::StrandFile::create(&dir, None).unwrap();
+        strand.append(user_message("edit a then read b")).unwrap();
+        strand
+            .record_tool_started("w1", "edit", "a.rs", false)
+            .unwrap();
+        strand
+            .record_tool_finished("w1", "edit", false, true)
+            .unwrap();
+        let path = strand.path().map(std::path::Path::to_path_buf).unwrap();
+        drop(strand);
+        let opened = ka_strand::StrandFile::open(&path).unwrap();
+        assert!(opened.unfinished_tool_intents().is_empty());
+        let err = headless_restore_prompt(&opened).unwrap_err();
+        assert!(err.contains("refused in headless mode"), "{err}");
+        assert!(err.contains("edit") && err.contains("a.rs"), "{err}");
+        assert!(err.contains("[completed]"), "{err}");
+        drop(opened);
+
+        // A clean dangling turn (no non-idempotent intents) restores.
+        let clean_dir = dir.join("clean");
+        std::fs::create_dir_all(&clean_dir).unwrap();
+        let mut clean = ka_strand::StrandFile::create(&clean_dir, None).unwrap();
+        clean.append(user_message("read only")).unwrap();
+        let clean_path = clean.path().map(std::path::Path::to_path_buf).unwrap();
+        drop(clean);
+        let opened = ka_strand::StrandFile::open(&clean_path).unwrap();
+        assert_eq!(
+            headless_restore_prompt(&opened).unwrap(),
+            "read only".to_string()
+        );
+        drop(opened);
+
+        ka_strand::set_data_dir_override(None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

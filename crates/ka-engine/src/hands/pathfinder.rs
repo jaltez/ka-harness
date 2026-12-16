@@ -88,6 +88,9 @@ impl Hand for PathfinderHand {
         ctx: &'a HandContext,
     ) -> Pin<Box<dyn Future<Output = ToolOutput> + Send + 'a>> {
         Box::pin(async move {
+            if crate::conventions::bare_mode() {
+                return ToolOutput::err("pathfinder: unavailable in safe mode");
+            }
             let Some(query) = args.get("query").and_then(Value::as_str) else {
                 return ToolOutput::err("pathfinder: missing required 'query'");
             };

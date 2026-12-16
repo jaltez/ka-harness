@@ -11790,6 +11790,7 @@ fn apply_event(
                     ka_protocol::Stop::Done => "done",
                     ka_protocol::Stop::Aborted => "aborted",
                     ka_protocol::Stop::Length => "length",
+                    ka_protocol::Stop::MaxSteps => "max_steps",
                     ka_protocol::Stop::Error => "error",
                 };
                 fire_notifications("turn_finished", stop_label);
@@ -11807,6 +11808,12 @@ fn apply_event(
                         '◑',
                         SummaryTone::Warn,
                         format!("stopped at output limit{tail}"),
+                        None,
+                    ),
+                    ka_protocol::Stop::MaxSteps => (
+                        '◑',
+                        SummaryTone::Warn,
+                        format!("stopped at max steps{tail}"),
                         None,
                     ),
                     ka_protocol::Stop::Error => match last_error.take() {
@@ -11848,6 +11855,9 @@ fn apply_event(
                     ka_protocol::Stop::Done => format!("done · {}", fmt_dur(elapsed)),
                     ka_protocol::Stop::Aborted => "aborted".to_string(),
                     ka_protocol::Stop::Length => format!("stopped · {}", fmt_dur(elapsed)),
+                    ka_protocol::Stop::MaxSteps => {
+                        format!("max steps · {}", fmt_dur(elapsed))
+                    }
                     ka_protocol::Stop::Error => "failed".to_string(),
                 };
                 let mut out = std::io::stdout().lock();

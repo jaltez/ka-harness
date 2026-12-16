@@ -196,6 +196,9 @@ pub enum Stop {
     Done,
     /// Output hit the model's output limit.
     Length,
+    /// The turn hit the configured `max_steps` tool-step cap before the
+    /// model produced a final reply.
+    MaxSteps,
     /// The user aborted mid-turn.
     Aborted,
     /// The turn ended in an error.
