@@ -1,9 +1,11 @@
 //! The todo hand: the model's live plan, mirrored to surfaces as
 //! [`ka_protocol::Event::Todos`]. Each call REPLACES the whole list — the
-//! model sends every item with its current state, so there is no merge
-//! logic to drift. The normalized list lands in a shared slot; the voice
-//! forwards it to surfaces after execution (the hand itself has no event
-//! channel by design).
+//! model sends every item with its current state (`pending`,
+//! `in_progress`, `blocked`, `done`), so there is no merge logic to
+//! drift. The normalized list lands in a shared slot; the voice forwards
+//! it to surfaces after execution and persists an `x.ka.todos` strand
+//! snapshot so the plan survives session resume (the hand itself has no
+//! event channel by design).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -58,6 +60,8 @@ pub fn normalize(args: &Value) -> Result<Vec<ka_protocol::TodoItem>, String> {
         let text: String = text.chars().take(MAX_TEXT).collect();
         let state = match item.get("state").and_then(Value::as_str) {
             Some("done") => ka_protocol::TodoState::Done,
+            Some("in_progress") => ka_protocol::TodoState::InProgress,
+            Some("blocked") => ka_protocol::TodoState::Blocked,
             _ => ka_protocol::TodoState::Pending,
         };
         let confidence = match item.get("confidence") {
@@ -103,9 +107,13 @@ pub fn confidence_spikes(
     next.iter()
         .filter(|n| n.state == ka_protocol::TodoState::Done)
         .filter_map(|n| {
-            let p = prev
-                .iter()
-                .find(|p| p.text == n.text && p.state == ka_protocol::TodoState::Pending)?;
+            let p = prev.iter().find(|p| {
+                p.text == n.text
+                    && matches!(
+                        p.state,
+                        ka_protocol::TodoState::Pending | ka_protocol::TodoState::InProgress
+                    )
+            })?;
             let (Some(lo), Some(hi)) = (p.confidence, n.confidence) else {
                 return None;
             };
@@ -124,10 +132,11 @@ impl Hand for TodoHand {
         HandDef {
             name: "todo".into(),
             description: "Maintain your live todo list for the session sidebar. Each call \
-replaces the WHOLE list: send every item with its state (`pending` or `done`) and your \
-confidence 0–100 — rate an item when you assign it, and re-rate it when you mark it done \
-(let verification raise it step by step, don't just declare 100). An empty list clears \
-it. Keep it current on multi-step tasks."
+replaces the WHOLE list: send every item with its state (`pending`, `in_progress`, \
+`blocked`, or `done`) and your confidence 0–100 — rate an item when you assign it, and \
+re-rate it when you mark it done (let verification raise it step by step, don't just \
+declare 100). The list is persisted on the strand so it survives session resume. An \
+empty list clears it. Keep it current on multi-step tasks."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -139,7 +148,7 @@ it. Keep it current on multi-step tasks."
                             "type": "object",
                             "properties": {
                                 "text": { "type": "string", "maxLength": MAX_TEXT },
-                                "state": { "type": "string", "enum": ["pending", "done"] },
+                                "state": { "type": "string", "enum": ["pending", "in_progress", "blocked", "done"] },
                                 "confidence": { "type": "integer", "minimum": 0, "maximum": 100 }
                             },
                             "required": ["text", "state"]
@@ -321,6 +330,21 @@ mod tests {
         assert_eq!(items[0].state, ka_protocol::TodoState::Pending);
         let items = normalize(&json!({ "items": [{"text": "a"}] })).unwrap();
         assert_eq!(items[0].state, ka_protocol::TodoState::Pending);
+        let items = normalize(&json!({
+            "items": [
+                {"text": "active", "state": "in_progress"},
+                {"text": "waiting", "state": "blocked"},
+                {"text": "done", "state": "done"},
+            ]
+        }))
+        .unwrap();
+        assert_eq!(items[0].state, ka_protocol::TodoState::InProgress);
+        assert_eq!(items[1].state, ka_protocol::TodoState::Blocked);
+        assert_eq!(items[2].state, ka_protocol::TodoState::Done);
+        let serde = serde_json::to_string(&items[0]).unwrap();
+        assert!(serde.contains("\"in_progress\""), "{serde}");
+        let serde = serde_json::to_string(&items[1]).unwrap();
+        assert!(serde.contains("\"blocked\""), "{serde}");
     }
 
     #[test]

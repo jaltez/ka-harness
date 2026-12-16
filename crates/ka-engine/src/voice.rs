@@ -1057,6 +1057,7 @@ impl Voice {
             result.extend(hands);
         }
         self.hands = result;
+        self.specs_cache.lock().take();
     }
 
     /// The shared feature-toggle slot (engine bootstrap: hands that
@@ -7258,6 +7259,72 @@ fn compact_core_instructions(
     s
 }
 
+/// Default max inline size for one tool result (40 KiB) before the
+/// centralized spill hygiene pass parks the full text in `spill://`.
+pub const DEFAULT_INLINE_CAP: usize = 40 * 1024;
+/// Inline ceiling for `read` results (64 KiB) before spill hygiene kicks
+/// in — explicit line/byte ranges stay inline up to this cap.
+pub const READ_INLINE_CAP: usize = 64 * 1024;
+/// Tighter inline cap for `code` scripts and `team_read` bodies.
+pub const TIGHT_INLINE_CAP: usize = 8 * 1024;
+/// Head/tail excerpt budget used when hygiene spills an oversized result
+/// (matching `bash`'s own head 8 KiB + tail 32 KiB spill contract).
+const HYGIENE_HEAD_CAP: usize = 8 * 1024;
+const HYGIENE_TAIL_CAP: usize = 32 * 1024;
+
+/// Inline cap for a tool's result text.
+pub fn inline_cap_for(tool: &str) -> usize {
+    match tool {
+        "read" => READ_INLINE_CAP,
+        "code" | "team_read" => TIGHT_INLINE_CAP,
+        _ => DEFAULT_INLINE_CAP,
+    }
+}
+
+fn head_excerpt(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn tail_excerpt(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut start = text.len() - max;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_string()
+}
+
+/// Centralized post-execution output hygiene: when a tool's redacted text
+/// exceeds its inline cap and the hand did not already park a spill, write
+/// the full text to the spill store and replace the inline content with a
+/// head + tail excerpt plus a `spill://<id>` pointer.
+pub fn apply_output_hygiene(tool: &str, output: &mut ToolOutput, spill: &Spill) {
+    let cap = inline_cap_for(tool);
+    if output.spill.is_some() || output.content.len() <= cap {
+        return;
+    }
+    let full = std::mem::take(&mut output.content);
+    let Ok(ptr) = spill.park(&full) else {
+        output.content = full;
+        return;
+    };
+    let head = head_excerpt(&full, HYGIENE_HEAD_CAP);
+    let tail = tail_excerpt(&full, HYGIENE_TAIL_CAP);
+    let elided = full.len().saturating_sub(head.len() + tail.len());
+    output.content =
+        format!("{head}\n[…{elided} bytes elided…]\n{tail}\n[output capped; full output at {ptr}]");
+    output.spill = Some(ptr);
+}
+
 /// Execution phase for one approved call: post_tool_use hooks, the call
 /// itself (bash streams live previews), and one-way secret redaction.
 /// Runs concurrently for every approved call of a step; each call emits
@@ -7341,6 +7408,11 @@ async fn execute_approved(
         secret_touched = true;
     }
     output.content = redacted;
+    // centralized spill hygiene: oversized outputs from mcp/delegate/
+    // external_agent/web/read/grep/code_map/debug/monitor (and any other
+    // hand that did not park its own spill) are truncated inline with the
+    // full redacted text parked in spill://.
+    apply_output_hygiene(&call.tool, &mut output, &ctx.spill);
     (output, steering, secret_touched)
 }
 
@@ -7474,6 +7546,16 @@ async fn run_admitted_call(
     // rides out as a note so the user sees the re-check request too
     if call.tool == "todo" && !output.is_error {
         let items = todo.lock().clone();
+        // persist the whole-list snapshot on the strand so todos survive
+        // session resume (`x.ka.todos`; last snapshot wins)
+        if let Some(wal) = intent_wal {
+            let data = serde_json::to_value(&items).unwrap_or(serde_json::Value::Null);
+            let _ = wal.lock().append(ka_strand::Record::Custom {
+                id: ka_strand::new_record_id(),
+                ns: ka_strand::TODOS_NS.to_string(),
+                data,
+            });
+        }
         events.send(Event::Todos { items }).await.ok();
         for line in output
             .content
@@ -9136,6 +9218,32 @@ pub(crate) fn write_target_args(tool: &str, arguments: &serde_json::Value) -> Ve
             return paths;
         }
     }
+    if tool == "delete_file" {
+        return arguments
+            .get("path")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
+    }
+    if tool == "move_file" {
+        let mut out = Vec::new();
+        if let Some(from) = arguments
+            .get("from")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(from.to_string());
+        }
+        if let Some(to) = arguments
+            .get("to")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(to.to_string());
+        }
+        return out;
+    }
     let call = ToolCall {
         id: String::new(),
         tool: tool.to_string(),
@@ -9159,7 +9267,7 @@ pub(crate) fn read_target_args(tool: &str, arguments: &serde_json::Value) -> Vec
             .filter(|s| !s.is_empty())
             .map(|s| vec![s.to_string()])
             .unwrap_or_default(),
-        "symbols" | "definition" | "references" | "diagnostics" => arguments
+        "symbols" | "definition" | "references" | "diagnostics" | "lsp" => arguments
             .get("file")
             .or_else(|| arguments.get("path"))
             .and_then(serde_json::Value::as_str)
@@ -16626,5 +16734,69 @@ tool_dialect = "codex_patch"
         let normal = run_skill_shell_lines_with(&body, &dir, &launch, false).await;
         assert!(marker.exists(), "{normal}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn centralized_output_hygiene_caps_per_tool_and_parks_full_text() {
+        let spill = crate::hands::Spill::new();
+        let big = format!("HEAD-{}", "x".repeat(super::DEFAULT_INLINE_CAP + 500));
+        let full = format!("{big}TAIL");
+        let mut out = crate::hands::ToolOutput::ok(full.clone());
+        super::apply_output_hygiene("mcp_call", &mut out, &spill);
+        let ptr = out.spill.clone().expect("oversized output must spill");
+        assert!(out.content.contains(&ptr), "{}", out.content);
+        assert!(out.content.contains("bytes elided"), "{}", out.content);
+        assert!(out.content.contains("HEAD-"), "head kept");
+        assert!(out.content.contains("TAIL"), "tail kept");
+        let file = crate::hands::spills_root().join(ptr.trim_start_matches("spill://"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), full);
+        let _ = std::fs::remove_file(&file);
+
+        // read has a 64 KiB inline ceiling: 50 KiB stays inline, 70 KiB spills
+        let mut read_ok = crate::hands::ToolOutput::ok("r".repeat(50 * 1024));
+        super::apply_output_hygiene("read", &mut read_ok, &spill);
+        assert!(read_ok.spill.is_none(), "read <= 64 KiB stays inline");
+        let mut read_big = crate::hands::ToolOutput::ok("r".repeat(70 * 1024));
+        super::apply_output_hygiene("read", &mut read_big, &spill);
+        let ptr = read_big.spill.expect("read > 64 KiB spills");
+        let _ = std::fs::remove_file(
+            crate::hands::spills_root().join(ptr.trim_start_matches("spill://")),
+        );
+
+        // code/team_read keep their tighter 8 KiB caps
+        let mut code = crate::hands::ToolOutput::ok("c".repeat(9 * 1024));
+        super::apply_output_hygiene("code", &mut code, &spill);
+        let ptr = code.spill.expect("code > 8 KiB spills");
+        let _ = std::fs::remove_file(
+            crate::hands::spills_root().join(ptr.trim_start_matches("spill://")),
+        );
+        let mut team = crate::hands::ToolOutput::ok("t".repeat(9 * 1024));
+        super::apply_output_hygiene("team_read", &mut team, &spill);
+        let ptr = team.spill.expect("team_read > 8 KiB spills");
+        let _ = std::fs::remove_file(
+            crate::hands::spills_root().join(ptr.trim_start_matches("spill://")),
+        );
+
+        // already-spilled outputs are left untouched
+        let mut already = crate::hands::ToolOutput::ok("y".repeat(100 * 1024));
+        already.spill = Some("spill://already".to_string());
+        super::apply_output_hygiene("web_fetch", &mut already, &spill);
+        assert_eq!(already.spill.as_deref(), Some("spill://already"));
+        assert_eq!(already.content.len(), 100 * 1024);
+    }
+
+    #[test]
+    fn fs_ops_targets_reach_protected_and_contract_gates() {
+        assert_eq!(
+            super::write_target_args("delete_file", &serde_json::json!({"path": "a.txt"})),
+            vec!["a.txt"]
+        );
+        assert_eq!(
+            super::write_target_args(
+                "move_file",
+                &serde_json::json!({"from": "a.txt", "to": "b.txt"})
+            ),
+            vec!["a.txt", "b.txt"]
+        );
     }
 }

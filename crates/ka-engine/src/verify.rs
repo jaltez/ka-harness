@@ -146,18 +146,96 @@ pub fn now_ts_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// True when a `bash` command matches the configured `[verify] test` command
-/// (whitespace-normalized token equality; empty verify commands never match).
+/// True when a `bash` command matches the configured `[verify] test` command.
+/// Accepts leading env assignments (`RUST_LOG=info cargo test`), wrapper
+/// words (`env`/`time`/`command`), and flag/argument extensions after the
+/// verify prefix (`cargo test --workspace`, `cargo test -p ka-engine`),
+/// while rejecting shell operators/chains so a command that also mutates is
+/// never misclassified as a verification run.
 pub fn matches_verify_command(bash_cmd: &str, verify_test: &str) -> bool {
-    let mut test_tokens = verify_test.split_whitespace();
-    let Some(first_test) = test_tokens.next() else {
+    let raw_test: Vec<&str> = verify_test.split_whitespace().collect();
+    let test_tokens = &raw_test[skip_leading_env(&raw_test)..];
+    if test_tokens.is_empty() {
         return false;
-    };
-    let mut cmd_tokens = bash_cmd.split_whitespace();
-    let Some(first_cmd) = cmd_tokens.next() else {
+    }
+    let trimmed = bash_cmd.trim();
+    if has_unquoted_shell_operator(trimmed) {
         return false;
-    };
-    first_cmd == first_test && cmd_tokens.eq(test_tokens)
+    }
+    let cmd_tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let rest = &cmd_tokens[skip_leading_env(&cmd_tokens)..];
+    if rest.len() < test_tokens.len() {
+        return false;
+    }
+    rest[..test_tokens.len()] == test_tokens[..]
+}
+
+/// Index of the first real command token after leading `env`/`time`/
+/// `command` wrappers and `KEY=VALUE` environment assignments.
+fn skip_leading_env(tokens: &[&str]) -> usize {
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = tokens[idx];
+        if matches!(tok, "env" | "time" | "command") {
+            idx += 1;
+            continue;
+        }
+        if let Some((key, _)) = tok.split_once('=') {
+            let valid = !key.is_empty()
+                && key.bytes().enumerate().all(|(i, b)| {
+                    b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit())
+                });
+            if valid {
+                idx += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    idx
+}
+
+fn has_unquoted_shell_operator(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'|' | b';' | b'&' | b'<' | b'>' | b'`' | b'\n' => return true,
+            b'$' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => return true,
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// Produce a bounded single-line summary from verification command output.
@@ -193,9 +271,8 @@ pub fn classify_tool_call(
     verify_test: Option<&str>,
 ) -> Option<VerifyObservation> {
     match tool {
-        "edit" | "write" | "lsp_rename" | "lsp_actions" | "lsp_format" => {
-            (!is_error).then_some(VerifyObservation::Mutation)
-        }
+        "edit" | "write" | "delete_file" | "move_file" | "lsp_rename" | "lsp_actions"
+        | "lsp_format" => (!is_error).then_some(VerifyObservation::Mutation),
         // QuickJS scripts and ACP agents mutate through their own executors
         // (`ka.write`, subagent edits) — a successful call invalidates any
         // prior passing verification.
@@ -262,6 +339,25 @@ pub fn claims_completion_or_passing(text: &str) -> bool {
         "ready to merge",
         "ready to commit",
         "done",
+        // Spanish / multilingual completion claims
+        "todos los tests pasan",
+        "todos los tests pasaron",
+        "todas las pruebas pasan",
+        "todos los tests pasan correctamente",
+        "todo pasa",
+        "completado",
+        "completada",
+        "arreglado",
+        "arreglada",
+        "verificado",
+        "verificada",
+        "listo",
+        "lista",
+        "terminado",
+        "terminada",
+        "implementado",
+        "resuelto",
+        "funciona correctamente",
     ];
     const NEGATION_MARKERS: &[&str] = &[
         "not",
@@ -283,10 +379,23 @@ pub fn claims_completion_or_passing(text: &str) -> bool {
         "predates",
         "predate",
         "incomplete",
+        // Spanish negation / failure markers
+        "no",
+        "sin",
+        "falla",
+        "fallan",
+        "falló",
+        "fallo",
+        "error",
+        "errores",
+        "roto",
+        "incompleto",
+        "pendiente",
+        "todavía",
     ];
 
     for sentence in text.split(['.', '!', '?', '\n']) {
-        let lower = sentence.to_ascii_lowercase();
+        let lower = sentence.to_lowercase();
         let trimmed = lower.trim();
         if trimmed.is_empty() {
             continue;
@@ -400,13 +509,48 @@ mod tests {
     fn matches_verify_command_handles_whitespace_and_rejects_subsets() {
         assert!(matches_verify_command("cargo test", "cargo test"));
         assert!(matches_verify_command("  cargo   test\n", "cargo test"));
-        assert!(!matches_verify_command("cargo test --lib", "cargo test"));
+        assert!(matches_verify_command("cargo test --lib", "cargo test"));
+        assert!(matches_verify_command(
+            "cargo test --workspace -p ka-engine",
+            "cargo test"
+        ));
+        assert!(matches_verify_command(
+            "RUST_LOG=info cargo test --workspace",
+            "cargo test"
+        ));
+        assert!(matches_verify_command(
+            "env RUST_LOG=info cargo test",
+            "cargo test"
+        ));
         assert!(!matches_verify_command(
             "cargo test && echo hi",
             "cargo test"
         ));
+        assert!(!matches_verify_command(
+            "cargo test; rm -rf x",
+            "cargo test"
+        ));
+        assert!(!matches_verify_command(
+            "cargo test | tee log",
+            "cargo test"
+        ));
+        assert!(!matches_verify_command("cargo testing", "cargo test"));
         assert!(!matches_verify_command("cargo test", ""));
         assert!(!matches_verify_command("", "cargo test"));
+    }
+
+    #[test]
+    fn multilingual_completion_claims_are_detected() {
+        assert!(claims_completion_or_passing("Todos los tests pasan."));
+        assert!(claims_completion_or_passing("El cambio quedó completado."));
+        assert!(claims_completion_or_passing("Arreglado y verificado."));
+        assert!(claims_completion_or_passing("Listo, todo funciona."));
+        assert!(!claims_completion_or_passing(
+            "No todos los tests pasan todavía."
+        ));
+        assert!(!claims_completion_or_passing(
+            "El arreglo está incompleto y falla."
+        ));
     }
 
     #[test]

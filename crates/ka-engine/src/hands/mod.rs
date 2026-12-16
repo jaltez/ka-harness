@@ -22,11 +22,13 @@ pub mod bashp;
 pub mod debug;
 pub mod edit;
 pub mod external_acp;
+pub mod fs_ops;
 pub mod generate_image;
 pub mod git;
 pub mod git_snapshots;
 pub mod glob;
 pub mod grep;
+pub mod history;
 pub mod jobs;
 pub mod lsp_tools;
 pub mod lsp_write;
@@ -593,10 +595,12 @@ pub fn registry_with_pathfinder(
     todos: todo::TodoSlot,
     tables: Tables,
 ) -> Vec<std::sync::Arc<dyn Hand>> {
-    vec![
+    let mut hands: Vec<std::sync::Arc<dyn Hand>> = vec![
         std::sync::Arc::new(read::ReadHand),
         std::sync::Arc::new(edit::EditHand),
         std::sync::Arc::new(write::WriteHand),
+        std::sync::Arc::new(fs_ops::DeleteFileHand),
+        std::sync::Arc::new(fs_ops::MoveFileHand::new()),
         std::sync::Arc::new(bash::BashHand::new(tables.session_env.clone())),
         std::sync::Arc::new(glob::GlobHand),
         std::sync::Arc::new(grep::GrepHand),
@@ -614,7 +618,11 @@ pub fn registry_with_pathfinder(
             tables.mcp_catalog,
         )),
         std::sync::Arc::new(context::ContextHand::new(tables.context)),
-    ]
+    ];
+    if let Some(index) = tables.history.clone().or_else(history::global_index) {
+        hands.push(std::sync::Arc::new(history::HistorySearchHand::new(index)));
+    }
+    hands
 }
 
 /// Shared mutable state behind the always-on hands: one bundle per
@@ -625,6 +633,9 @@ pub struct Tables {
     /// Auto-backgrounded bash jobs (bash hand promotes, jobs hand serves,
     /// the engine kills the rest at shutdown).
     pub jobs: std::sync::Arc<jobs::JobTable>,
+    /// Optional past-session search backend (injected by a surface with
+    /// the index crate; `ka-engine` keeps no dependency on it).
+    pub history: Option<std::sync::Arc<dyn history::HistoryIndex>>,
     /// Armed cron schedules (cron hand arms, engine tick fires).
     pub cron: std::sync::Arc<cron::CronTable>,
     /// Detached monitored processes (monitor hand serves, engine tick
@@ -654,6 +665,7 @@ impl Tables {
     pub fn new() -> Self {
         Self {
             jobs: std::sync::Arc::new(jobs::JobTable::new()),
+            history: None,
             cron: std::sync::Arc::new(cron::CronTable::new()),
             monitors: std::sync::Arc::new(monitor::MonitorTable::new()),
             checkpoints: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -662,6 +674,13 @@ impl Tables {
             context: std::sync::Arc::new(parking_lot::Mutex::new(context::ContextState::default())),
             session_env: Default::default(),
         }
+    }
+
+    /// Attach a past-session search backend; the registry then exposes
+    /// the `history_search` hand.
+    pub fn with_history_index(mut self, index: std::sync::Arc<dyn history::HistoryIndex>) -> Self {
+        self.history = Some(index);
+        self
     }
 }
 
@@ -815,12 +834,14 @@ mod tests {
         let names: Vec<String> = with.iter().map(|h| h.def().name).collect();
         assert_eq!(
             names.len(),
-            base.len() + 8,
-            "code_map + todo + jobs + checkpoint + cron + monitor + tool_search + context grow the registry"
+            base.len() + 10,
+            "code_map + todo + jobs + checkpoint + cron + monitor + tool_search + context + delete_file + move_file grow the registry"
         );
         assert!(names.iter().any(|n| n == "code_map"), "names: {names:?}");
         assert!(names.iter().any(|n| n == "todo"), "names: {names:?}");
         assert!(names.iter().any(|n| n == "context"), "names: {names:?}");
+        assert!(names.iter().any(|n| n == "delete_file"), "names: {names:?}");
+        assert!(names.iter().any(|n| n == "move_file"), "names: {names:?}");
 
         assert_eq!(registry().len(), with.len(), "both registries match");
         let todo = with.iter().find(|h| h.def().name == "todo").unwrap();

@@ -251,7 +251,17 @@ fn read_structural(
         Ok(t) => t,
         Err(e) => return ToolOutput::err(format!("read {}: {e}", path.display())),
     };
-    let lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let lines: Vec<String> = text
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            if i == 0 {
+                l.strip_prefix('\u{FEFF}').unwrap_or(l).to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
     let (source, syms) = match lsp_syms {
         Some(s) if !s.is_empty() => ("lsp", s),
         _ => ("scan", heuristic_outline(path, &lines)),
@@ -666,6 +676,67 @@ fn read_line_capped<R: BufRead>(
     Ok(n)
 }
 
+/// Read up to `max` leading bytes of a file (binary sniffing / magic).
+pub(crate) fn file_head(path: &std::path::Path, max: usize) -> Vec<u8> {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut buf = vec![0u8; max];
+    let n = f.read(&mut buf).unwrap_or(0);
+    buf.truncate(n);
+    buf
+}
+
+/// Binary sniff: NUL byte anywhere or a high control-byte ratio (>10%)
+/// marks a file binary. Invalid UTF-8 alone is not binary (lossy line
+/// decoding stays supported for files with one bad byte).
+pub(crate) fn looks_binary(head: &[u8]) -> bool {
+    if head.is_empty() {
+        return false;
+    }
+    if head.contains(&0) {
+        return true;
+    }
+    let control = head
+        .iter()
+        .filter(|&&b| matches!(b, 0x01..=0x08 | 0x0B | 0x0E..=0x1F | 0x7F))
+        .count();
+    control * 10 > head.len()
+}
+
+/// Concise magic-type summary for binary refusal messages.
+pub(crate) fn magic_type(head: &[u8]) -> &'static str {
+    if head.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        "PNG image"
+    } else if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "JPEG image"
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        "GIF image"
+    } else if head.len() >= 12 && head.starts_with(b"RIFF") && &head[8..12] == b"WEBP" {
+        "WebP image"
+    } else if head.starts_with(b"%PDF-") {
+        "PDF document"
+    } else if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") {
+        "ZIP archive"
+    } else if head.starts_with(&[0x1f, 0x8b]) {
+        "gzip stream"
+    } else if head.starts_with(&[0x7F, b'E', b'L', b'F']) {
+        "ELF executable"
+    } else if head.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
+        || head.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
+    {
+        "Mach-O executable"
+    } else if head.starts_with(b"MZ") {
+        "PE executable"
+    } else if head.starts_with(b"\0asm") {
+        "WebAssembly module"
+    } else if head.starts_with(b"SQLite format 3\0") {
+        "SQLite database"
+    } else {
+        "binary data"
+    }
+}
+
 /// Blocking worker: the whole read — metadata, listing, minting, image
 /// sniffing/base64, rich-format extraction, line windowing.
 #[allow(clippy::too_many_arguments)]
@@ -715,7 +786,53 @@ fn read_blocking(
         crate::readers::Kind::Other => {}
     }
 
-    ledger.lock().mint(path, &meta);
+    // extension-driven rich text formats (notebooks, CSV/TSV previews)
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "ipynb" {
+        if meta.len() > PDF_RAW_CAP {
+            return ToolOutput::err(format!(
+                "read {}: notebook is {:.1} MB, over the {} MB read cap",
+                path.display(),
+                meta.len() as f64 / (1024.0 * 1024.0),
+                PDF_RAW_CAP / (1024 * 1024)
+            ));
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => return ToolOutput::err(format!("read {}: {e}", path.display())),
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        return match crate::readers::ipynb_text(&text) {
+            Ok(rendered) => {
+                ledger.lock().mint(path, &meta);
+                render_extracted(rendered, "notebook", offset, limit, spill)
+            }
+            Err(e) => ToolOutput::err(format!("read {}: {e}", path.display())),
+        };
+    }
+    if ext == "csv" || ext == "tsv" {
+        if meta.len() > PDF_RAW_CAP {
+            return ToolOutput::err(format!(
+                "read {}: table is {:.1} MB, over the {} MB read cap",
+                path.display(),
+                meta.len() as f64 / (1024.0 * 1024.0),
+                PDF_RAW_CAP / (1024 * 1024)
+            ));
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => return ToolOutput::err(format!("read {}: {e}", path.display())),
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let delim = if ext == "tsv" { '\t' } else { ',' };
+        let preview = crate::readers::table_preview(&text, delim);
+        ledger.lock().mint(path, &meta);
+        return ToolOutput::ok(preview);
+    }
 
     // image files: sniff by magic bytes, cap size, return a
     // placeholder plus the base64 payload for the vision wire
@@ -735,6 +852,7 @@ fn read_blocking(
         };
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
         let kb = bytes.len().div_ceil(1024);
+        ledger.lock().mint(path, &meta);
         return ToolOutput {
             content: format!("[image {name} {kb}KB]\n"),
             is_error: false,
@@ -745,6 +863,19 @@ fn read_blocking(
             }],
         };
     }
+
+    // binary guard: sniff the first 8 KiB before lossy decoding; a
+    // refused binary file is never minted into the edit ledger.
+    let head = file_head(path, 8192);
+    if looks_binary(&head) {
+        return ToolOutput::err(format!(
+            "read {}: binary file ({}; {}) — refusing to render bytes as text",
+            path.display(),
+            magic_type(&head),
+            human_bytes(meta.len() as usize)
+        ));
+    }
+    ledger.lock().mint(path, &meta);
 
     // stream the file line by line: never materialize the whole text,
     // keep only the requested window (lossy per line — one bad byte
@@ -770,6 +901,11 @@ fn read_blocking(
                 line.pop();
                 if line.ends_with('\r') {
                     line.pop();
+                }
+            }
+            if total == 0 {
+                if let Some(rest) = line.strip_prefix('\u{FEFF}') {
+                    line = rest.to_string();
                 }
             }
             window.push(line);
@@ -1558,6 +1694,113 @@ mod tests {
         let atlas = working_set_atlas(&dir, std::slice::from_ref(&src), 8, 8);
         assert!(atlas.contains("sample.rs"), "{atlas}");
         assert!(atlas.contains("Engine::run"), "{atlas}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn binary_guard_refuses_and_does_not_mint_ledger() {
+        let dir = std::env::temp_dir().join(format!("ka-read-binary-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blob.bin");
+        let mut bytes = vec![0x7F, b'E', b'L', b'F', 0, 1, 2, 3];
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        bytes.resize(1024, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        let ctx = ctx_for(&dir);
+        let out = ReadHand.execute(&json!({"path": "blob.bin"}), &ctx).await;
+        assert!(out.is_error, "{}", out.content);
+        assert!(out.content.contains("binary"), "{}", out.content);
+        assert!(
+            out.content.contains("ELF"),
+            "magic summary: {}",
+            out.content
+        );
+        assert!(
+            !ctx.ledger.lock().is_tracked(&path),
+            "refused binary must NOT be minted into the edit ledger"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reads_jupyter_notebook_cells_and_omits_image_outputs() {
+        let dir = std::env::temp_dir().join(format!("ka-read-ipynb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let notebook = serde_json::json!({
+            "cells": [
+                {"cell_type": "markdown", "metadata": {}, "source": ["# Title\n", "some **markdown**"]},
+                {"cell_type": "code", "execution_count": 1, "metadata": {},
+                 "source": ["print('hello')\n", "x = 1"],
+                 "outputs": [
+                    {"output_type": "stream", "name": "stdout", "text": ["hello\n"]},
+                    {"output_type": "display_data", "metadata": {}, "data": {
+                        "image/png": "iVBORw0KGgoAAAANSUhEUg==",
+                        "text/plain": ["<Figure>"]
+                    }}
+                 ]}
+            ],
+            "metadata": {"kernelspec": {"language": "python"}},
+            "nbformat": 4, "nbformat_minor": 5
+        });
+        std::fs::write(
+            dir.join("demo.ipynb"),
+            serde_json::to_string(&notebook).unwrap(),
+        )
+        .unwrap();
+        let ctx = ctx_for(&dir);
+        let out = ReadHand.execute(&json!({"path": "demo.ipynb"}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("# Title"), "{}", out.content);
+        assert!(out.content.contains("some **markdown**"), "{}", out.content);
+        assert!(out.content.contains("print('hello')"), "{}", out.content);
+        assert!(out.content.contains("hello"), "{}", out.content);
+        assert!(
+            out.content.contains("[image output omitted"),
+            "{}",
+            out.content
+        );
+        assert!(ctx.ledger.lock().is_tracked(&dir.join("demo.ipynb")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reads_csv_as_aligned_preview_with_row_count() {
+        let dir = std::env::temp_dir().join(format!("ka-read-csv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("data.csv"), "name,age\nAlice,30\n\"Bob, Jr.\",4\n").unwrap();
+        let ctx = ctx_for(&dir);
+        let out = ReadHand.execute(&json!({"path": "data.csv"}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("name"), "{}", out.content);
+        assert!(out.content.contains("Alice"), "{}", out.content);
+        assert!(out.content.contains("Bob, Jr."), "{}", out.content);
+        assert!(out.content.contains("3 rows total"), "{}", out.content);
+        assert!(out.content.contains("2 data rows"), "{}", out.content);
+        assert!(
+            out.content.contains("-+-"),
+            "aligned separator: {}",
+            out.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn strips_utf8_bom_from_first_line_for_hash_anchors() {
+        let dir = std::env::temp_dir().join(format!("ka-read-bom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bom.txt");
+        std::fs::write(&path, "\u{FEFF}first\nsecond\n").unwrap();
+        let ctx = ctx_for(&dir);
+        let out = ReadHand
+            .execute(&json!({"path": "bom.txt", "hashes": true}), &ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let expected = format!("1:{}\tfirst\n", line_hash("first"));
+        assert!(out.content.starts_with(&expected), "got: {}", out.content);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -300,6 +300,267 @@ dedup_consecutive = true
 max_lines = 35
 
 [[filters]]
+name = "docker_build"
+command_prefixes = [
+    "docker build",
+    "docker buildx build",
+    "docker compose build",
+    "podman build",
+    "buildah bud",
+]
+min_lines = 15
+keep_prefixes = ["ERROR", "error", "failed", "FAILED", "Successfully", "exporting", "DONE"]
+keep_contains = [
+    "ERROR:",
+    "error:",
+    "failed to",
+    "Successfully built",
+    "Successfully tagged",
+    "naming to",
+    "writing image",
+    "exporting layers",
+]
+drop_prefixes = ["#"]
+drop_contains = ["CACHED", "extracting", "resolve docker.io"]
+dedup_consecutive = true
+max_lines = 50
+
+[[filters]]
+name = "make_cmake_ninja"
+command_prefixes = [
+    "make",
+    "cmake --build",
+    "cmake -S",
+    "cmake -B",
+    "cmake --install",
+    "ninja",
+    "ninja -C",
+    "meson compile",
+]
+min_lines = 25
+keep_prefixes = [
+    "error:",
+    "Error",
+    "ERROR",
+    "warning:",
+    "FAILED",
+    "-- Configuring done",
+    "-- Generating done",
+    "-- Build files have been written",
+]
+keep_contains = [
+    "error:",
+    "Error:",
+    "warning:",
+    "FAILED",
+    "Built target",
+]
+drop_prefixes = [
+    "[",
+    "Building ",
+    "Linking ",
+    "Scanning dependencies",
+    "make[",
+    "-- Installing:",
+    "-- Up-to-date:",
+]
+drop_contains = [
+    "Building CXX object",
+    "Building C object",
+    "Linking CXX",
+    "Generating ",
+]
+dedup_consecutive = true
+max_lines = 50
+
+[[filters]]
+name = "tsc_eslint_biome"
+command_prefixes = [
+    "tsc",
+    "npx tsc",
+    "bunx tsc",
+    "pnpm exec tsc",
+    "eslint",
+    "npx eslint",
+    "biome",
+    "npx biome",
+    "bunx biome",
+    "biome check",
+    "biome lint",
+]
+min_lines = 15
+keep_prefixes = [
+    "error TS",
+    "error ",
+    "warning ",
+    "✖",
+    "×",
+    "Checked ",
+    "Found ",
+    "problems",
+    "Diagnostics",
+]
+keep_contains = [
+    "error TS",
+    "✖",
+    "problems (",
+    "All checks passed",
+    "Checked ",
+]
+drop_prefixes = ["✓ ", "√ "]
+drop_contains = []
+dedup_consecutive = true
+max_lines = 50
+
+[[filters]]
+name = "ruff_mypy_uv"
+command_prefixes = [
+    "ruff",
+    "ruff check",
+    "ruff format",
+    "mypy",
+    "uv run ruff",
+    "uv run mypy",
+    "uv sync",
+    "uv pip install",
+    "uv pip compile",
+]
+min_lines = 15
+keep_prefixes = [
+    "error:",
+    "error[",
+    "warning:",
+    "Found ",
+    "Success:",
+    "All checks passed",
+    "Would reformat:",
+    "Built ",
+    "Resolved ",
+    "Installed ",
+]
+keep_contains = [
+    "error:",
+    "Success:",
+    "All checks passed",
+    "Found ",
+    "Would reformat",
+]
+drop_prefixes = ["   Building ", " Downloading ", "  Downloading "]
+drop_contains = []
+dedup_consecutive = true
+max_lines = 50
+
+[[filters]]
+name = "kubectl_terraform"
+command_prefixes = [
+    "kubectl",
+    "terraform",
+    "tofu",
+    "helm",
+]
+min_lines = 15
+keep_prefixes = [
+    "Error",
+    "error",
+    "Warning",
+    "Plan:",
+    "Apply complete",
+    "No changes",
+    "Destroy complete",
+    "NAME",
+    "STATUS",
+    "REVISION",
+    "deployed",
+    "STATUS:",
+]
+keep_contains = [
+    "Error",
+    "error:",
+    "Warning:",
+    "Plan:",
+    "Apply complete",
+    "No changes",
+    "created",
+    "destroyed",
+    "changed",
+    "failed",
+]
+drop_prefixes = [
+    "Still creating",
+    "Still destroying",
+    "Still waiting",
+    "Waiting for",
+    "at ",
+]
+drop_contains = []
+dedup_consecutive = true
+max_lines = 50
+
+[[filters]]
+name = "git_diff"
+command_prefixes = [
+    "git diff",
+    "git show",
+    "git patch",
+]
+min_lines = 40
+keep_prefixes = [
+    "diff --git ",
+    "index ",
+    "--- ",
+    "+++ ",
+    "@@",
+    "+",
+    "-",
+]
+keep_contains = ["error:", "warning:"]
+drop_prefixes = []
+drop_contains = []
+dedup_consecutive = true
+max_lines = 120
+
+[[filters]]
+name = "gh_cli"
+command_prefixes = [
+    "gh pr",
+    "gh issue",
+    "gh run",
+    "gh workflow",
+    "gh repo",
+    "gh release",
+    "gh api",
+    "gh auth",
+]
+min_lines = 15
+keep_prefixes = [
+    "NAME",
+    "TITLE",
+    "STATE",
+    "STATUS",
+    "NUMBER",
+    "#",
+    "✓",
+    "✗",
+    "ERROR",
+    "error",
+    "Warning",
+    "failed",
+]
+keep_contains = [
+    "Creating ",
+    "Created ",
+    "Merged ",
+    "closed",
+    "opened",
+    "failed",
+    "error",
+]
+drop_prefixes = ["  ✓ ", "  ✓  "]
+drop_contains = []
+dedup_consecutive = true
+max_lines = 45
+
+[[filters]]
 name = "ls_long"
 command_prefixes = [
     "ls -l",

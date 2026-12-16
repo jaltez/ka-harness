@@ -4236,10 +4236,12 @@ fn todos_rows(sidebar: &SidebarState, width: usize) -> Vec<ratatui::text::Line<'
     let done_style = Style::new()
         .fg(crate::palette::FAINT)
         .add_modifier(Modifier::CROSSED_OUT);
-    let first_pending = sidebar
-        .todos
-        .iter()
-        .position(|t| t.state == ka_protocol::TodoState::Pending);
+    let first_pending = sidebar.todos.iter().position(|t| {
+        matches!(
+            t.state,
+            ka_protocol::TodoState::Pending | ka_protocol::TodoState::InProgress
+        )
+    });
     sidebar
         .todos
         .iter()
@@ -4248,6 +4250,20 @@ fn todos_rows(sidebar: &SidebarState, width: usize) -> Vec<ratatui::text::Line<'
             ka_protocol::TodoState::Done => TuiLine::from(vec![
                 Span::styled("\u{2713} ", done_style),
                 Span::styled(trunc_cols(&t.text, width.saturating_sub(2)), done_style),
+            ]),
+            ka_protocol::TodoState::InProgress => TuiLine::from(vec![
+                Span::styled("\u{25d0} ".to_string(), crate::palette::ACCENT_BOLD),
+                Span::styled(
+                    trunc_cols(&t.text, width.saturating_sub(2)),
+                    crate::palette::ACCENT_BOLD,
+                ),
+            ]),
+            ka_protocol::TodoState::Blocked => TuiLine::from(vec![
+                Span::styled("\u{25a0} ".to_string(), crate::palette::WARN),
+                Span::styled(
+                    trunc_cols(&t.text, width.saturating_sub(2)),
+                    crate::palette::WARN,
+                ),
             ]),
             // the first pending item is "next": filled accent bullet
             ka_protocol::TodoState::Pending if Some(i) == first_pending => TuiLine::from(vec![

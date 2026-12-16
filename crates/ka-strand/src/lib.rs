@@ -1706,6 +1706,10 @@ pub const VERIFY_RUN_NS: &str = "x.ka.verify_run";
 /// Engine-reserved `x.ka.*` prefix.
 pub const AUX_CALL_NS: &str = "x.ka.aux_call";
 
+/// Namespace of persisted todo-list snapshots (`x.ka.todos`):
+/// engine-reserved `x.ka.*` prefix; the last snapshot wins on resume.
+pub const TODOS_NS: &str = "x.ka.todos";
+
 /// Namespace of prompt cache-break diagnostics (`x.ka.cache_break`): the
 /// voice appends one whenever a request's system prompt or tool catalog
 /// changed since the previous request on a caching dialect.

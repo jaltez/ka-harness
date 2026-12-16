@@ -4,14 +4,14 @@
 //!
 //! Scope of v1 (deliberate, documented for the model):
 //! - **PDF**: text extraction only. Objects are found by scanning the
-//!   classic `N G obj … endobj` form (xref is not needed); page order
-//!   comes from the catalog → `/Pages` → `/Kids` tree, and page text
-//!   from the `/Contents` streams' `Tj`/`TJ` operators with
-//!   FlateDecode inflation. No images, no embedded fonts, no ToUnicode
-//!   CMaps (strings decode as UTF-16BE hex / UTF-8 / Latin-1
-//!   fallback). Encrypted PDFs are refused with a clear error; a file
-//!   whose page tree cannot be resolved falls back to all text-like
-//!   streams in object order, flagged in the output.
+//!   classic `N G obj … endobj` form plus compressed `/ObjStm` object
+//!   streams (xref is not needed); page order comes from the catalog →
+//!   `/Pages` → `/Kids` tree, and page text from the `/Contents`
+//!   streams' `Tj`/`TJ` operators with FlateDecode inflation and basic
+//!   `ToUnicode` CMap hex mappings when present (otherwise UTF-16BE
+//!   hex / UTF-8 / Latin-1 fallback). Encrypted PDFs are refused with a
+//!   clear error; a file whose page tree cannot be resolved falls back
+//!   to all text-like streams in object order, flagged in the output.
 //! - **ZIP family** (`.zip`, `.jar`, `.apk`, `.whl`, … — anything with
 //!   the `PK` magic): own local-header + central-directory parser.
 //!   Store + deflate entries only (flate2 raw deflate); no zip64, no
@@ -20,10 +20,13 @@
 //! - **tar**: USTAR/GNU header parsing with checksum validation,
 //!   including GNU long-name (`L`) entries. `.tar.gz`/`.tgz` decompress
 //!   through gzip (multi-member) first.
-//! - **DOCX/PPTX/XLSX/EPUB/Jupyter notebooks/SQLite** are OUT of scope
-//!   for v1: they are containers this module can only list as raw
-//!   members (a `.docx` read lists its XML parts) — no semantic
-//!   extraction.
+//! - **Jupyter notebooks**: `.ipynb` JSON is rendered as markdown + code
+//!   cells with text/error outputs; base64 image/SVG outputs are replaced
+//!   by `[image output omitted, N bytes]`.
+//! - **CSV/TSV**: clean aligned table preview (header row + row count).
+//! - **DOCX/PPTX/XLSX/EPUB/SQLite** are OUT of scope: they are containers
+//!   this module can only list as raw members (a `.docx` read lists its
+//!   XML parts) — no semantic extraction.
 //!
 //! Archives are never minted into the read ledger by the hand (they
 //! are not edit targets); PDFs are regular files and are.
@@ -64,6 +67,242 @@ pub fn classify(head: &[u8]) -> Kind {
     } else {
         Kind::Other
     }
+}
+
+// -------------------------------------------------------- notebook/table
+
+fn source_text(v: Option<&serde_json::Value>) -> String {
+    match v {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(items)) => {
+            let mut out = String::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    out.push_str(s);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+/// Render a Jupyter `.ipynb` JSON document as readable markdown/code cells.
+pub fn ipynb_text(json_text: &str) -> Result<String, String> {
+    let v: serde_json::Value = serde_json::from_str(json_text)
+        .map_err(|e| format!("not a valid Jupyter notebook JSON: {e}"))?;
+    let cells = v
+        .get("cells")
+        .and_then(|c| c.as_array())
+        .ok_or_else(|| "Jupyter notebook has no `cells` array".to_string())?;
+    let lang = v
+        .get("metadata")
+        .and_then(|m| m.get("kernelspec"))
+        .and_then(|k| k.get("language"))
+        .and_then(|l| l.as_str())
+        .unwrap_or("python");
+    let mut out = format!("# Notebook ({} cells)\n\n", cells.len());
+    for (idx, cell) in cells.iter().enumerate() {
+        let kind = cell
+            .get("cell_type")
+            .and_then(|s| s.as_str())
+            .unwrap_or("cell");
+        out.push_str(&format!("## Cell {} [{}]\n", idx + 1, kind));
+        let source = source_text(cell.get("source"));
+        if kind == "code" {
+            out.push_str(&format!("```{lang}\n"));
+            out.push_str(&source);
+            if !source.is_empty() && !source.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("```\n");
+            if let Some(outputs) = cell.get("outputs").and_then(|o| o.as_array()) {
+                for output in outputs {
+                    let otype = output
+                        .get("output_type")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    match otype {
+                        "stream" => {
+                            let text = source_text(output.get("text"));
+                            if !text.trim().is_empty() {
+                                out.push_str("[output]\n");
+                                out.push_str(&text);
+                                if !text.ends_with('\n') {
+                                    out.push('\n');
+                                }
+                            }
+                        }
+                        "error" => {
+                            let ename = output
+                                .get("ename")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("Error");
+                            let evalue =
+                                output.get("evalue").and_then(|s| s.as_str()).unwrap_or("");
+                            out.push_str(&format!("[error] {ename}: {evalue}\n"));
+                        }
+                        "execute_result" | "display_data" => {
+                            let Some(data) = output.get("data").and_then(|d| d.as_object()) else {
+                                continue;
+                            };
+                            if let Some(tp) = data.get("text/plain") {
+                                let text = source_text(Some(tp));
+                                if !text.trim().is_empty() {
+                                    out.push_str("[output]\n");
+                                    out.push_str(&text);
+                                    if !text.ends_with('\n') {
+                                        out.push('\n');
+                                    }
+                                }
+                            }
+                            for key in [
+                                "image/png",
+                                "image/jpeg",
+                                "image/gif",
+                                "image/webp",
+                                "image/svg+xml",
+                            ] {
+                                if let Some(val) = data.get(key) {
+                                    let raw_len = val
+                                        .as_str()
+                                        .map(str::len)
+                                        .unwrap_or_else(|| source_text(Some(val)).len());
+                                    let bytes = if key == "image/svg+xml" {
+                                        raw_len
+                                    } else {
+                                        raw_len.saturating_mul(3) / 4
+                                    };
+                                    out.push_str(&format!(
+                                        "[image output omitted, {bytes} bytes]\n"
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else {
+            out.push_str(&source);
+            if !source.is_empty() && !source.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        out.push('\n');
+    }
+    if cells.is_empty() {
+        out.push_str("(notebook contains no cells)\n");
+    }
+    Ok(out)
+}
+
+fn parse_delimited(text: &str, delim: char) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+            continue;
+        }
+        if c == '"' && field.is_empty() {
+            in_quotes = true;
+        } else if c == delim {
+            row.push(std::mem::take(&mut field));
+        } else if c == '\n' || c == '\r' {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            row.push(std::mem::take(&mut field));
+            rows.push(std::mem::take(&mut row));
+        } else {
+            field.push(c);
+        }
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
+}
+
+/// Render a clean aligned CSV/TSV table preview: header row, separator,
+/// bounded data rows, and a row/column count trailer.
+pub fn table_preview(text: &str, delim: char) -> String {
+    const MAX_ROWS: usize = 50;
+    const MAX_COLS: usize = 20;
+    const CELL_WIDTH: usize = 40;
+    let rows = parse_delimited(text, delim);
+    if rows.is_empty() {
+        return "(empty table)\n".to_string();
+    }
+    let total_rows = rows.len();
+    let data_rows = total_rows.saturating_sub(1);
+    let header = &rows[0];
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0).min(MAX_COLS);
+    if cols == 0 {
+        return "(empty table)\n".to_string();
+    }
+    let clip = |s: &str| -> String {
+        let trimmed = s.trim_end_matches('\r').replace('\n', " ");
+        if trimmed.chars().count() > CELL_WIDTH {
+            let cut: String = trimmed.chars().take(CELL_WIDTH - 1).collect();
+            format!("{cut}…")
+        } else {
+            trimmed
+        }
+    };
+    let cell =
+        |r: &Vec<String>, c: usize| -> String { r.get(c).map(|s| clip(s)).unwrap_or_default() };
+    let mut widths = vec![0usize; cols];
+    for (r_idx, row) in rows.iter().take(MAX_ROWS + 1).enumerate() {
+        let _ = r_idx;
+        for (c, w) in widths.iter_mut().enumerate() {
+            *w = (*w).max(cell(row, c).chars().count());
+        }
+    }
+    for w in &mut widths {
+        *w = (*w).max(1);
+    }
+    let render_row = |row: &Vec<String>| -> String {
+        let mut parts = Vec::with_capacity(cols);
+        for (c, width) in widths.iter().enumerate() {
+            let text = cell(row, c);
+            let pad = width.saturating_sub(text.chars().count());
+            parts.push(format!("{text}{}", " ".repeat(pad)));
+        }
+        parts.join(" | ").trim_end().to_string()
+    };
+    let mut out = String::new();
+    out.push_str(&render_row(header));
+    out.push('\n');
+    let sep: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
+    out.push_str(&sep.join("-+-"));
+    out.push('\n');
+    let shown = data_rows.min(MAX_ROWS);
+    for row in rows.iter().skip(1).take(MAX_ROWS) {
+        out.push_str(&render_row(row));
+        out.push('\n');
+    }
+    if data_rows > shown {
+        out.push_str(&format!("… {} more rows not shown\n", data_rows - shown));
+    }
+    out.push_str(&format!(
+        "({total_rows} rows total: header + {data_rows} data rows, {cols} columns)\n"
+    ));
+    out
 }
 
 // ------------------------------------------------------------------ inflate
@@ -286,6 +525,292 @@ fn scan_objects(bytes: &[u8]) -> Vec<PdfObj> {
     objs
 }
 
+/// Parse one decompressed `/ObjStm` payload into embedded [`PdfObj`]s.
+fn parse_object_stream(data: &[u8], dict: &str, out: &mut Vec<PdfObj>) {
+    let n = dict_value(dict, "N")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let first = dict_value(dict, "First")
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if n == 0 || first > data.len() {
+        return;
+    }
+    let header = String::from_utf8_lossy(&data[..first]);
+    let mut toks = header.split_whitespace();
+    let mut entries: Vec<(u32, usize)> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let Some(num) = toks.next().and_then(|s| s.parse::<u32>().ok()) else {
+            break;
+        };
+        let Some(off) = toks.next().and_then(|s| s.parse::<usize>().ok()) else {
+            break;
+        };
+        entries.push((num, first.saturating_add(off)));
+    }
+    for (i, (num, start)) in entries.iter().enumerate() {
+        let end = entries
+            .get(i + 1)
+            .map(|(_, off)| *off)
+            .unwrap_or(data.len())
+            .min(data.len());
+        if *start >= end || *start >= data.len() {
+            continue;
+        }
+        let body = &data[*start..end];
+        let text = String::from_utf8_lossy(body).into_owned();
+        out.push(PdfObj {
+            num: *num,
+            dict: text,
+            stream: None,
+            flated: false,
+        });
+    }
+}
+
+/// A basic ToUnicode CMap: code bytes → Unicode text.
+#[derive(Default)]
+struct PdfCmap {
+    map: HashMap<Vec<u8>, String>,
+    max_code: usize,
+}
+
+fn parse_hex_token(tok: &str) -> Option<Vec<u8>> {
+    let hex = tok.strip_prefix('<')?.strip_suffix('>')?;
+    let mut digits: Vec<u8> = hex.bytes().filter(u8::is_ascii_hexdigit).collect();
+    if digits.len() % 2 == 1 {
+        digits.push(b'0');
+    }
+    let mut out = Vec::with_capacity(digits.len() / 2);
+    for pair in digits.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)? as u8;
+        let lo = (pair[1] as char).to_digit(16)? as u8;
+        out.push(hi * 16 + lo);
+    }
+    Some(out)
+}
+
+fn cmap_tokens(s: &str) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'%' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'<' {
+            if bytes.get(i + 1) == Some(&b'<') {
+                i += 2;
+                continue;
+            }
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != b'>' {
+                j += 1;
+            }
+            let hex: String = s[start..j.min(s.len())]
+                .chars()
+                .filter(|c| c.is_ascii_hexdigit())
+                .collect();
+            toks.push(format!("<{hex}>"));
+            i = (j + 1).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'[' || bytes[i] == b']' {
+            toks.push((bytes[i] as char).to_string());
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'<' | b'>' | b'[' | b']')
+        {
+            i += 1;
+        }
+        toks.push(s[start..i].to_string());
+    }
+    toks
+}
+
+fn decode_cmap_dest(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes.len() % 2 == 0 {
+        let body = if bytes.starts_with(&[0xFE, 0xFF]) {
+            &bytes[2..]
+        } else {
+            bytes
+        };
+        let units: Vec<u16> = body
+            .chunks_exact(2)
+            .map(|p| u16::from_be_bytes([p[0], p[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    decode_pdf_string(bytes)
+}
+
+fn increment_be(bytes: &[u8], delta: u32) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    let mut carry = delta as u64;
+    for i in (0..out.len()).rev() {
+        let sum = u64::from(out[i]) + (carry & 0xFF);
+        out[i] = sum as u8;
+        carry = (carry >> 8) + (sum >> 8);
+    }
+    out
+}
+
+fn code_value(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0u32, |acc, &b| {
+        acc.saturating_mul(256).saturating_add(u32::from(b))
+    })
+}
+
+fn parse_cmap(text: &str, cmap: &mut PdfCmap) {
+    let toks = cmap_tokens(text);
+    let mut i = 0usize;
+    while i < toks.len() {
+        match toks[i].as_str() {
+            "beginbfchar" => {
+                i += 1;
+                while i + 1 < toks.len() && toks[i] != "endbfchar" {
+                    let Some(src) = parse_hex_token(&toks[i]) else {
+                        i += 1;
+                        continue;
+                    };
+                    let Some(dst) = parse_hex_token(&toks[i + 1]) else {
+                        i += 1;
+                        continue;
+                    };
+                    cmap.max_code = cmap.max_code.max(src.len());
+                    cmap.map.insert(src, decode_cmap_dest(&dst));
+                    i += 2;
+                }
+                i += 1;
+            }
+            "beginbfrange" => {
+                i += 1;
+                while i + 2 < toks.len() && toks[i] != "endbfrange" {
+                    let Some(lo) = parse_hex_token(&toks[i]) else {
+                        i += 1;
+                        continue;
+                    };
+                    let Some(hi) = parse_hex_token(&toks[i + 1]) else {
+                        i += 1;
+                        continue;
+                    };
+                    cmap.max_code = cmap.max_code.max(lo.len());
+                    if toks[i + 2] == "[" {
+                        let mut j = i + 3;
+                        let mut code = code_value(&lo);
+                        while j < toks.len() && toks[j] != "]" {
+                            if let Some(dst) = parse_hex_token(&toks[j]) {
+                                cmap.map.insert(
+                                    increment_be(&lo, code.saturating_sub(code_value(&lo))),
+                                    decode_cmap_dest(&dst),
+                                );
+                            }
+                            code = code.saturating_add(1);
+                            j += 1;
+                        }
+                        i = j + 1;
+                    } else if let Some(dst) = parse_hex_token(&toks[i + 2]) {
+                        let lo_val = code_value(&lo);
+                        let hi_val = code_value(&hi).min(lo_val.saturating_add(65_535));
+                        for code in lo_val..=hi_val {
+                            let src = increment_be(&lo, code - lo_val);
+                            let dest = increment_be(&dst, code - lo_val);
+                            cmap.map.insert(src, decode_cmap_dest(&dest));
+                        }
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn collect_tounicode(objs: &[PdfObj], by_num: &HashMap<u32, usize>) -> PdfCmap {
+    let mut referenced = std::collections::HashSet::new();
+    for o in objs {
+        if let Some(v) = dict_value(&o.dict, "ToUnicode") {
+            for r in refs_from(&v) {
+                referenced.insert(r);
+            }
+        }
+    }
+    let mut cmap = PdfCmap::default();
+    let cap = PDF_STREAM_CAP.min(2 * 1024 * 1024);
+    for o in objs {
+        if o.stream.is_none() || !referenced.contains(&o.num) {
+            continue;
+        }
+        if let Ok(decoded) = decode_stream_bytes(o, cap) {
+            let text = String::from_utf8_lossy(&decoded);
+            parse_cmap(&text, &mut cmap);
+        }
+    }
+    if cmap.map.is_empty() {
+        // Fallback: CMap streams not linked through a classic font dict.
+        let _ = by_num;
+        for o in objs {
+            if o.stream.is_none() {
+                continue;
+            }
+            let Ok(decoded) = decode_stream_bytes(o, cap) else {
+                continue;
+            };
+            if find(&decoded, b"beginbfchar").is_some() || find(&decoded, b"beginbfrange").is_some()
+            {
+                let text = String::from_utf8_lossy(&decoded);
+                parse_cmap(&text, &mut cmap);
+                if !cmap.map.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    cmap
+}
+
+fn decode_content_bytes(bytes: &[u8], cmap: Option<&PdfCmap>) -> String {
+    let Some(cmap) = cmap.filter(|c| !c.map.is_empty()) else {
+        return decode_pdf_string(bytes);
+    };
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let mut matched: Option<(usize, &str)> = None;
+        for len in (1..=cmap.max_code.clamp(1, 4)).rev() {
+            if i + len <= bytes.len() {
+                if let Some(dst) = cmap.map.get(&bytes[i..i + len]) {
+                    matched = Some((len, dst.as_str()));
+                    break;
+                }
+            }
+        }
+        if let Some((len, dst)) = matched {
+            out.push_str(dst);
+            i += len;
+        } else {
+            out.push_str(&decode_pdf_string(&bytes[i..i + 1]));
+            i += 1;
+        }
+    }
+    out
+}
+
 /// The value token(s) after `/{key}` in a PDF dict (ref, array, or
 /// name); adjacent-name form `/Key/Value` is handled too.
 fn dict_value(dict: &str, key: &str) -> Option<String> {
@@ -493,7 +1018,7 @@ fn is_delim(b: u8) -> bool {
 /// Extract the visible text of one decoded content stream. Line breaks
 /// follow the text-positioning operators (`T*`, `Td`/`TD` with a
 /// non-zero y move, `ET`); `Tj`/`'`/`"`/`TJ` append their strings.
-fn content_stream_text(data: &[u8]) -> String {
+fn content_stream_text(data: &[u8], cmap: Option<&PdfCmap>) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut pending: Vec<String> = Vec::new();
@@ -545,7 +1070,7 @@ fn content_stream_text(data: &[u8]) -> String {
         match b {
             b'(' => {
                 let (bytes, next) = parse_literal_string(data, i + 1);
-                pending.push(decode_pdf_string(&bytes));
+                pending.push(decode_content_bytes(&bytes, cmap));
                 i = next;
             }
             b'<' if data.get(i + 1) == Some(&b'<') => {
@@ -557,7 +1082,7 @@ fn content_stream_text(data: &[u8]) -> String {
             }
             b'<' => {
                 let (bytes, next) = parse_hex_string(data, i + 1);
-                pending.push(decode_pdf_string(&bytes));
+                pending.push(decode_content_bytes(&bytes, cmap));
                 i = next;
             }
             b'[' => {
@@ -568,12 +1093,12 @@ fn content_stream_text(data: &[u8]) -> String {
                     match data[i] {
                         b'(' => {
                             let (bytes, next) = parse_literal_string(data, i + 1);
-                            pending.push(decode_pdf_string(&bytes));
+                            pending.push(decode_content_bytes(&bytes, cmap));
                             i = next;
                         }
                         b'<' => {
                             let (bytes, next) = parse_hex_string(data, i + 1);
-                            pending.push(decode_pdf_string(&bytes));
+                            pending.push(decode_content_bytes(&bytes, cmap));
                             i = next;
                         }
                         _ => {
@@ -669,7 +1194,16 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
     if is_encrypted(bytes) {
         return Err("the PDF is encrypted — ka reads only unencrypted PDFs".to_string());
     }
-    let objs = scan_objects(bytes);
+    let mut objs = scan_objects(bytes);
+    let mut embedded = Vec::new();
+    for o in &objs {
+        if o.dict.contains("/ObjStm") {
+            if let Ok(decoded) = decode_stream_bytes(o, PDF_STREAM_CAP) {
+                parse_object_stream(&decoded, &o.dict, &mut embedded);
+            }
+        }
+    }
+    objs.extend(embedded);
     if objs
         .iter()
         .any(|o| o.dict.contains("/Standard") && o.dict.contains("/Filter"))
@@ -680,6 +1214,7 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
     for (i, o) in objs.iter().enumerate() {
         by_num.entry(o.num).or_insert(i);
     }
+    let cmap = collect_tounicode(&objs, &by_num);
     let mut budget = PDF_TOTAL_CAP;
 
     let page_objs = page_order(&objs, &by_num);
@@ -705,7 +1240,7 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
                         return Err(PDF_OVER_CAP.to_string());
                     }
                     budget -= decoded.len();
-                    let text = content_stream_text(&decoded);
+                    let text = content_stream_text(&decoded, Some(&cmap));
                     if !text.is_empty() {
                         pages.push(text);
                     }
@@ -731,7 +1266,7 @@ pub fn pdf_text(bytes: &[u8]) -> Result<String, String> {
                 }
                 budget -= decoded.len();
                 if find(&decoded, b"Tj").is_some() || find(&decoded, b"TJ").is_some() {
-                    let text = content_stream_text(&decoded);
+                    let text = content_stream_text(&decoded, Some(&cmap));
                     if !text.is_empty() {
                         pages.push(text);
                     }
@@ -1547,7 +2082,7 @@ mod tests {
     fn pdf_tj_arrays_and_hex_strings_extract() {
         let content = "[(Ker)(ned) -120 (array)] TJ [(<48656c6c6f>) ...] TJ"
             .replace("(<48656c6c6f>) ...", "<48656c6c6f> Tj");
-        let text = content_stream_text(content.as_bytes());
+        let text = content_stream_text(content.as_bytes(), None);
         assert!(text.contains("Kernedarray"), "{text:?}");
         assert!(text.contains("Hello"), "{text:?}");
     }
@@ -1555,17 +2090,17 @@ mod tests {
     #[test]
     fn pdf_utf16_and_octal_strings_decode() {
         // UTF-16BE hex string: "Hi"
-        let text = content_stream_text(b"<FEFF00480069> Tj");
+        let text = content_stream_text(b"<FEFF00480069> Tj", None);
         assert_eq!(text, "Hi");
         // octal escape \101 = 'A'
-        let text = content_stream_text(b"(\\101\\102) Tj");
+        let text = content_stream_text(b"(\\101\\102) Tj", None);
         assert_eq!(text, "AB");
     }
 
     #[test]
     fn pdf_positioning_operators_break_lines() {
         // Td with non-zero y moves a line; Td 0 0 does not
-        let text = content_stream_text(b"BT (a) Tj 0 -12 Td (b) Tj 0 0 Td (c) Tj ET");
+        let text = content_stream_text(b"BT (a) Tj 0 -12 Td (b) Tj 0 0 Td (c) Tj ET", None);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2, "{text:?}");
         assert_eq!(lines[0], "a", "{text:?}");
@@ -1722,5 +2257,80 @@ mod tests {
         let gz = gzip(&big);
         let err = gunzip(&gz, 1024).unwrap_err();
         assert!(err.contains("cap"), "{err}");
+    }
+
+    #[test]
+    fn pdf_object_stream_is_inflated_and_pages_resolve() {
+        let body1 = b"<< /Type /Catalog /Pages 2 0 R >>";
+        let body2 = b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+        let header = format!("1 0 2 {} ", body1.len());
+        let first = header.len();
+        let mut payload = header.into_bytes();
+        payload.extend_from_slice(body1);
+        payload.extend_from_slice(body2);
+        let compressed = zlib(&payload);
+        let content = b"BT (hello objstm) Tj ET";
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.5\n");
+        pdf.extend_from_slice(
+            format!(
+                "10 0 obj\n<< /Type /ObjStm /N 2 /First {first} /Length {} /Filter /FlateDecode >>\nstream\n",
+                compressed.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&compressed);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(
+            format!(
+                "3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length {} >>\nstream\n",
+                content.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(content);
+        pdf.extend_from_slice(b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+        let text = pdf_text(&pdf).unwrap();
+        assert!(text.contains("hello objstm"), "{text}");
+    }
+
+    #[test]
+    fn pdf_tounicode_cmap_decodes_hex_glyph_codes() {
+        let content = b"BT <00480069> Tj ET";
+        let cmap = "\
+/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+2 beginbfchar
+<0048> <0048>
+<0069> <0069>
+endbfchar
+endcmap
+";
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        pdf.extend_from_slice(
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        );
+        pdf.extend_from_slice(
+            format!("4 0 obj\n<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(content);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(
+            b"5 0 obj\n<< /Type /Font /Subtype /Type0 /ToUnicode 6 0 R >>\nendobj\n",
+        );
+        pdf.extend_from_slice(
+            format!("6 0 obj\n<< /Length {} >>\nstream\n", cmap.len()).as_bytes(),
+        );
+        pdf.extend_from_slice(cmap.as_bytes());
+        pdf.extend_from_slice(b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
+        let text = pdf_text(&pdf).unwrap();
+        assert_eq!(text.trim(), "Hi", "{text}");
     }
 }

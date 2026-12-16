@@ -1447,6 +1447,14 @@ async fn run(
     let lsp = std::sync::Arc::new(crate::lsp::LspManager::new(&cwd, &lsp_cfg));
     voice.set_lsp(lsp.clone());
     voice.configure_read(config.effective_read_line_hashes(), Some(lsp.clone()));
+    // move_file notifies language servers (willRenameFiles/didRenameFiles)
+    // when the LSP tier is active
+    voice.replace_named_hands(
+        "move_file",
+        vec![std::sync::Arc::new(
+            crate::hands::fs_ops::MoveFileHand::with_lsp(lsp.clone()),
+        )],
+    );
     voice.set_cache_firewall(config.effective_cache_firewall());
     voice.set_routing_effort(
         config.routing.explore_effort,
@@ -5053,6 +5061,32 @@ async fn attach_strand(
     let (history, ids, digest) = history_from_records(strand.records(), vision);
     voice.load_history(history, digest);
     state.record_ids = ids;
+    // todo snapshots ride the strand (`x.ka.todos`; last snapshot wins) so
+    // the model's plan survives session resume
+    let mut restored_todos: Option<Vec<ka_protocol::TodoItem>> = None;
+    for rec in strand.records() {
+        if let ka_strand::Record::Custom { ns, data, .. } = rec {
+            if ns == ka_strand::TODOS_NS {
+                let parsed = data
+                    .as_array()
+                    .and_then(|_| {
+                        serde_json::from_value::<Vec<ka_protocol::TodoItem>>(data.clone()).ok()
+                    })
+                    .or_else(|| {
+                        data.get("items").and_then(|items| {
+                            serde_json::from_value::<Vec<ka_protocol::TodoItem>>(items.clone()).ok()
+                        })
+                    });
+                if parsed.is_some() {
+                    restored_todos = parsed;
+                }
+            }
+        }
+    }
+    if let Some(items) = restored_todos {
+        *voice.todo_slot().lock() = items.clone();
+        events.send(Event::Todos { items }).await.ok();
+    }
     // egress taint rides the strand (`x.ka.taint`): a resumed or rewound
     // session that had read sensitive material stays tainted — load_history
     // cleared the live flag, the marker re-arms it
@@ -9611,14 +9645,20 @@ mod tests {
                 tools: 0,
             }]
         );
-        // 8 built-ins (incl. code_map) + todo + jobs + checkpoint + cron +
-        // monitor + tool_search + delegate + tasks + team + remember +
-        // web_fetch (search registers only with a configured [[search]]
-        // provider), plus `code` when the TOOL-04 cargo feature is compiled in
-        let expected = 19 + usize::from(cfg!(feature = "code"));
+        // built-ins (incl. code_map, delete_file, move_file) + todo + jobs +
+        // checkpoint + cron + monitor + tool_search + delegate + tasks + team
+        // + remember + web_fetch (search registers only with a configured
+        // [[search]] provider), plus `code` when the TOOL-04 cargo feature is
+        // compiled in
+        let expected = 21 + usize::from(cfg!(feature = "code"));
         assert_eq!(tools.len(), expected, "tools: {tools:?}");
         assert!(tools.contains(&"code_map".to_string()), "tools: {tools:?}");
         assert!(tools.contains(&"delegate".to_string()), "tools: {tools:?}");
+        assert!(
+            tools.contains(&"delete_file".to_string()),
+            "tools: {tools:?}"
+        );
+        assert!(tools.contains(&"move_file".to_string()), "tools: {tools:?}");
 
         assert!(tools.contains(&"todo".to_string()), "tools: {tools:?}");
         assert!(tools.contains(&"jobs".to_string()), "tools: {tools:?}");

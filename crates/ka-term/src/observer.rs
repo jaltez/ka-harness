@@ -508,6 +508,8 @@ fn todo_list(state: &ObserverState) -> List<'_> {
     for item in &state.todos {
         let mark = match item.state {
             ka_protocol::TodoState::Done => "[x]",
+            ka_protocol::TodoState::InProgress => "[~]",
+            ka_protocol::TodoState::Blocked => "[!]",
             ka_protocol::TodoState::Pending => "[ ]",
         };
         items.push(ListItem::new(format!("{mark} {}", cap_width(&item.text))));

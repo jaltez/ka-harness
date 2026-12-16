@@ -1046,6 +1046,49 @@ fn ka_data_dir_strands() -> PathBuf {
     ka_strand::data_dir().join("strands")
 }
 
+/// Full-text past-session search for the engine's `history_search` hand
+/// (injected as a trait object so `ka-engine` keeps no index dependency).
+#[cfg(feature = "index")]
+struct FtsHistoryIndex;
+
+#[cfg(feature = "index")]
+impl ka_engine::hands::history::HistoryIndex for FtsHistoryIndex {
+    fn search(
+        &self,
+        cwd: &Path,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ka_engine::hands::history::HistoryHit>, String> {
+        let allowed: std::collections::HashSet<String> = ka_strand::list(cwd)
+            .unwrap_or_default()
+            .into_iter()
+            .chain(ka_strand::list_archived(cwd))
+            .map(|s| s.id)
+            .collect();
+        if allowed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let db = ka_index::open_db(&ka_index::default_db_path())?;
+        let fetch = limit.saturating_mul(4).min(200);
+        let mut hits = ka_index::search(&db, query, None, fetch).unwrap_or_default();
+        if hits.is_empty() {
+            let _ = ka_index::rebuild(&ka_data_dir_strands(), &db);
+            hits = ka_index::search(&db, query, None, fetch).unwrap_or_default();
+        }
+        Ok(hits
+            .into_iter()
+            .filter(|r| allowed.contains(&r.session))
+            .take(limit)
+            .map(|r| ka_engine::hands::history::HistoryHit {
+                session: r.session,
+                ts: r.ts,
+                role: r.role,
+                snippet: r.snippet,
+            })
+            .collect())
+    }
+}
+
 fn main() -> ExitCode {
     // Fast-path `ka --version` / `ka -V`: skip constructing the clap command
     // tree and touching its cold pages when the user only asked for the stamp.
@@ -1060,6 +1103,8 @@ fn main() -> ExitCode {
         }
     }
     let cli = Cli::parse();
+    #[cfg(feature = "index")]
+    ka_engine::hands::history::install_global(std::sync::Arc::new(FtsHistoryIndex));
     if cli.safe_mode {
         ka_engine::conventions::set_bare_mode(true);
     }
@@ -7632,5 +7677,35 @@ mod init_import_tests {
         assert!(resolve_map_options(&root, Some("missing.rs".into()), None, None, 120).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "index")]
+    #[test]
+    fn fts_history_index_finds_indexed_past_session() {
+        use ka_engine::hands::history::HistoryIndex;
+        let dir = temp_root("fts-history");
+        ka_strand::set_data_dir_override(Some(dir.join("data")));
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let mut strand = ka_strand::StrandFile::create(&work, None).unwrap();
+        strand
+            .append(ka_strand::Record::Message {
+                id: ka_strand::new_record_id(),
+                role: ka_strand::Role::User,
+                content: "remember the emerald needle".into(),
+                calls: Vec::new(),
+                results: Vec::new(),
+                thinking: None,
+                images: Vec::new(),
+            })
+            .unwrap();
+        drop(strand);
+        let hits = FtsHistoryIndex.search(&work, "emerald", 5).unwrap();
+        assert!(
+            hits.iter().any(|h| h.snippet.contains("emerald")),
+            "indexed past session must be searchable: {hits:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        ka_strand::set_data_dir_override(None);
     }
 }

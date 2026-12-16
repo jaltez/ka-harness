@@ -337,6 +337,7 @@ fn collect_source_files(root: &Path, file_cap: usize) -> (Vec<PathBuf>, usize) {
         .hidden(true)
         .git_ignore(true)
         .git_global(true)
+        .add_custom_ignore_filename(".kaignore")
         .require_git(false)
         .filter_entry(|entry| {
             if entry.depth() == 0 {

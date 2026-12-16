@@ -1,5 +1,7 @@
 //! The jobs hand: visibility and control over bash commands the engine
-//! auto-backgrounded after the `background_after_ms` threshold.
+//! auto-backgrounded after the `background_after_ms` threshold (or that
+//! the model launched explicitly with `background = true`): list with
+//! spill pointers, wait with a timeout, or kill.
 //!
 //! Backgrounded commands run FULLY DETACHED: `sh -c '( cmd ) > spill
 //! 2>&1; echo $? > spill.done'` in its own process group, with no
@@ -78,31 +80,84 @@ pub(crate) fn done_path(spill: &Path) -> PathBuf {
     PathBuf::from(format!("{}.done", spill.display()))
 }
 
-/// Pid liveness (`/proc/<pid>` — the Linux `kill -0` equivalent).
-/// Zombies count as dead: unreaped children of this very process must
-/// not keep a killed job looking alive.
+/// Cross-platform pid liveness. Linux keeps the `/proc/<pid>/stat`
+/// check (zombies count as dead: unreaped children of this very process
+/// must not keep a killed job looking alive). macOS/BSD use `ps -p
+/// <pid> -o stat=`; Windows uses `tasklist /FI "PID eq <pid>"`.
 pub(crate) fn pid_alive(pid: Option<u32>) -> bool {
     let Some(p) = pid else {
         return false;
     };
-    match std::fs::read_to_string(format!("/proc/{p}/stat")) {
-        Ok(stat) => match stat.rsplit_once(')') {
-            Some((_, rest)) => !rest.split_whitespace().next().is_some_and(|s| s == "Z"),
-            None => true,
-        },
-        Err(_) => false,
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string(format!("/proc/{p}/stat")) {
+            Ok(stat) => match stat.rsplit_once(')') {
+                Some((_, rest)) => !rest.split_whitespace().next().is_some_and(|s| s == "Z"),
+                None => true,
+            },
+            Err(_) => false,
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-p", &p.to_string(), "-o", "stat="])
+            .stdin(std::process::Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let first = stat.trim().chars().next();
+        first.is_some_and(|c| c != 'Z')
+    }
+    #[cfg(windows)]
+    {
+        let Ok(out) = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {p}"), "/NH", "/FO", "CSV"])
+            .stdin(std::process::Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.contains(&format!("\"{p}\""))
+            || text
+                .split(',')
+                .any(|f| f.trim_matches('"').parse::<u32>() == Ok(p))
     }
 }
 
-/// Field 22 of /proc/<pid>/stat (starttime, clock ticks), recorded at
+/// Field 22 of `/proc/<pid>/stat` (starttime, clock ticks), recorded at
 /// registration so a recycled pid can never masquerade as a live job.
+/// Unavailable (None) on non-Linux platforms.
 fn proc_start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit_once(')').map(|(_, rest)| rest)?;
-    after_comm
-        .split_whitespace()
-        .nth(19)
-        .and_then(|f| f.parse().ok())
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after_comm = stat.rsplit_once(')').map(|(_, rest)| rest)?;
+        after_comm
+            .split_whitespace()
+            .nth(19)
+            .and_then(|f| f.parse().ok())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The `spill://<id>` pointer for a job's streamed output file.
+pub(crate) fn spill_pointer(spill: &Path) -> Option<String> {
+    let name = spill.file_name()?.to_string_lossy();
+    (!name.is_empty()).then(|| format!("spill://{name}"))
 }
 
 /// Derive a job's lifecycle state from disk: `.done` present → exited
@@ -296,22 +351,28 @@ impl Hand for JobsHand {
     fn def(&self) -> HandDef {
         HandDef {
             name: "jobs".to_string(),
-            description: "List or kill bash commands that were auto-backgrounded after \
-                running longer than the background threshold. Arguments: \
-                {\"action\": \"list\" | \"kill\", \"id\": <job id>}; action defaults to \
-                list, id is required for kill. Each listing shows the job's output tail."
+            description: "List, wait on, or kill bash commands that were auto-backgrounded \
+                after running longer than the background threshold (or launched with \
+                bash background=true). Arguments: {\"action\": \"list\" | \"wait\" | \"kill\", \
+                \"id\": <job id>, \"timeout_ms\": <wait timeout>}; action defaults to list, id \
+                is required for wait/kill. Each listing shows state, the job's output tail, \
+                and its spill:// pointer for the full output."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "kill"],
-                        "description": "list (default) or kill"
+                        "enum": ["list", "wait", "kill"],
+                        "description": "list (default), wait, or kill"
                     },
                     "id": {
                         "type": "integer",
-                        "description": "Job id to kill (required for kill)"
+                        "description": "Job id (required for wait/kill)"
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Max wait time in milliseconds for action=wait (default 30000)"
                     }
                 }
             }),
@@ -347,8 +408,49 @@ impl Hand for JobsHand {
                         Err(e) => ToolOutput::err(e),
                     }
                 }
+                "wait" => {
+                    let Some(id) = args.get("id").and_then(Value::as_u64) else {
+                        return ToolOutput::err("jobs wait: missing required 'id'");
+                    };
+                    let timeout_ms = args
+                        .get("timeout_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(30_000)
+                        .min(3_600_000);
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                    loop {
+                        let Some(view) = self.table.snapshot().into_iter().find(|j| j.id == id)
+                        else {
+                            return ToolOutput::err(format!("no such job: {id}"));
+                        };
+                        match view.state {
+                            JobState::Exited(code) => {
+                                let ptr = spill_pointer(&view.spill).unwrap_or_default();
+                                let tail = tail_of(&view.spill);
+                                let mut out = format!("job {id} exited {code}");
+                                if !ptr.is_empty() {
+                                    out.push_str(&format!(" (output {ptr})"));
+                                }
+                                if !tail.is_empty() {
+                                    out.push('\n');
+                                    out.push_str(&tail);
+                                }
+                                return ToolOutput::ok(out);
+                            }
+                            JobState::Running => {}
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            let ptr = spill_pointer(&view.spill).unwrap_or_default();
+                            return ToolOutput::ok(format!(
+                                "job {id} still running after {timeout_ms}ms (output {ptr})"
+                            ));
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                }
                 other => ToolOutput::err(format!(
-                    "jobs: unknown action {other:?} (expected \"list\" or \"kill\")"
+                    "jobs: unknown action {other:?} (expected \"list\", \"wait\", or \"kill\")"
                 )),
             }
         })
@@ -375,6 +477,9 @@ impl JobsHand {
                 human_elapsed(j.started.elapsed().unwrap_or(std::time::Duration::ZERO),),
                 cmd_head
             ));
+            if let Some(ptr) = spill_pointer(&j.spill) {
+                out.push_str(&format!("  spill: {ptr}\n"));
+            }
             let tail = tail_of(&j.spill);
             if !tail.is_empty() {
                 for line in tail.lines() {
@@ -521,6 +626,11 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
         assert!(out.content.contains("job 1"), "{}", out.content);
         assert!(out.content.contains("running"), "{}", out.content);
+        assert!(
+            out.content.contains("spill://"),
+            "listing must show the spill pointer: {}",
+            out.content
+        );
         assert!(out.content.contains("sleep 30"), "{}", out.content);
         assert!(out.content.contains("progress line"), "{}", out.content);
 
@@ -660,10 +770,69 @@ mod tests {
             "list is read-only"
         );
         assert_eq!(
+            hand.clearance_for(&json!({"action": "wait", "id": 1})),
+            Clearance::Read,
+            "wait is read-only"
+        );
+        assert_eq!(
             hand.clearance_for(&json!({"action": "kill", "id": 1})),
             Clearance::Exec,
             "kill is exec-tier"
         );
+    }
+
+    #[tokio::test]
+    async fn wait_action_polls_until_exit_and_reports_spill_pointer() {
+        let table = Arc::new(JobTable::new());
+        let hand = JobsHand::new(table.clone());
+        let dir = std::env::temp_dir().join(format!("ka-jobs-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ctx_for(&dir);
+
+        let spill = dir.join("out-wait");
+        let pid = spawn_detached("echo wait-output; sleep 0.25", &spill);
+        let started_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        table.register("slow exit".into(), started_ms, spill.clone(), Some(pid));
+
+        let out = hand
+            .execute(
+                &json!({"action": "wait", "id": 1, "timeout_ms": 5000}),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("job 1 exited 0"), "{}", out.content);
+        assert!(out.content.contains("spill://"), "{}", out.content);
+        assert!(out.content.contains("wait-output"), "{}", out.content);
+
+        // timeout path on a still-running job
+        let spill2 = dir.join("out-wait2");
+        let pid2 = spawn_detached("sleep 30", &spill2);
+        table.register(
+            "still running".into(),
+            started_ms,
+            spill2.clone(),
+            Some(pid2),
+        );
+        let out = hand
+            .execute(&json!({"action": "wait", "id": 2, "timeout_ms": 150}), &ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("still running after 150ms"),
+            "{}",
+            out.content
+        );
+        let _ = table.kill(2);
+        let out = hand
+            .execute(&json!({"action": "wait", "id": 99}), &ctx)
+            .await;
+        assert!(out.is_error, "{}", out.content);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

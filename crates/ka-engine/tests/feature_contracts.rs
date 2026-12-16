@@ -296,11 +296,13 @@ fn registry_core_tools_contract() {
             "code_map",
             "context",
             "cron",
+            "delete_file",
             "edit",
             "glob",
             "grep",
             "jobs",
             "monitor",
+            "move_file",
             "pathfinder",
             "read",
             "todo",
@@ -374,7 +376,7 @@ fn conditional_hands_contract() {
     lsp_names.sort();
     assert_eq!(
         lsp_names,
-        vec!["definition", "diagnostics", "references", "symbols"]
+        vec!["definition", "diagnostics", "lsp", "references", "symbols"]
     );
     for h in &lsp {
         let d = h.def();
@@ -4348,4 +4350,131 @@ async fn strict_tools_over_the_real_catalog_emits_strict_valid_schemas() {
         .parameters
         .clone();
     assert_strict_valid(params, &orig, &format!("{id}/edit(codex)"));
+}
+
+fn collect_jsonl(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_jsonl(&p, out);
+        } else if p.extension().is_some_and(|e| e == "jsonl") {
+            out.push(p);
+        }
+    }
+}
+
+/// Todo lists persist as `x.ka.todos` custom records and restore on resume
+/// (including the new in_progress/blocked states).
+#[tokio::test]
+async fn todo_snapshot_persists_on_strand_and_restores_on_resume() {
+    let base = tmp_dir("todo-persist");
+    let work = base.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    ka_strand::set_data_dir_override(Some(base.join("data")));
+    let _guard = StrandDataDir(base.clone());
+    let cfg = || ka_engine::Config {
+        cwd: Some(work.display().to_string()),
+        model: Some("test/m".into()),
+        ..ka_engine::Config::default()
+    };
+    let speaker = Scripted::calls(vec![(
+        "todo",
+        serde_json::json!({
+            "items": [
+                {"text": "persist step", "state": "in_progress", "confidence": 40},
+                {"text": "blocked bit", "state": "blocked"},
+                {"text": "done bit", "state": "done"}
+            ]
+        }),
+    )]);
+    let mut handle = ka_engine::spawn_with_speaker(
+        cfg(),
+        test_catalog(),
+        ka_engine::StrandChoice::New,
+        ka_dialect::Wire::OpenaiChat,
+        speaker,
+    );
+    handle
+        .commands
+        .send(Command::Prompt {
+            allowed_tools: None,
+            model: None,
+            text: "plan the work".into(),
+            schema: None,
+            images: Vec::new(),
+            skills: Vec::new(),
+        })
+        .await
+        .expect("engine alive");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(15), handle.events.recv()).await {
+            Ok(Some(Event::TurnFinished { .. })) => break,
+            Ok(Some(_)) => {}
+            _ => panic!("engine ended before turn finished"),
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("turn did not finish in time");
+        }
+    }
+    drop(handle);
+
+    let mut strands = Vec::new();
+    collect_jsonl(&base.join("data"), &mut strands);
+    let strand_path = strands
+        .iter()
+        .find(|p| {
+            std::fs::read_to_string(p)
+                .unwrap_or_default()
+                .contains("x.ka.todos")
+        })
+        .expect("strand carries x.ka.todos record")
+        .clone();
+    let raw = std::fs::read_to_string(&strand_path).unwrap();
+    let record = raw
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["ns"] == "x.ka.todos")
+        .expect("todo record present");
+    let items = record["data"].as_array().expect("todo snapshot array");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0]["state"], "in_progress");
+    assert_eq!(items[1]["state"], "blocked");
+
+    let speaker2 = Scripted::calls(Vec::new());
+    let mut restored = ka_engine::spawn_with_speaker(
+        cfg(),
+        test_catalog(),
+        ka_engine::StrandChoice::Path(strand_path),
+        ka_dialect::Wire::OpenaiChat,
+        speaker2,
+    );
+    let mut got_items = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            restored.events.recv(),
+        )
+        .await
+        {
+            Ok(Some(Event::Todos { items })) => {
+                got_items = Some(items);
+                break;
+            }
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => break,
+        }
+    }
+    let items = got_items.expect("resumed strand emits restored todos");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].text, "persist step");
+    assert_eq!(items[0].state, ka_protocol::TodoState::InProgress);
+    assert_eq!(items[1].text, "blocked bit");
+    assert_eq!(items[1].state, ka_protocol::TodoState::Blocked);
+    assert_eq!(items[2].state, ka_protocol::TodoState::Done);
+    drop(restored.commands);
 }

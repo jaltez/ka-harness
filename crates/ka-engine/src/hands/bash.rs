@@ -57,7 +57,9 @@ impl Hand for BashHand {
             description: "Run a shell command and return combined output. Verbose output from \
                 passing commands may be compacted with full raw output parked in a spill file \
                 (pass raw=true to bypass). Output is capped (tail kept, full output parked in \
-                a spill file). timeout_ms default 120000, max 3600000."
+                a spill file); ANSI escapes and carriage-return progress overwrites are stripped \
+                unless raw=true. Pass background=true to start a long-running command detached \
+                immediately. timeout_ms default 120000, max 3600000."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -66,7 +68,8 @@ impl Hand for BashHand {
                     "description": { "type": "string", "description": "Short plain-language summary of what the command does (optional)" },
                     "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds" },
                     "cwd": { "type": "string", "description": "Working directory (default: session cwd)" },
-                    "raw": { "type": "boolean", "description": "Bypass output compaction and return raw output (optional, default false)" }
+                    "raw": { "type": "boolean", "description": "Bypass output compaction/sanitization and return raw output (optional, default false)" },
+                    "background": { "type": "boolean", "description": "Start detached as a background job immediately instead of waiting for bash_background_ms (optional, default false)" }
                 },
                 "required": ["command"]
             }),
@@ -137,6 +140,10 @@ impl BashHand {
                 .map(|p| super::read::resolve(ctx, p))
                 .unwrap_or_else(|| ctx.cwd.clone());
             let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
+            let background = args
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
             // Detached-capable spawn: output goes straight into a spill
             // file, the exit code lands in `<spill>.done`, and the child
@@ -222,6 +229,28 @@ impl BashHand {
             // tool futures; the hard timeout path below also hits it).
             let mut guard = KillGuard { pid, armed: true };
 
+            if background {
+                // Explicit background launch: register immediately without
+                // waiting out `bash_background_ms` (dev servers, watchers).
+                guard.disarm();
+                let id =
+                    ctx.jobs
+                        .register(command.to_string(), started_ms, spill_path.clone(), pid);
+                ctx.ledger.lock().invalidate_all();
+                let ptr = super::jobs::spill_pointer(&spill_path).unwrap_or_default();
+                return (
+                    ToolOutput {
+                        content: format!(
+                            "backgrounded as job {id} — keeps running detached; poll with jobs (output {ptr})"
+                        ),
+                        is_error: false,
+                        spill: None,
+                        images: Vec::new(),
+                    },
+                    false,
+                );
+            }
+
             // Run: spill-tail previews vs child exit vs the
             // auto-background threshold, all under the hard timeout.
             enum Phase {
@@ -281,9 +310,13 @@ impl BashHand {
                 Ok(Phase::Exited) => {
                     guard.disarm();
                     ctx.ledger.lock().invalidate_all();
-                    let raw_text = std::fs::read_to_string(&spill_path).unwrap_or_default();
+                    let spill_len = std::fs::metadata(&spill_path).map(|m| m.len()).unwrap_or(0);
+                    let raw_text = read_spill_bounded(&spill_path);
                     let (text, secret_redacted) = super::secrets::redact_checked(&raw_text);
-                    if secret_redacted {
+                    // Only rewrite the job spill when the bounded read saw
+                    // the whole file; a multi-megabyte log keeps its full
+                    // raw content on disk for jobs to read later.
+                    if secret_redacted && spill_len <= SPILL_READ_CAP {
                         let _ = std::fs::write(&spill_path, &text);
                         restrict_spill_perms(&spill_path);
                     }
@@ -326,7 +359,7 @@ impl BashHand {
                     } else {
                         String::new()
                     };
-                    let capped = cap_output(ctx, &text);
+                    let capped = cap_output(ctx, &text, raw);
                     let exit_note = match code {
                         Some(0) => String::new(),
                         Some(c) => format!("(exit {c})\n"),
@@ -390,6 +423,24 @@ impl Drop for KillGuard {
             kill_tree(pid);
         }
     }
+}
+
+/// Collapse carriage-return progress-bar overwrites: each line keeps
+/// only its final `\r`-delimited segment.
+pub fn collapse_cr(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (idx, line) in s.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if line.contains('\r') {
+            let last = line.rsplit('\r').find(|seg| !seg.is_empty()).unwrap_or("");
+            out.push_str(last);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 /// Strip ANSI escape sequences (CSI runs and OSC strings), keeping
@@ -456,7 +507,11 @@ pub fn cap_preview(raw: &str) -> String {
 /// redirected inside the script; own process group for clean kills).
 fn child_spawn(cmd: &mut Command) -> std::io::Result<tokio::process::Child> {
     use std::process::Stdio;
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    // stdin is null: commands must never compete with crossterm for the
+    // terminal's input (a child reading stdin would steal keystrokes).
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(unix)]
     cmd.process_group(0);
     cmd.spawn()
@@ -511,8 +566,56 @@ fn park_redacted(ctx: &HandContext, redacted: &str) -> Option<String> {
     pointer
 }
 
-fn cap_output(ctx: &HandContext, raw: &str) -> Capped {
-    let redacted = super::secrets::redact(raw);
+/// Sanitize terminal control output (ANSI + CR progress overwrites)
+/// unless the caller asked for raw bytes.
+pub fn sanitize_terminal(raw: &str, preserve_raw: bool) -> String {
+    if preserve_raw {
+        return raw.to_string();
+    }
+    collapse_cr(&strip_ansi(raw))
+}
+
+/// Read the job spill file at command exit without ever materializing a
+/// giant log: files up to 2 MiB read whole; larger files read only a
+/// bounded head + tail slice via Seek (a 1 GB log never OOMs ka).
+const SPILL_READ_CAP: u64 = 2 * 1024 * 1024;
+
+fn read_spill_bounded(path: &std::path::Path) -> String {
+    use std::io::Seek as _;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    let len = meta.len();
+    if len <= SPILL_READ_CAP {
+        return std::fs::read(path)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+    }
+    let half = (SPILL_READ_CAP / 2) as usize;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let mut head = vec![0u8; half];
+    let head_read = std::io::Read::read(&mut file, &mut head).unwrap_or(0);
+    head.truncate(head_read);
+    let mut tail = vec![0u8; half];
+    let tail_read = if file.seek(std::io::SeekFrom::End(-(half as i64))).is_ok() {
+        std::io::Read::read(&mut file, &mut tail).unwrap_or(0)
+    } else {
+        0
+    };
+    tail.truncate(tail_read);
+    let elided = len.saturating_sub((head.len() + tail.len()) as u64);
+    format!(
+        "{}\n[…{elided} bytes omitted…]\n{}",
+        String::from_utf8_lossy(&head),
+        String::from_utf8_lossy(&tail)
+    )
+}
+
+fn cap_output(ctx: &HandContext, raw: &str, preserve_raw: bool) -> Capped {
+    let sanitized = sanitize_terminal(raw, preserve_raw);
+    let redacted = super::secrets::redact(&sanitized);
     let line_capped: Vec<String> = redacted
         .lines()
         .map(|l| {
@@ -1206,6 +1309,123 @@ mod tests {
             out.content
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stdin_is_null_so_children_never_wait_on_terminal() {
+        let dir = std::env::temp_dir().join(format!("ka-bash-stdin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ctx_for(&dir);
+        let out = BashHand::default()
+            .execute(
+                &json!({"command": "cat; echo after-cat", "timeout_ms": 3000}),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("after-cat"), "{}", out.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn strips_ansi_and_cr_progress_unless_raw() {
+        let dir = std::env::temp_dir().join(format!("ka-bash-ansi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ctx_for(&dir);
+        let cmd = r"printf '\033[31mred\033[0m\nstep1\rstep2\n'";
+        let out = BashHand::default()
+            .execute(&json!({"command": cmd}), &ctx)
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(!out.content.contains('\x1b'), "{:?}", out.content);
+        assert!(!out.content.contains('\r'), "{:?}", out.content);
+        assert!(out.content.contains("red"), "{:?}", out.content);
+        assert!(out.content.contains("step2"), "{:?}", out.content);
+        assert!(
+            !out.content.lines().any(|l| l == "step1"),
+            "progress overwrite collapsed: {:?}",
+            out.content
+        );
+
+        let raw = BashHand::default()
+            .execute(&json!({"command": cmd, "raw": true}), &ctx)
+            .await;
+        assert!(!raw.is_error, "{}", raw.content);
+        assert!(raw.content.contains('\x1b'), "{:?}", raw.content);
+        assert!(raw.content.contains("step1\rstep2"), "{:?}", raw.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn explicit_background_true_registers_job_immediately() {
+        let dir = std::env::temp_dir().join(format!("ka-bash-bgflag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ctx_for(&dir);
+        assert_eq!(ctx.bash_background_ms, 0);
+        let out = BashHand::default()
+            .execute(
+                &json!({"command": "echo explicit-bg; sleep 30", "background": true}),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(
+            out.content.contains("backgrounded as job 1"),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("spill://"), "{}", out.content);
+        let snap = ctx.jobs.snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].state, crate::hands::jobs::JobState::Running);
+        assert!(ctx.jobs.kill(1).is_ok());
+        assert!(
+            wait_for(
+                || matches!(
+                    ctx.jobs.snapshot().first().map(|j| j.state),
+                    Some(crate::hands::jobs::JobState::Exited(_))
+                ),
+                5
+            )
+            .await
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_spill_read_never_materializes_giant_logs() {
+        let dir = std::env::temp_dir().join(format!("ka-bash-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.log");
+        let mut body = String::from("HEAD-MARKER\n");
+        for i in 0..120_000 {
+            body.push_str(&format!("middle line {i}\n"));
+        }
+        body.push_str("TAIL-MARKER\n");
+        std::fs::write(&path, &body).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > SPILL_READ_CAP);
+        let got = read_spill_bounded(&path);
+        assert!(
+            got.len() < SPILL_READ_CAP as usize + 200,
+            "bounded: {}",
+            got.len()
+        );
+        assert!(
+            got.starts_with("HEAD-MARKER"),
+            "{}",
+            &got[..40.min(got.len())]
+        );
+        assert!(got.contains("TAIL-MARKER"), "tail preserved");
+        assert!(
+            got.contains("bytes omitted"),
+            "elision marker: {}",
+            &got[..40.min(got.len())]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

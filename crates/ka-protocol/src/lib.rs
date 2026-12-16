@@ -836,6 +836,10 @@ pub struct TodoItem {
 pub enum TodoState {
     /// Still to do.
     Pending,
+    /// Actively being worked on.
+    InProgress,
+    /// Waiting on something external or blocked.
+    Blocked,
     /// Finished.
     Done,
 }

@@ -17,7 +17,7 @@ pub const TOTAL_CAP: usize = 200;
 /// Per-line character cap.
 pub const LINE_CAP: usize = 512;
 /// Maximum files scanned.
-pub const FILE_CAP: usize = 2_000;
+pub const FILE_CAP: usize = 10_000;
 /// Files larger than this are skipped with a note (whole-file reads).
 pub const MAX_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 /// Below this many candidate files the walk scans sequentially — thread
@@ -34,15 +34,23 @@ impl Hand for GrepHand {
         HandDef {
             name: "grep".to_string(),
             description: "Search file contents with a regular expression (Rust regex syntax: \
-                no lookaround/backreferences). Returns `path:line:text`, capped. Supports an \
-                optional glob filter on file names."
+                no lookaround/backreferences). Returns `path:line:text` (or context with \
+                `path-line-text`), capped. Supports glob filters (basename or repo-relative \
+                path like `src/**/*.rs`), case-insensitive/fixed-string/multiline search, \
+                context lines, and files_with_matches/count output modes."
                 .to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "pattern": { "type": "string", "description": "Regex to search for" },
+                    "pattern": { "type": "string", "description": "Regex (or literal with fixed_strings=true) to search for" },
                     "path": { "type": "string", "description": "Root directory or file (default: cwd)" },
-                    "glob": { "type": "string", "description": "Only search files matching this glob (e.g. *.rs)" }
+                    "glob": { "type": "string", "description": "Only search files matching this glob (basename or relative path containing /)" },
+                    "include_hidden": { "type": "boolean", "description": "Include hidden files and directories (default false)" },
+                    "case_insensitive": { "type": "boolean", "description": "Case-insensitive match (default false)" },
+                    "fixed_strings": { "type": "boolean", "description": "Treat pattern as a literal string, not a regex (default false)" },
+                    "multiline": { "type": "boolean", "description": "Allow matches spanning line boundaries (default false)" },
+                    "context_lines": { "type": "integer", "description": "Lines of context around each match (default 0)" },
+                    "output_mode": { "type": "string", "enum": ["content", "files_with_matches", "count"], "description": "Output format (default content)" }
                 },
                 "required": ["pattern"]
             }),
@@ -60,7 +68,48 @@ impl Hand for GrepHand {
             let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
                 return ToolOutput::err("grep: missing required 'pattern'");
             };
-            let re = match regex::Regex::new(pattern) {
+            let case_insensitive = args
+                .get("case_insensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let fixed_strings = args
+                .get("fixed_strings")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let multiline = args
+                .get("multiline")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let include_hidden = args
+                .get("include_hidden")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let context_lines = args
+                .get("context_lines")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).min(50))
+                .unwrap_or(0);
+            let output_mode = match args.get("output_mode").and_then(Value::as_str) {
+                None | Some("content") => OutputMode::Content,
+                Some("files_with_matches") => OutputMode::FilesWithMatches,
+                Some("count") => OutputMode::Count,
+                Some(other) => {
+                    return ToolOutput::err(format!(
+                        "grep: unknown output_mode {other:?} (expected content, files_with_matches, or count)"
+                    ));
+                }
+            };
+            let pattern = if fixed_strings {
+                regex::escape(pattern)
+            } else {
+                pattern.to_string()
+            };
+            let mut builder = regex::RegexBuilder::new(&pattern);
+            builder.case_insensitive(case_insensitive);
+            if multiline {
+                builder.multi_line(true).dot_matches_new_line(true);
+            }
+            let re = match builder.build() {
                 Ok(r) => r,
                 Err(e) => {
                     return ToolOutput::err(format!(
@@ -73,19 +122,34 @@ impl Hand for GrepHand {
                 .and_then(Value::as_str)
                 .map(|p| super::read::resolve(ctx, p))
                 .unwrap_or_else(|| ctx.cwd.clone());
-            let glob_filter = args
-                .get("glob")
-                .and_then(Value::as_str)
-                .and_then(name_regex);
+            let glob_filter = match args.get("glob").and_then(Value::as_str) {
+                Some(glob) => {
+                    let Some(glob_re) = super::glob::glob_regex(glob) else {
+                        return ToolOutput::err(format!("grep: invalid glob {glob:?}"));
+                    };
+                    Some(GlobFilter {
+                        re: glob_re,
+                        match_path: glob.contains('/'),
+                    })
+                }
+                None => None,
+            };
+            let opts = ScanOptions {
+                context_lines,
+                multiline,
+                output_mode,
+                include_hidden,
+            };
 
             // The walk + per-file reads are blocking filesystem work: run
             // them on the blocking pool so the async runtime (ka runs a
             // single-threaded executor) keeps pumping events — TUI redraw,
             // bash previews, interrupts — while a repo-wide search works.
-            let joined =
-                tokio::task::spawn_blocking(move || search(&root, &re, glob_filter.as_ref()))
-                    .await
-                    .map_err(|e| format!("grep: scan task failed: {e}"));
+            let joined = tokio::task::spawn_blocking(move || {
+                search(&root, &re, glob_filter.as_ref(), &opts)
+            })
+            .await
+            .map_err(|e| format!("grep: scan task failed: {e}"));
             match joined {
                 Ok(out) if out.is_empty() => ToolOutput::ok("no matches"),
                 Ok(out) => ToolOutput::ok(out),
@@ -95,22 +159,46 @@ impl Hand for GrepHand {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    Content,
+    FilesWithMatches,
+    Count,
+}
+
+struct GlobFilter {
+    re: regex::Regex,
+    match_path: bool,
+}
+
+struct ScanOptions {
+    context_lines: usize,
+    multiline: bool,
+    output_mode: OutputMode,
+    include_hidden: bool,
+}
+
 /// Blocking worker: one full search, returning the rendered output
 /// (empty = no matches). Output order is the walk order — deterministic
 /// whether the scan ran sequentially or across threads.
-fn search(root: &std::path::Path, re: &regex::Regex, glob_filter: Option<&regex::Regex>) -> String {
+fn search(
+    root: &std::path::Path,
+    re: &regex::Regex,
+    glob_filter: Option<&GlobFilter>,
+    opts: &ScanOptions,
+) -> String {
     if root.is_file() {
-        let hits = scan_one(root, root, re);
-        return assemble(root, &[(root.to_path_buf(), hits)], false);
+        let hits = scan_one(root, root, re, opts);
+        return assemble(root, &[(root.to_path_buf(), hits)], false, opts.output_mode);
     }
 
-    let (files, truncated) = collect_candidates(root, glob_filter);
+    let (files, truncated) = collect_candidates(root, glob_filter, opts.include_hidden);
     let results = if files.len() < PARALLEL_THRESHOLD {
-        scan_sequential(&files, root, re)
+        scan_sequential(&files, root, re, opts)
     } else {
-        scan_parallel(&files, root, re)
+        scan_parallel(&files, root, re, opts)
     };
-    assemble(root, &results, truncated)
+    assemble(root, &results, truncated, opts.output_mode)
 }
 
 /// Walk the root collecting candidate files (metadata + gitignore
@@ -118,14 +206,16 @@ fn search(root: &std::path::Path, re: &regex::Regex, glob_filter: Option<&regex:
 /// over means the results were capped.
 fn collect_candidates(
     root: &std::path::Path,
-    glob_filter: Option<&regex::Regex>,
+    glob_filter: Option<&GlobFilter>,
+    include_hidden: bool,
 ) -> (Vec<PathBuf>, bool) {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut truncated = false;
     let walker = ignore::WalkBuilder::new(root)
-        .hidden(true)
+        .hidden(!include_hidden)
         .git_ignore(true)
         .git_global(true)
+        .add_custom_ignore_filename(".kaignore")
         .build();
     for entry in walker.flatten() {
         if files.len() >= FILE_CAP {
@@ -137,11 +227,21 @@ fn collect_candidates(
             continue;
         }
         if let Some(filter) = glob_filter {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            if !filter.is_match(&name) {
+            let target = if filter.match_path {
+                rel.as_str()
+            } else {
+                name.as_str()
+            };
+            if !filter.re.is_match(target) {
                 continue;
             }
         }
@@ -156,10 +256,11 @@ fn scan_sequential(
     files: &[PathBuf],
     root: &std::path::Path,
     re: &regex::Regex,
+    opts: &ScanOptions,
 ) -> Vec<(PathBuf, FileHits)> {
     files
         .iter()
-        .map(|path| (path.clone(), scan_one(path, root, re)))
+        .map(|path| (path.clone(), scan_one(path, root, re, opts)))
         .collect()
 }
 
@@ -170,6 +271,7 @@ fn scan_parallel(
     files: &[PathBuf],
     root: &std::path::Path,
     re: &regex::Regex,
+    opts: &ScanOptions,
 ) -> Vec<(PathBuf, FileHits)> {
     let mut results: Vec<(PathBuf, FileHits)> = Vec::with_capacity(files.len());
     let workers = std::thread::available_parallelism()
@@ -190,7 +292,7 @@ fn scan_parallel(
                     if i >= files.len() {
                         break;
                     }
-                    let hits = scan_one(&files[i], root, re);
+                    let hits = scan_one(&files[i], root, re, opts);
                     if tx.send((i, hits)).is_err() {
                         break;
                     }
@@ -209,60 +311,107 @@ fn scan_parallel(
     results
 }
 
-/// Matching lines of one file, pre-rendered as `rel:line:text` rows
-/// (LINE_CAP applied). `capped` records that PER_FILE_CAP hits stopped
-/// the scan — the marker row does not consume the total budget.
+/// Matching lines of one file. `capped` records that PER_FILE_CAP hits
+/// stopped collecting content rows — the marker row does not consume
+/// the total budget.
 struct FileHits {
-    lines: Vec<String>,
+    rows: Vec<(usize, String, bool)>,
+    match_count: usize,
     capped: bool,
+    note: Option<String>,
 }
 
 impl FileHits {
     fn none() -> Self {
         Self {
-            lines: Vec::new(),
+            rows: Vec::new(),
+            match_count: 0,
             capped: false,
+            note: None,
         }
+    }
+}
+
+fn cap_line(line: &str) -> String {
+    match line.char_indices().nth(LINE_CAP) {
+        Some((idx, _)) => line[..idx].to_string(),
+        None => line.to_string(),
     }
 }
 
 /// Scan one file (binary, unreadable, or over MAX_SCAN_BYTES → note or
 /// no hits).
-fn scan_one(path: &std::path::Path, root: &std::path::Path, re: &regex::Regex) -> FileHits {
+fn scan_one(
+    path: &std::path::Path,
+    root: &std::path::Path,
+    re: &regex::Regex,
+    opts: &ScanOptions,
+) -> FileHits {
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() > MAX_SCAN_BYTES {
             let rel = path.strip_prefix(root).unwrap_or(path);
             return FileHits {
-                lines: vec![format!(
-                    "{}:[...file is {} bytes, over the {}-byte scan cap; skipped]\n",
+                rows: Vec::new(),
+                match_count: 0,
+                capped: false,
+                note: Some(format!(
+                    "{}:[...file is {} bytes, over the {}-byte scan cap; skipped]",
                     rel.display(),
                     meta.len(),
                     MAX_SCAN_BYTES
-                )],
-                capped: false,
+                )),
             };
         }
     }
     let Ok(text) = std::fs::read_to_string(path) else {
         return FileHits::none(); // binary or unreadable: skip silently
     };
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    let mut hits = FileHits {
-        lines: Vec::new(),
-        capped: false,
-    };
-    for (i, line) in text.lines().enumerate() {
-        if re.is_match(line) {
-            let capped_line: &str = match line.char_indices().nth(LINE_CAP) {
-                Some((idx, _)) => &line[..idx],
-                None => line,
-            };
-            hits.lines
-                .push(format!("{}:{}:{}\n", rel.display(), i + 1, capped_line));
-            if hits.lines.len() >= PER_FILE_CAP {
+    if text.contains('\0') {
+        return FileHits::none();
+    }
+    let mut hits = FileHits::none();
+    if opts.multiline {
+        for m in re.find_iter(&text) {
+            hits.match_count += 1;
+            if hits.rows.len() >= PER_FILE_CAP {
                 hits.capped = true;
-                break;
+                continue;
             }
+            let start_line = 1 + text[..m.start()].bytes().filter(|&b| b == b'\n').count();
+            let snippet = m.as_str().replace('\r', "").replace('\n', "\\n");
+            hits.rows.push((start_line, cap_line(&snippet), true));
+        }
+        return hits;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut matched = vec![false; lines.len()];
+    let mut match_lines: Vec<usize> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if re.is_match(line) {
+            hits.match_count += 1;
+            if match_lines.len() < PER_FILE_CAP {
+                matched[i] = true;
+                match_lines.push(i);
+            } else {
+                hits.capped = true;
+            }
+        }
+    }
+    if match_lines.is_empty() {
+        return hits;
+    }
+    let context = opts.context_lines;
+    let mut include = vec![false; lines.len()];
+    for &i in &match_lines {
+        let lo = i.saturating_sub(context);
+        let hi = (i + context).min(lines.len().saturating_sub(1));
+        for slot in include.iter_mut().take(hi + 1).skip(lo) {
+            *slot = true;
+        }
+    }
+    for (i, line) in lines.iter().enumerate() {
+        if include[i] {
+            hits.rows.push((i + 1, cap_line(line), matched[i]));
         }
     }
     hits
@@ -270,50 +419,69 @@ fn scan_one(path: &std::path::Path, root: &std::path::Path, re: &regex::Regex) -
 
 /// Render scanned files in walk order under the shared TOTAL_CAP budget
 /// — the single assembly point for both scan paths.
-fn assemble(root: &std::path::Path, results: &[(PathBuf, FileHits)], truncated: bool) -> String {
+fn assemble(
+    root: &std::path::Path,
+    results: &[(PathBuf, FileHits)],
+    truncated: bool,
+    mode: OutputMode,
+) -> String {
     let mut out = String::new();
     let mut total = 0usize;
     for (path, hits) in results {
         let rel = path.strip_prefix(root).unwrap_or(path);
-        // all of the file's lines fit the budget? (a mid-file budget
-        // stop leaves no marker, matching the sequential scan)
-        let mut emitted_all = true;
-        for line in &hits.lines {
-            if total >= TOTAL_CAP {
-                emitted_all = false;
-                break;
+        if let Some(note) = &hits.note {
+            if mode == OutputMode::Content && total < TOTAL_CAP {
+                out.push_str(note);
+                out.push('\n');
+                total += 1;
             }
-            out.push_str(line);
-            total += 1;
+            continue;
         }
-        if emitted_all && hits.capped {
-            out.push_str(&format!("{}:[...per-file cap]\n", rel.display()));
+        if hits.match_count == 0 {
+            continue;
         }
-        if total >= TOTAL_CAP {
-            break;
+        match mode {
+            OutputMode::FilesWithMatches => {
+                if total >= TOTAL_CAP {
+                    break;
+                }
+                out.push_str(&format!("{}\n", rel.display()));
+                total += 1;
+            }
+            OutputMode::Count => {
+                if total >= TOTAL_CAP {
+                    break;
+                }
+                out.push_str(&format!("{}:{}\n", rel.display(), hits.match_count));
+                total += 1;
+            }
+            OutputMode::Content => {
+                let mut emitted_all = true;
+                for (line_no, text, is_match) in &hits.rows {
+                    if total >= TOTAL_CAP {
+                        emitted_all = false;
+                        break;
+                    }
+                    if *is_match {
+                        out.push_str(&format!("{}:{}:{}\n", rel.display(), line_no, text));
+                    } else {
+                        out.push_str(&format!("{}-{}-{}\n", rel.display(), line_no, text));
+                    }
+                    total += 1;
+                }
+                if emitted_all && hits.capped {
+                    out.push_str(&format!("{}:[...per-file cap]\n", rel.display()));
+                }
+                if total >= TOTAL_CAP {
+                    break;
+                }
+            }
         }
     }
     if total >= TOTAL_CAP || truncated {
         out.push_str("[...results capped]\n");
     }
     out
-}
-
-fn name_regex(glob: &str) -> Option<regex::Regex> {
-    let mut re = String::from("(?s)^");
-    for c in glob.chars() {
-        match c {
-            '*' => re.push_str("[^/]*"),
-            '?' => re.push_str("[^/]"),
-            '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\' => {
-                re.push('\\');
-                re.push(c);
-            }
-            c => re.push(c),
-        }
-    }
-    re.push('$');
-    regex::Regex::new(&re).ok()
 }
 
 #[cfg(test)]
@@ -326,6 +494,15 @@ mod tests {
 
     use super::*;
     use crate::hands::{Ledger, Spill};
+
+    fn content_opts() -> ScanOptions {
+        ScanOptions {
+            context_lines: 0,
+            multiline: false,
+            output_mode: OutputMode::Content,
+            include_hidden: false,
+        }
+    }
 
     fn ctx_for(dir: &std::path::Path) -> HandContext {
         HandContext {
@@ -452,13 +629,24 @@ mod tests {
             .unwrap();
 
         let re = regex::Regex::new("NEEDLE").unwrap();
-        let (files, truncated) = collect_candidates(&dir, None);
+        let opts = content_opts();
+        let (files, truncated) = collect_candidates(&dir, None, false);
         assert!(
             files.len() > PARALLEL_THRESHOLD,
             "corpus must take the parallel path"
         );
-        let seq = assemble(&dir, &scan_sequential(&files, &dir, &re), truncated);
-        let par = assemble(&dir, &scan_parallel(&files, &dir, &re), truncated);
+        let seq = assemble(
+            &dir,
+            &scan_sequential(&files, &dir, &re, &opts),
+            truncated,
+            opts.output_mode,
+        );
+        let par = assemble(
+            &dir,
+            &scan_parallel(&files, &dir, &re, &opts),
+            truncated,
+            opts.output_mode,
+        );
         assert_eq!(seq, par, "parallel scan output must be byte-identical");
         assert!(
             seq.contains("capped.txt:20:match 19 NEEDLE ka-par"),
@@ -485,9 +673,19 @@ mod tests {
             body.push_str("filler\n");
             std::fs::write(dir.join(format!("g{f:03}.txt")), body).unwrap();
         }
-        let (files, truncated) = collect_candidates(&dir, None);
-        let seq = assemble(&dir, &scan_sequential(&files, &dir, &re), truncated);
-        let par = assemble(&dir, &scan_parallel(&files, &dir, &re), truncated);
+        let (files, truncated) = collect_candidates(&dir, None, false);
+        let seq = assemble(
+            &dir,
+            &scan_sequential(&files, &dir, &re, &opts),
+            truncated,
+            opts.output_mode,
+        );
+        let par = assemble(
+            &dir,
+            &scan_parallel(&files, &dir, &re, &opts),
+            truncated,
+            opts.output_mode,
+        );
         assert_eq!(seq, par, "parallel scan output must be byte-identical");
         let rows = seq.lines().filter(|l| l.contains("NEEDLE")).count();
         assert_eq!(rows, TOTAL_CAP, "{seq}");
@@ -513,17 +711,28 @@ mod tests {
             std::fs::write(dir.join(format!("b{f:04}.txt")), b).unwrap();
         }
         let re = regex::Regex::new("grep_bench needle").unwrap();
-        let (files, truncated) = collect_candidates(&dir, None);
+        let opts = content_opts();
+        let (files, truncated) = collect_candidates(&dir, None, false);
         assert_eq!(files.len(), 1_800);
 
         let mut seq_times = Vec::new();
         let mut par_times = Vec::new();
         for round in 0..3 {
             let t = std::time::Instant::now();
-            let seq = assemble(&dir, &scan_sequential(&files, &dir, &re), truncated);
+            let seq = assemble(
+                &dir,
+                &scan_sequential(&files, &dir, &re, &opts),
+                truncated,
+                opts.output_mode,
+            );
             seq_times.push(t.elapsed());
             let t = std::time::Instant::now();
-            let par = assemble(&dir, &scan_parallel(&files, &dir, &re), truncated);
+            let par = assemble(
+                &dir,
+                &scan_parallel(&files, &dir, &re, &opts),
+                truncated,
+                opts.output_mode,
+            );
             par_times.push(t.elapsed());
             assert_eq!(seq, par, "round {round}");
         }
@@ -634,5 +843,131 @@ mod tests {
             "unicode-perl/case patterns compile: {}",
             out.content
         );
+    }
+
+    #[tokio::test]
+    async fn search_options_modes_context_and_path_glob() {
+        let dir = std::env::temp_dir().join(format!("ka-grep-opts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/nested")).unwrap();
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+        std::fs::write(
+            dir.join("src/a.rs"),
+            "alpha\nneedle one\ncontext before\nneedle two\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/nested/b.rs"), "needle nested\nNeedle Cap\n").unwrap();
+        std::fs::write(dir.join("other/x.rs"), "needle outside\n").unwrap();
+        std::fs::write(dir.join(".hidden/h.rs"), "needle hidden\n").unwrap();
+        std::fs::write(dir.join("src/ignored.rs"), "needle ignored\n").unwrap();
+        std::fs::write(dir.join(".kaignore"), "ignored.rs\n").unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let ctx = ctx_for(&dir);
+
+        // repo-relative path glob (contains `/`)
+        let out = GrepHand
+            .execute(&json!({"pattern": "needle", "glob": "src/**/*.rs"}), &ctx)
+            .await;
+        assert!(out.content.contains("src/a.rs"), "{}", out.content);
+        assert!(out.content.contains("src/nested/b.rs"), "{}", out.content);
+        assert!(!out.content.contains("other/x.rs"), "{}", out.content);
+        assert!(
+            !out.content.contains("ignored.rs"),
+            ".kaignore excluded: {}",
+            out.content
+        );
+
+        // case-insensitive
+        let out = GrepHand
+            .execute(
+                &json!({"pattern": "needle", "case_insensitive": true}),
+                &ctx,
+            )
+            .await;
+        assert!(out.content.contains("Needle Cap"), "{}", out.content);
+
+        // fixed strings
+        let out = GrepHand
+            .execute(&json!({"pattern": "needle o", "fixed_strings": true}), &ctx)
+            .await;
+        assert!(out.content.contains("needle one"), "{}", out.content);
+        assert!(!out.is_error);
+
+        // multiline
+        let out = GrepHand
+            .execute(
+                &json!({"pattern": "needle one.*needle two", "multiline": true}),
+                &ctx,
+            )
+            .await;
+        assert!(out.content.contains("needle one"), "{}", out.content);
+        assert!(
+            out.content.contains("needle two"),
+            "multiline match: {}",
+            out.content
+        );
+
+        // context lines
+        let out = GrepHand
+            .execute(&json!({"pattern": "needle one", "context_lines": 1}), &ctx)
+            .await;
+        assert!(out.content.contains("src/a.rs-1-alpha"), "{}", out.content);
+        assert!(
+            out.content.contains("src/a.rs:2:needle one"),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("src/a.rs-3-context before"),
+            "{}",
+            out.content
+        );
+
+        // files_with_matches and count modes
+        let out = GrepHand
+            .execute(
+                &json!({"pattern": "needle", "glob": "src/**/*.rs", "output_mode": "files_with_matches"}),
+                &ctx,
+            )
+            .await;
+        assert!(
+            out.content.lines().all(|l| !l.contains(':')),
+            "{}",
+            out.content
+        );
+        assert!(out.content.contains("src/a.rs"), "{}", out.content);
+        assert!(!out.content.contains("other/x.rs"), "{}", out.content);
+
+        let out = GrepHand
+            .execute(
+                &json!({"pattern": "needle", "path": "src/a.rs", "output_mode": "count"}),
+                &ctx,
+            )
+            .await;
+        assert!(out.content.contains(":2"), "{}", out.content);
+
+        // include_hidden
+        let out = GrepHand
+            .execute(&json!({"pattern": "needle hidden"}), &ctx)
+            .await;
+        assert!(
+            !out.content.contains("h.rs"),
+            "hidden skipped: {}",
+            out.content
+        );
+        let out = GrepHand
+            .execute(
+                &json!({"pattern": "needle hidden", "include_hidden": true}),
+                &ctx,
+            )
+            .await;
+        assert!(out.content.contains("h.rs"), "{}", out.content);
+        assert_eq!(FILE_CAP, 10_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -109,8 +109,9 @@ fn load_filters() -> &'static [Filter] {
 pub fn compress(command: &str, raw_output: &str) -> Option<CompressedOutput> {
     let filter = match_filter(command)?;
 
-    let clean: Cow<'_, str> = if raw_output.contains('\x1b') {
-        Cow::Owned(crate::hands::bash::strip_ansi(raw_output))
+    let clean: Cow<'_, str> = if raw_output.contains('\x1b') || raw_output.contains('\r') {
+        let stripped = crate::hands::bash::strip_ansi(raw_output);
+        Cow::Owned(crate::hands::bash::collapse_cr(&stripped))
     } else {
         Cow::Borrowed(raw_output)
     };
@@ -342,9 +343,15 @@ fn matches_prefix(norm_cmd: &str, prefix: &str) -> bool {
 /// - return `None` if an unquoted pipe or compound operator (`|`, `;`, `&&`, `||`)
 ///   remains (so user pipelines and multi-command chains pass untouched).
 fn normalize_command(command: &str) -> Option<String> {
-    let mut s = command.trim();
+    // Simple `&&` chains (e.g. `cd foo && cargo test`): filter the final
+    // command (compress is only called on exit-0 runs). Any pipe,
+    // redirect, `;`, or background `&` disqualifies the chain.
+    let segments = split_simple_and_chain(command)?;
+    let last = segments.last().copied()?.trim();
+    let mut s = last;
 
-    // Peel leading `cd <dir> && ...`
+    // Peel leading `cd <dir> && ...` (for any caller that passes a chain
+    // through the legacy path)
     while let Some(after_cd) = strip_cd_and_prefix(s) {
         s = after_cd.trim_start();
     }
@@ -392,6 +399,65 @@ fn normalize_command(command: &str) -> Option<String> {
     }
 
     Some(collapsed)
+}
+
+/// Split a simple `&&`-separated chain into top-level segments. Returns
+/// `None` when any unquoted pipe, redirect, semicolon, subshell, or
+/// single-`&` operator appears anywhere in the line.
+fn split_simple_and_chain(s: &str) -> Option<Vec<&str>> {
+    let bytes = s.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                segments.push(&s[start..i]);
+                i += 2;
+                start = i;
+            }
+            b'|' | b';' | b'<' | b'>' | b'&' | b'(' | b')' | b'`' => return None,
+            _ => i += 1,
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    segments.push(&s[start..]);
+    if segments.iter().any(|seg| seg.trim().is_empty()) {
+        return None;
+    }
+    Some(segments)
 }
 
 fn strip_cd_and_prefix(s: &str) -> Option<&str> {
@@ -998,6 +1064,98 @@ bogus_knob = true
         assert_eq!(
             comp.header(Some("spill://1-2")),
             "<output-filter profile=\"cargo_test\" lines=\"100->1\" raw=\"spill://1-2\">"
+        );
+    }
+
+    #[test]
+    fn new_dev_tool_profiles_parse_and_compress() {
+        let names: HashSet<&str> = load_filters().iter().map(|f| f.name.as_str()).collect();
+        for required in [
+            "docker_build",
+            "make_cmake_ninja",
+            "tsc_eslint_biome",
+            "ruff_mypy_uv",
+            "kubectl_terraform",
+            "git_diff",
+            "gh_cli",
+        ] {
+            assert!(names.contains(required), "missing profile {required}");
+        }
+        let cases: [(&str, &str, &str); 7] = [
+            (
+                "docker_build",
+                "docker build .",
+                "#1 CACHED\nERROR: failed to solve: boom\n",
+            ),
+            (
+                "make_cmake_ninja",
+                "make all",
+                "[ 10%] Building CXX object foo.cpp.o\nwarning: unused variable\n",
+            ),
+            (
+                "tsc_eslint_biome",
+                "tsc --noEmit",
+                "src/a.ts(1,1): error TS2322: bad type\n",
+            ),
+            (
+                "ruff_mypy_uv",
+                "ruff check .",
+                "src/a.py:1:1: error: unused import\nFound 1 error.\n",
+            ),
+            (
+                "kubectl_terraform",
+                "terraform plan",
+                "still creating...\nPlan: 1 to add, 0 to change, 0 to destroy.\n",
+            ),
+            (
+                "git_diff",
+                "git diff",
+                "diff --git a/a.rs b/a.rs\n@@ -1 +1 @@\n+added line\n",
+            ),
+            (
+                "gh_cli",
+                "gh pr list",
+                "Showing 1 of 1 open pull request\n#12 Fix bug\n",
+            ),
+        ];
+        for (name, cmd, keep) in cases {
+            let mut raw = String::new();
+            let noise_lines = if name == "git_diff" { 220 } else { 80 };
+            for i in 0..noise_lines {
+                let line = if name == "git_diff" {
+                    format!(" context line {i} repeated noise\n")
+                } else {
+                    format!("noise line {i} that should be dropped\n")
+                };
+                raw.push_str(&line);
+            }
+            raw.push_str(keep);
+            let comp = compress(cmd, &raw)
+                .unwrap_or_else(|| panic!("profile {name} should compress its sample"));
+            assert_eq!(comp.filter_name, name, "{comp:?}");
+        }
+    }
+
+    #[test]
+    fn simple_and_chain_filters_final_command_and_rejects_pipelines() {
+        let mut raw = String::from("running 120 tests\n");
+        for i in 0..120 {
+            raw.push_str(&format!("test suite::case_{i:03} ... ok\n"));
+        }
+        raw.push_str("test result: ok. 120 passed; 0 failed\n");
+        let comp = compress("cd sub && cargo test --workspace", &raw)
+            .expect("final command in a simple && chain should match");
+        assert_eq!(comp.filter_name, "cargo_test");
+        let comp = compress("cargo build && cargo test", &raw)
+            .expect("last command of simple && chain matches");
+        assert_eq!(comp.filter_name, "cargo_test");
+        assert!(
+            compress("cargo test | tee log", &raw).is_none(),
+            "pipelines never filter"
+        );
+        assert!(
+            compress("cargo test > out.log", &raw).is_none(),
+            "redirects never filter"
         );
     }
 }

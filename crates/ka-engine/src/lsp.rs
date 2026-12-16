@@ -1,10 +1,14 @@
 //! Opt-in language-server integration: a hand-rolled LSP client over
 //! stdio (JSON-RPC with `Content-Length` framing — no new dependency,
 //! same precedent as the MCP client). Diagnostics and navigation by
-//! default; with `[lsp] write_through = true`, also rename and code
-//! actions that act through the server (`hands/lsp_write.rs`) and
-//! `workspace/applyEdit` reverse requests claimed by those hands.
-//! No completions, no hover.
+//! default (plus hover, type_definition, implementation and call
+//! hierarchy through the `lsp` hand); with `[lsp] write_through = true`,
+//! also rename and code actions that act through the server
+//! (`hands/lsp_write.rs`) and `workspace/applyEdit` reverse requests
+//! claimed by those hands. Crashed servers fail pending requests
+//! immediately and restart up to three times with exponential backoff;
+//! the last handle drop sends graceful `shutdown` + `exit`. No
+//! completions.
 //!
 //! Contract (the opencode #9102 lesson): diagnostics are informational
 //! context appended to a *successful* edit/write tool result. They never
@@ -162,7 +166,21 @@ pub fn language_for(path: &Path) -> Option<&'static str> {
         "ts" | "tsx" => "typescript",
         "js" | "jsx" | "mjs" | "cjs" => "javascript",
         "go" => "go",
-        "c" | "cc" | "cpp" | "h" | "hpp" => "c",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => "cpp",
+        "cs" => "csharp",
+        "kt" | "kts" => "kotlin",
+        "swift" => "swift",
+        "php" => "php",
+        "ex" | "exs" => "elixir",
+        "zig" => "zig",
+        "scala" | "sc" => "scala",
+        "lua" => "lua",
+        "sh" | "bash" | "zsh" => "shell",
+        "yml" | "yaml" => "yaml",
+        "toml" => "toml",
+        "vue" => "vue",
+        "svelte" => "svelte",
         "java" => "java",
         "rb" => "ruby",
         _ => return None,
@@ -615,9 +633,14 @@ type Cache = parking_lot::Mutex<HashMap<String, Option<Vec<Diag>>>>;
 /// Document versions we have sent (URI → version), shared with the
 /// reader tasks for stale-publish filtering.
 type Versions = parking_lot::Mutex<HashMap<String, i64>>;
+struct PendingReq {
+    lang: String,
+    tx: oneshot::Sender<serde_json::Value>,
+}
+
 /// Request responses owed to callers (id → waiter). The reader task
 /// completes the matching sender; everyone else times out.
-type Pending = parking_lot::Mutex<HashMap<i64, oneshot::Sender<serde_json::Value>>>;
+type Pending = parking_lot::Mutex<HashMap<i64, PendingReq>>;
 /// Server→client `workspace/applyEdit` requests waiting for a write-
 /// through hand to claim them (per language). Bounded: a request that
 /// arrives when the queue is full is answered `applied: false` instead
@@ -633,7 +656,7 @@ struct ReverseReq {
 
 /// A ready server child for one language.
 struct ServerProc {
-    _child: Child,
+    child: Child,
     /// Taken out while a write is in flight so the server-table lock is
     /// never held across an await (guards are `!Send`).
     writer: Option<ChildStdin>,
@@ -645,11 +668,21 @@ enum Server {
     Ready(ServerProc),
 }
 
+/// Consecutive crash/restart attempts allowed per language before it is
+/// marked failed for the session.
+const MAX_RESTARTS: u32 = 3;
+/// Initial restart backoff (doubles each retry).
+const RESTART_BACKOFF_MS: u64 = 100;
+
 struct Inner {
     servers: HashMap<String, Server>,
-    /// Languages whose server failed to spawn or initialize; never
-    /// retried within the session.
+    /// Languages whose server exhausted its restarts; never retried again.
     failed: HashSet<String>,
+    /// Consecutive failure count per language (reset when a server is ready).
+    failures: HashMap<String, u32>,
+    /// Active attempt generation per language: stale reader tasks cannot
+    /// double-count failures after a replacement attempt starts.
+    generations: HashMap<String, u64>,
 }
 
 /// Everything the manager, background starters, and reader tasks share.
@@ -661,6 +694,8 @@ struct Shared {
     versions: std::sync::Arc<Versions>,
     /// Request ids handed out so far (initialize owns 1).
     next_id: std::sync::atomic::AtomicI64,
+    /// Monotonic attempt generation counter.
+    next_gen: std::sync::atomic::AtomicU64,
     pending: std::sync::Arc<Pending>,
     /// Unclaimed `workspace/applyEdit` reverse requests.
     reverse: std::sync::Arc<Reverse>,
@@ -670,14 +705,54 @@ struct Shared {
     /// "not writable".
     write_lock: tokio::sync::Mutex<()>,
     cwd: PathBuf,
+    /// Set when the manager shuts down: dying servers must not restart.
+    shutting_down: std::sync::atomic::AtomicBool,
 }
 
 /// Diagnostics manager: a cheap cloneable handle, inert unless
 /// `[lsp] enable = true`. Servers die with the last handle (children
-/// carry `kill_on_drop`).
-#[derive(Clone)]
+/// carry `kill_on_drop`, and the last Drop sends shutdown + exit).
 pub struct LspManager {
     shared: std::sync::Arc<Shared>,
+    owners: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Clone for LspManager {
+    fn clone(&self) -> Self {
+        self.owners
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self {
+            shared: self.shared.clone(),
+            owners: self.owners.clone(),
+        }
+    }
+}
+
+impl Drop for LspManager {
+    fn drop(&mut self) {
+        if self
+            .owners
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            != 1
+        {
+            return;
+        }
+        let shared = self.shared.clone();
+        if shared
+            .shutting_down
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                shutdown_all(shared).await;
+            });
+        } else {
+            let mut inner = shared.inner.lock();
+            inner.servers.clear();
+        }
+    }
 }
 
 impl LspManager {
@@ -690,16 +765,38 @@ impl LspManager {
                 inner: parking_lot::Mutex::new(Inner {
                     servers: HashMap::new(),
                     failed: HashSet::new(),
+                    failures: HashMap::new(),
+                    generations: HashMap::new(),
                 }),
                 cache: std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new())),
                 versions: std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new())),
                 next_id: std::sync::atomic::AtomicI64::new(2),
+                next_gen: std::sync::atomic::AtomicU64::new(0),
                 pending: std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new())),
                 reverse: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
                 write_lock: tokio::sync::Mutex::new(()),
                 cwd: cwd.to_path_buf(),
+                shutting_down: std::sync::atomic::AtomicBool::new(false),
             }),
+            owners: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1)),
         }
+    }
+
+    /// Gracefully shut every ready server down (`shutdown` request +
+    /// `exit` notification) and drop the children. Idempotent.
+    pub async fn close(&self) {
+        if !self
+            .shared
+            .shutting_down
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            shutdown_all(self.shared.clone()).await;
+        }
+    }
+
+    /// Alias for [`Self::close`].
+    pub async fn shutdown(&self) {
+        self.close().await;
     }
 
     /// Report a file's new content. Returns `true` when a didOpen/
@@ -772,12 +869,26 @@ impl LspManager {
             })
         };
         // ready: write through the shared lock (never holds the table
-        // lock across the pipe await; a dead pipe fails the language
-        // for the session)
-        match self.write_to_server(lang, &msg).await {
-            Ok(()) => true,
-            Err(()) => false,
+        // lock across the pipe await; a dead pipe triggers the restart
+        // path)
+        if self.write_to_server(lang, &msg).await.is_err() {
+            return false;
         }
+        if version > 1 {
+            // didSave after didChange so rust-analyzer/clippy, gopls and
+            // eslint refresh diagnostics for the edited file.
+            let save = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didSave",
+                "params": {
+                    "textDocument": { "uri": uri }
+                }
+            });
+            if self.write_to_server(lang, &save).await.is_err() {
+                return false;
+            }
+        }
+        true
     }
 
     /// Latest rendered diagnostics for `path` (`None` when the server
@@ -913,7 +1024,13 @@ impl LspManager {
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = oneshot::channel::<serde_json::Value>();
-        self.shared.pending.lock().insert(id, tx);
+        self.shared.pending.lock().insert(
+            id,
+            PendingReq {
+                lang: lang.to_string(),
+                tx,
+            },
+        );
         let msg = serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1049,7 +1166,13 @@ impl LspManager {
             .next_id
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, mut rx) = oneshot::channel::<serde_json::Value>();
-        self.shared.pending.lock().insert(id, tx);
+        self.shared.pending.lock().insert(
+            id,
+            PendingReq {
+                lang: lang.to_string(),
+                tx,
+            },
+        );
         let msg = serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1228,20 +1351,88 @@ fn cached(cache: &Cache, uri: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Record one server failure/crash for `lang`: wake no one (read_loop
+/// does), clear per-language document state, and either schedule a
+/// restart with exponential backoff or mark the language failed after
+/// [`MAX_RESTARTS`]. `attempt_gen` guards against stale reader tasks counting a
+/// failure that belongs to a superseded attempt.
+fn record_server_failure(shared: &std::sync::Arc<Shared>, lang: &str, attempt_gen: Option<u64>) {
+    let mut inner = shared.inner.lock();
+    if let Some(g) = attempt_gen {
+        if inner.generations.get(lang) != Some(&g) {
+            return;
+        }
+    }
+    inner.generations.remove(lang);
+    inner.servers.remove(lang);
+    // drop cached diagnostics/versions for this language so the next
+    // open_if_needed sends a fresh didOpen against the restarted server
+    let lang_owned = lang.to_string();
+    shared.cache.lock().retain(|uri, _| {
+        path_of_uri(uri)
+            .and_then(|p| language_for(Path::new(&p)).map(str::to_string))
+            .as_deref()
+            != Some(lang_owned.as_str())
+    });
+    shared.versions.lock().retain(|uri, _| {
+        path_of_uri(uri)
+            .and_then(|p| language_for(Path::new(&p)).map(str::to_string))
+            .as_deref()
+            != Some(lang_owned.as_str())
+    });
+    if shared
+        .shutting_down
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    let count = inner.failures.entry(lang.to_string()).or_insert(0);
+    *count += 1;
+    let attempt = *count;
+    let Some(command) = shared.commands.get(lang).cloned() else {
+        inner.failed.insert(lang.to_string());
+        return;
+    };
+    if attempt > MAX_RESTARTS {
+        inner.failed.insert(lang.to_string());
+        return;
+    }
+    // keep a Starting placeholder so touch/start_all do not race a
+    // duplicate attempt while the backoff sleeps
+    inner.servers.insert(lang.to_string(), Server::Starting);
+    drop(inner);
+    let delay = std::time::Duration::from_millis(
+        RESTART_BACKOFF_MS.saturating_mul(1u64 << attempt.saturating_sub(1).min(4)),
+    );
+    let shared = shared.clone();
+    let lang = lang.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        start_server(&shared, &lang, &command, None).await;
+    });
+}
+
 /// Background handshake: spawn the server, `initialize` → `initialized`
 /// → optionally didOpen the content that kicked us off, then publish it
-/// ready. Any failure marks the language failed for the session (no
-/// retries).
+/// ready. Failures feed [`record_server_failure`] (bounded restarts with
+/// exponential backoff, then failed for the session).
 async fn start_server(
     shared: &std::sync::Arc<Shared>,
     lang: &str,
     command: &str,
     first_doc: Option<(&str, &str)>,
 ) {
-    let fail = |shared: &Shared, lang: &str| {
+    let attempt_gen = shared
+        .next_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    {
         let mut inner = shared.inner.lock();
-        inner.servers.remove(lang);
-        inner.failed.insert(lang.to_string());
+        inner.generations.insert(lang.to_string(), attempt_gen);
+        inner.servers.insert(lang.to_string(), Server::Starting);
+    }
+    let fail = |shared: &std::sync::Arc<Shared>, lang: &str| {
+        record_server_failure(shared, lang, Some(attempt_gen));
     };
     let mut argv = command.split_whitespace().map(str::to_string);
     let Some(program) = argv.next() else {
@@ -1281,6 +1472,7 @@ async fn start_server(
         BufReader::new(reader),
         shared.clone(),
         lang.to_string(),
+        attempt_gen,
         init_tx,
     ));
     let init = serde_json::json!({
@@ -1290,7 +1482,33 @@ async fn start_server(
         "params": {
             "processId": null,
             "rootUri": uri_for(&shared.cwd),
-            "capabilities": {},
+            "capabilities": {
+                "textDocument": {
+                    "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
+                    "publishDiagnostics": { "versionSupport": true },
+                    "synchronization": { "didSave": true },
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
+                    "definition": { "linkSupport": true },
+                    "typeDefinition": { "linkSupport": true },
+                    "implementation": { "linkSupport": true },
+                    "callHierarchy": {},
+                    "codeAction": {
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": ["quickfix", "refactor", "source"]
+                            }
+                        }
+                    }
+                },
+                "workspace": {
+                    "workspaceEdit": { "documentChanges": true },
+                    "symbol": {},
+                    "fileOperations": {
+                        "willRename": true,
+                        "didRename": true
+                    }
+                }
+            },
         },
     });
     if write_msg(&mut writer, &init).await.is_err() {
@@ -1334,10 +1552,19 @@ async fn start_server(
             return;
         }
     }
-    shared.inner.lock().servers.insert(
+    let mut inner = shared.inner.lock();
+    if shared
+        .shutting_down
+        .load(std::sync::atomic::Ordering::SeqCst)
+        || inner.generations.get(lang) != Some(&attempt_gen)
+    {
+        return;
+    }
+    inner.failures.remove(lang);
+    inner.servers.insert(
         lang.to_string(),
         Server::Ready(ServerProc {
-            _child: child,
+            child,
             writer: Some(writer),
         }),
     );
@@ -1355,7 +1582,11 @@ async fn write_msg(w: &mut ChildStdin, msg: &serde_json::Value) -> std::io::Resu
 /// the language for the session — same policy as `touch`. Shared by the
 /// manager methods and the read loop (which answers server→client
 /// requests on the same pipe).
-async fn send_message(shared: &Shared, lang: &str, msg: &serde_json::Value) -> Result<(), ()> {
+async fn send_message(
+    shared: &std::sync::Arc<Shared>,
+    lang: &str,
+    msg: &serde_json::Value,
+) -> Result<(), ()> {
     let _guard = shared.write_lock.lock().await;
     let mut writer = {
         let mut inner = shared.inner.lock();
@@ -1368,9 +1599,7 @@ async fn send_message(shared: &Shared, lang: &str, msg: &serde_json::Value) -> R
         return Err(());
     };
     if write_msg(w, msg).await.is_err() {
-        let mut inner = shared.inner.lock();
-        inner.servers.remove(lang);
-        inner.failed.insert(lang.to_string());
+        record_server_failure(shared, lang, None);
         return Err(());
     }
     let mut inner = shared.inner.lock();
@@ -1405,6 +1634,7 @@ async fn read_loop<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     shared: std::sync::Arc<Shared>,
     lang: String,
+    attempt_gen: u64,
     init_tx: oneshot::Sender<bool>,
 ) {
     let mut init_tx = Some(init_tx);
@@ -1424,8 +1654,8 @@ async fn read_loop<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
                     if let Some(tx) = init_tx.take() {
                         let _ = tx.send(msg.get("result").is_some());
                     }
-                } else if let Some(tx) = shared.pending.lock().remove(&id) {
-                    let _ = tx.send(msg);
+                } else if let Some(req) = shared.pending.lock().remove(&id) {
+                    let _ = req.tx.send(msg);
                 }
                 continue;
             }
@@ -1525,14 +1755,84 @@ async fn read_loop<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
         // everything else (logMessage, progress, ...) is ignored
     }
     // pipe closed: the server died. Wake a handshake still waiting on
-    // the initialize response, then demote so requests fail fast
-    // instead of hanging to REQUEST_TIMEOUT on a dead stdin.
+    // the initialize response, fail every pending request for this
+    // language immediately (no 15 s hang), then schedule a restart with
+    // backoff or mark failed after MAX_RESTARTS.
     if let Some(tx) = init_tx.take() {
         let _ = tx.send(false);
     }
-    let mut inner = shared.inner.lock();
-    inner.servers.remove(&lang);
-    inner.failed.insert(lang);
+    let err = serde_json::json!({
+        "jsonrpc": "2.0",
+        "error": { "code": -32000, "message": format!("{lang} language server closed") }
+    });
+    {
+        let mut pending = shared.pending.lock();
+        let ids: Vec<i64> = pending
+            .iter()
+            .filter(|(_, req)| req.lang == lang)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(req) = pending.remove(&id) {
+                let _ = req.tx.send(err.clone());
+            }
+        }
+    }
+    record_server_failure(&shared, &lang, Some(attempt_gen));
+}
+
+/// Gracefully stop every ready server: send a `shutdown` request, wait
+/// briefly for its response, send `exit`, then wait (bounded) and kill
+/// any stragglers.
+async fn shutdown_all(shared: std::sync::Arc<Shared>) {
+    let procs: Vec<(String, ServerProc)> = {
+        let mut inner = shared.inner.lock();
+        inner
+            .servers
+            .drain()
+            .filter_map(|(lang, server)| match server {
+                Server::Ready(p) => Some((lang, p)),
+                Server::Starting => None,
+            })
+            .collect()
+    };
+    for (lang, mut proc) in procs {
+        let Some(mut writer) = proc.writer.take() else {
+            let _ = proc.child.kill().await;
+            continue;
+        };
+        let id = shared
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let shutdown = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "shutdown",
+            "params": null
+        });
+        let (tx, mut rx) = oneshot::channel::<serde_json::Value>();
+        shared.pending.lock().insert(
+            id,
+            PendingReq {
+                lang: lang.clone(),
+                tx,
+            },
+        );
+        if write_msg(&mut writer, &shutdown).await.is_ok() {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), &mut rx).await;
+            shared.pending.lock().remove(&id);
+            let exit = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "exit",
+                "params": null
+            });
+            let _ = write_msg(&mut writer, &exit).await;
+            drop(writer);
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), proc.child.wait())
+                .await;
+        }
+        let _ = proc.child.kill().await;
+    }
 }
 
 #[cfg(test)]
@@ -1610,6 +1910,20 @@ mod tests {
         assert_eq!(language_for(Path::new("a/b.rs")), Some("rust"));
         assert_eq!(language_for(Path::new("x.TS")), Some("typescript"));
         assert_eq!(language_for(Path::new("a.txt")), None);
+        assert_eq!(language_for(Path::new("a.cc")), Some("cpp"));
+        assert_eq!(language_for(Path::new("a.cpp")), Some("cpp"));
+        assert_eq!(language_for(Path::new("a.hpp")), Some("cpp"));
+        assert_eq!(language_for(Path::new("a.c")), Some("c"));
+        assert_eq!(language_for(Path::new("a.cs")), Some("csharp"));
+        assert_eq!(language_for(Path::new("a.kt")), Some("kotlin"));
+        assert_eq!(language_for(Path::new("a.swift")), Some("swift"));
+        assert_eq!(language_for(Path::new("a.ex")), Some("elixir"));
+        assert_eq!(language_for(Path::new("a.zig")), Some("zig"));
+        assert_eq!(language_for(Path::new("a.sh")), Some("shell"));
+        assert_eq!(language_for(Path::new("a.yaml")), Some("yaml"));
+        assert_eq!(language_for(Path::new("a.toml")), Some("toml"));
+        assert_eq!(language_for(Path::new("a.vue")), Some("vue"));
+        assert_eq!(language_for(Path::new("a.svelte")), Some("svelte"));
         assert_eq!(
             uri_for(Path::new("/tmp/s p/q.rs")),
             "file:///tmp/s%20p/q.rs"
@@ -1864,6 +2178,280 @@ cat > /dev/null
             m.diagnostics(&src).is_none(),
             "stale diagnostics must not reattach from a silent server"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn write_python_fake(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, script).unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn initialize_capabilities_did_save_and_graceful_shutdown() {
+        let dir = std::env::temp_dir().join(format!("ka-lsp-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log.jsonl");
+        let fake = dir.join("fake.py");
+        let log_lit = serde_json::to_string(&log.to_string_lossy().to_string()).unwrap();
+        let script = r#"import sys, json
+log_path = LOG_PATH
+def log(obj):
+    with open(log_path, "a") as f:
+        f.write(json.dumps(obj) + "\n")
+def send(o):
+    b = json.dumps(o).encode()
+    sys.stdout.buffer.write(("Content-Length: %d\r\n\r\n" % len(b)).encode() + b)
+    sys.stdout.buffer.flush()
+while True:
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        if line in (b"\r\n", b"\n"):
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":")[1].strip())
+    if length is None:
+        continue
+    msg = json.loads(sys.stdin.buffer.read(length))
+    method = msg.get("method")
+    log({"method": method, "params": msg.get("params")})
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif method == "exit":
+        sys.exit(0)
+    elif msg.get("id") is not None:
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+"#
+        .replace("LOG_PATH", &log_lit);
+        write_python_fake(&fake, &script);
+        let m = live_manager(&dir, format!("python3 {}", fake.display()));
+        let src = dir.join("x.rs");
+        assert!(!m.touch(&src, "let x: u32 = 1;\n").await);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !m.is_ready("rust") && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(m.is_ready("rust"), "server becomes ready");
+        assert!(
+            m.touch(&src, "let x: u64 = 2;\n").await,
+            "didChange + didSave sent"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut text = String::new();
+        while std::time::Instant::now() < deadline {
+            text = std::fs::read_to_string(&log).unwrap_or_default();
+            if text.contains("\"textDocument/didSave\"") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let change_at = text
+            .find("\"textDocument/didChange\"")
+            .expect("didChange sent");
+        let save_at = text.find("\"textDocument/didSave\"").expect("didSave sent");
+        assert!(change_at < save_at, "didSave must follow didChange: {text}");
+        let mut checked_caps = false;
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if v["method"] == "initialize" {
+                let caps = &v["params"]["capabilities"];
+                assert_eq!(
+                    caps.pointer("/textDocument/documentSymbol/hierarchicalDocumentSymbolSupport"),
+                    Some(&serde_json::json!(true))
+                );
+                assert_eq!(
+                    caps.pointer("/textDocument/publishDiagnostics/versionSupport"),
+                    Some(&serde_json::json!(true))
+                );
+                assert_eq!(
+                    caps.pointer("/workspace/workspaceEdit/documentChanges"),
+                    Some(&serde_json::json!(true))
+                );
+                assert!(
+                    caps.pointer("/textDocument/codeAction/codeActionLiteralSupport")
+                        .is_some(),
+                    "codeActionLiteralSupport advertised: {caps}"
+                );
+                checked_caps = true;
+            }
+        }
+        assert!(checked_caps, "initialize capabilities logged: {text}");
+        m.close().await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut after = String::new();
+        while std::time::Instant::now() < deadline {
+            after = std::fs::read_to_string(&log).unwrap_or_default();
+            if after.contains("\"shutdown\"") && after.contains("\"exit\"") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            after.contains("\"shutdown\""),
+            "shutdown request sent: {after}"
+        );
+        assert!(
+            after.contains("\"exit\""),
+            "exit notification sent: {after}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn crashed_server_restarts_with_backoff_and_serves_requests() {
+        let dir = std::env::temp_dir().join(format!("ka-lsp-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let counter = dir.join("counter");
+        let fake = dir.join("fake.py");
+        let counter_lit = serde_json::to_string(&counter.to_string_lossy().to_string()).unwrap();
+        let script = r#"import sys, json
+counter = COUNTER
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":")[1].strip())
+    if length is None:
+        return None
+    return json.loads(sys.stdin.buffer.read(length))
+def send(o):
+    b = json.dumps(o).encode()
+    sys.stdout.buffer.write(("Content-Length: %d\r\n\r\n" % len(b)).encode() + b)
+    sys.stdout.buffer.flush()
+try:
+    c = int(open(counter).read())
+except Exception:
+    c = 0
+c += 1
+open(counter, "w").write(str(c))
+while True:
+    msg = read_msg()
+    if msg is None:
+        sys.exit(0)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+        if c == 1:
+            sys.exit(0)
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif method == "exit":
+        sys.exit(0)
+    elif msg.get("id") is not None:
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"contents": {"kind": "markdown", "value": "RESTARTED"}}})
+"#
+        .replace("COUNTER", &counter_lit);
+        write_python_fake(&fake, &script);
+        let m = live_manager(&dir, format!("python3 {}", fake.display()));
+        m.start_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let mut ready = false;
+        while std::time::Instant::now() < deadline {
+            let launches = std::fs::read_to_string(&counter)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            if launches >= 2 && m.is_ready("rust") {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(ready, "server should restart after first crash");
+        let result = m
+            .request(
+                "rust",
+                "textDocument/hover",
+                serde_json::json!({"textDocument":{"uri":"file:///x.rs"},"position":{"line":0,"character":0}}),
+            )
+            .await
+            .expect("restarted server answers");
+        assert_eq!(result["contents"]["value"], "RESTARTED", "{result}");
+        m.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pending_request_fails_fast_when_server_exits() {
+        let dir = std::env::temp_dir().join(format!("ka-lsp-eof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("fake.py");
+        let script = r#"import sys, json
+def read_msg():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":")[1].strip())
+    if length is None:
+        return None
+    return json.loads(sys.stdin.buffer.read(length))
+def send(o):
+    b = json.dumps(o).encode()
+    sys.stdout.buffer.write(("Content-Length: %d\r\n\r\n" % len(b)).encode() + b)
+    sys.stdout.buffer.flush()
+while True:
+    msg = read_msg()
+    if msg is None:
+        sys.exit(0)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"capabilities": {}}})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+    elif method == "exit":
+        sys.exit(0)
+    elif method == "boom":
+        sys.exit(0)
+    elif msg.get("id") is not None:
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": None})
+"#;
+        write_python_fake(&fake, script);
+        let m = live_manager(&dir, format!("python3 {}", fake.display()));
+        m.start_all();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !m.is_ready("rust") && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(m.is_ready("rust"));
+        let started = std::time::Instant::now();
+        let err = m
+            .request("rust", "boom", serde_json::json!({}))
+            .await
+            .expect_err("dying server fails the pending request");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "pending request must not hang to the 15 s timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(err.contains("closed") || err.contains("error"), "{err}");
+        m.close().await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

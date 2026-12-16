@@ -154,13 +154,13 @@ fn normalize_edit_obj(
         && map.get("new").is_some_and(Value::is_string);
 
     let allowed: Option<&[&str]> = if has_valid_edits {
-        Some(&["edits"])
+        Some(&["edits", "force"])
     } else if has_valid_patch {
-        Some(&["patch"])
+        Some(&["patch", "force"])
     } else if has_valid_ops {
-        Some(&["path", "ops"])
+        Some(&["path", "ops", "force"])
     } else if has_valid_exact {
-        Some(&["path", "old", "new", "replace_all"])
+        Some(&["path", "old", "new", "replace_all", "force"])
     } else {
         None
     };
@@ -239,17 +239,49 @@ pub fn preview_diff(ctx: &HandContext, args: &Value) -> Option<String> {
     let per_file_cap = if specs.len() > 1 { 12 } else { 24 };
     for spec in specs {
         let full = super::read::resolve(ctx, &spec.path);
-        let old = std::fs::read_to_string(&full).ok()?;
-        let (new, _) = compute_file_update(&full, &old, &spec.mode).ok()?;
-        let diff = super::unified_diff(&spec.path, &old, &new, per_file_cap);
-        if !diff.is_empty() {
-            parts.push(diff);
+        match &spec.mode {
+            FileEditMode::Add { content } => {
+                let diff = super::unified_diff(&spec.path, "", content, per_file_cap);
+                if !diff.is_empty() {
+                    parts.push(diff);
+                }
+            }
+            FileEditMode::Delete => {
+                let old = std::fs::read_to_string(&full).ok()?;
+                let diff = super::unified_diff(&spec.path, &old, "", per_file_cap);
+                if !diff.is_empty() {
+                    parts.push(diff);
+                }
+            }
+            _ => {
+                let old = std::fs::read_to_string(&full).ok()?;
+                let (body, has_bom) = strip_bom(&old);
+                let (updated, _) = compute_file_update(&full, body, &spec.mode).ok()?;
+                let new = if has_bom {
+                    format!("\u{FEFF}{updated}")
+                } else {
+                    updated
+                };
+                let diff = super::unified_diff(&spec.path, &old, &new, per_file_cap);
+                if !diff.is_empty() {
+                    parts.push(diff);
+                }
+            }
         }
     }
     if parts.is_empty() {
         None
     } else {
         Some(parts.join("\n"))
+    }
+}
+
+/// Split a UTF-8 BOM off the front of `text`, returning the body and
+/// whether the BOM was present.
+fn strip_bom(text: &str) -> (&str, bool) {
+    match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => (rest, true),
+        None => (text, false),
     }
 }
 
@@ -265,6 +297,10 @@ enum FileEditMode<'a> {
     Patch {
         hunks: Vec<PatchHunk>,
     },
+    Add {
+        content: String,
+    },
+    Delete,
 }
 
 struct PatchHunk {
@@ -296,6 +332,8 @@ enum AnchoredOp<'a> {
 struct FileEditSpec<'a> {
     path: String,
     mode: FileEditMode<'a>,
+    /// For patch `*** Move to:` / unified renames: destination path.
+    move_to: Option<String>,
 }
 
 fn parse_file_specs(args: &Value) -> Result<Vec<FileEditSpec<'_>>, String> {
@@ -358,11 +396,32 @@ fn parse_unified_header_pair<'a>(
     Some((old_raw, new_raw))
 }
 
-fn normalize_unified_paths<'a>(old_raw: &'a str, new_raw: &'a str) -> (&'a str, &'a str) {
-    match (old_raw.strip_prefix("a/"), new_raw.strip_prefix("b/")) {
-        (Some(o), Some(n)) => (o, n),
-        _ => (old_raw, new_raw),
+/// Parse the two path tokens of a `diff --git a/old b/new` header,
+/// stripping `a/` and `b/` prefixes.
+fn parse_git_diff_paths(rest: &str) -> Option<(String, String)> {
+    let mut toks = rest.split_whitespace();
+    let old = toks.next()?;
+    let new = toks.next()?;
+    if toks.next().is_some() {
+        return None;
     }
+    let old = old.strip_prefix("a/").unwrap_or(old).to_string();
+    let new = new.strip_prefix("b/").unwrap_or(new).to_string();
+    Some((old, new))
+}
+
+fn normalize_unified_paths<'a>(old_raw: &'a str, new_raw: &'a str) -> (&'a str, &'a str) {
+    let old = if old_raw == "/dev/null" {
+        old_raw
+    } else {
+        old_raw.strip_prefix("a/").unwrap_or(old_raw)
+    };
+    let new = if new_raw == "/dev/null" {
+        new_raw
+    } else {
+        new_raw.strip_prefix("b/").unwrap_or(new_raw)
+    };
+    (old, new)
 }
 
 /// Extract every file path referenced by a Codex or unified diff patch header
@@ -448,6 +507,18 @@ fn extract_patch_paths(patch: &str) -> Vec<String> {
             push_unique(rest);
             i += 1;
             continue;
+        }
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some((old_p, new_p)) = parse_git_diff_paths(rest) {
+                push_unique(&old_p);
+                push_unique(&new_p);
+            }
+        }
+        if let Some(rest) = line.strip_prefix("rename from ") {
+            push_unique(rest);
+        }
+        if let Some(rest) = line.strip_prefix("rename to ") {
+            push_unique(rest);
         }
         if let Some(next) = lines.get(i + 1) {
             if let Some((old_raw, new_raw)) = parse_unified_header_pair(line, next) {
@@ -562,6 +633,61 @@ fn push_hunk_if_nonempty(hunks: &mut Vec<PatchHunk>, current: &mut Option<PatchH
     }
 }
 
+struct ParsedPatchFile {
+    path: String,
+    hunks: Vec<PatchHunk>,
+    add: Option<String>,
+    delete: bool,
+    move_to: Option<String>,
+}
+
+fn finalize_parsed(mut pf: ParsedPatchFile) -> Result<ParsedPatchFile, String> {
+    if pf.delete {
+        pf.hunks.clear();
+        pf.add = None;
+        return Ok(pf);
+    }
+    if let Some(mut content) = pf.add.take() {
+        for h in &pf.hunks {
+            if !h.old_lines.is_empty() {
+                return Err(format!(
+                    "edit: patch for {:?} adds a file but a hunk contains old lines",
+                    pf.path
+                ));
+            }
+            for line in &h.new_lines {
+                content.push_str(line);
+                content.push('\n');
+            }
+            if h.no_trailing_newline && content.ends_with('\n') {
+                content.pop();
+            }
+        }
+        pf.add = Some(content);
+        pf.hunks.clear();
+        return Ok(pf);
+    }
+    if pf.move_to.is_some() && pf.hunks.is_empty() {
+        return Ok(pf);
+    }
+    if pf.hunks.is_empty() || pf.hunks.iter().all(|h| h.old_lines == h.new_lines) {
+        return Err(format!("edit: patch for {:?} contains no changes", pf.path));
+    }
+    Ok(pf)
+}
+
+fn flush_parsed_file(
+    files: &mut Vec<ParsedPatchFile>,
+    current: &mut Option<ParsedPatchFile>,
+    current_hunk: &mut Option<PatchHunk>,
+) -> Result<(), String> {
+    if let Some(mut pf) = current.take() {
+        push_hunk_if_nonempty(&mut pf.hunks, current_hunk);
+        files.push(finalize_parsed(pf)?);
+    }
+    Ok(())
+}
+
 fn parse_patch_specs(patch: &str) -> Result<Vec<FileEditSpec<'static>>, String> {
     let lines = split_patch_lines(patch);
     let is_codex = lines.iter().any(|l| {
@@ -593,26 +719,32 @@ fn parse_patch_specs(patch: &str) -> Result<Vec<FileEditSpec<'static>>, String> 
 
     let mut seen = HashSet::new();
     let mut specs = Vec::with_capacity(raw_files.len());
-    for (path, hunks) in raw_files {
-        if !seen.insert(path.clone()) {
+    for pf in raw_files {
+        if !seen.insert(pf.path.clone()) {
             return Err(format!(
-                "edit: duplicate path {path:?} in patch; combine its hunks into one section"
+                "edit: duplicate path {:?} in patch; combine its hunks into one section",
+                pf.path
             ));
         }
-        if hunks.is_empty() || hunks.iter().all(|h| h.old_lines == h.new_lines) {
-            return Err(format!("edit: patch for {path:?} contains no changes"));
-        }
+        let mode = if pf.delete {
+            FileEditMode::Delete
+        } else if let Some(content) = pf.add {
+            FileEditMode::Add { content }
+        } else {
+            FileEditMode::Patch { hunks: pf.hunks }
+        };
         specs.push(FileEditSpec {
-            path,
-            mode: FileEditMode::Patch { hunks },
+            path: pf.path,
+            mode,
+            move_to: pf.move_to,
         });
     }
     Ok(specs)
 }
 
-fn parse_codex_patch(lines: &[&str]) -> Result<Vec<(String, Vec<PatchHunk>)>, String> {
-    let mut files: Vec<(String, Vec<PatchHunk>)> = Vec::new();
-    let mut current_file: Option<(String, Vec<PatchHunk>)> = None;
+fn parse_codex_patch(lines: &[&str]) -> Result<Vec<ParsedPatchFile>, String> {
+    let mut files: Vec<ParsedPatchFile> = Vec::new();
+    let mut current_file: Option<ParsedPatchFile> = None;
     let mut current_hunk: Option<PatchHunk> = None;
 
     for (i, &line) in lines.iter().enumerate() {
@@ -620,39 +752,64 @@ fn parse_codex_patch(lines: &[&str]) -> Result<Vec<(String, Vec<PatchHunk>)>, St
             continue;
         }
         if line == "*** End Patch" {
-            if let Some((path, mut hunks)) = current_file.take() {
-                push_hunk_if_nonempty(&mut hunks, &mut current_hunk);
-                files.push((path, hunks));
-            }
+            flush_parsed_file(&mut files, &mut current_file, &mut current_hunk)?;
             break;
         }
         if let Some(rest) = line.strip_prefix("*** Update File:") {
-            if let Some((path, mut hunks)) = current_file.take() {
-                push_hunk_if_nonempty(&mut hunks, &mut current_hunk);
-                files.push((path, hunks));
-            }
+            flush_parsed_file(&mut files, &mut current_file, &mut current_hunk)?;
             let path = rest.trim();
             if path.is_empty() {
                 return Err("edit: patch `*** Update File:` missing file path".to_string());
             }
-            current_file = Some((path.to_string(), Vec::new()));
+            current_file = Some(ParsedPatchFile {
+                path: path.to_string(),
+                hunks: Vec::new(),
+                add: None,
+                delete: false,
+                move_to: None,
+            });
             continue;
         }
-        if line.starts_with("*** Add File:") {
-            return Err(
-                "edit: patch directive `*** Add File:` is not supported by edit (use the write tool to create new files)"
-                    .to_string(),
-            );
+        if let Some(rest) = line.strip_prefix("*** Add File:") {
+            flush_parsed_file(&mut files, &mut current_file, &mut current_hunk)?;
+            let path = rest.trim();
+            if path.is_empty() {
+                return Err("edit: patch `*** Add File:` missing file path".to_string());
+            }
+            current_file = Some(ParsedPatchFile {
+                path: path.to_string(),
+                hunks: Vec::new(),
+                add: Some(String::new()),
+                delete: false,
+                move_to: None,
+            });
+            continue;
         }
-        if line.starts_with("*** Delete File:") {
-            return Err(
-                "edit: patch directive `*** Delete File:` is not supported by edit".to_string(),
-            );
+        if let Some(rest) = line.strip_prefix("*** Delete File:") {
+            flush_parsed_file(&mut files, &mut current_file, &mut current_hunk)?;
+            let path = rest.trim();
+            if path.is_empty() {
+                return Err("edit: patch `*** Delete File:` missing file path".to_string());
+            }
+            files.push(finalize_parsed(ParsedPatchFile {
+                path: path.to_string(),
+                hunks: Vec::new(),
+                add: None,
+                delete: true,
+                move_to: None,
+            })?);
+            continue;
         }
-        if line.starts_with("*** Move to:") {
-            return Err(
-                "edit: patch directive `*** Move to:` is not supported by edit".to_string(),
-            );
+        if let Some(rest) = line.strip_prefix("*** Move to:") {
+            let path = rest.trim();
+            if path.is_empty() {
+                return Err("edit: patch `*** Move to:` missing destination path".to_string());
+            }
+            let Some(pf) = current_file.as_mut() else {
+                return Err("edit: `*** Move to:` without a preceding file header".to_string());
+            };
+            pf.move_to = Some(path.to_string());
+            continue;
         }
         if line == "*** End of File" {
             if let Some(h) = current_hunk.as_mut() {
@@ -661,7 +818,7 @@ fn parse_codex_patch(lines: &[&str]) -> Result<Vec<(String, Vec<PatchHunk>)>, St
             continue;
         }
 
-        let Some((_, ref mut hunks)) = current_file else {
+        let Some(current) = current_file.as_mut() else {
             if line.trim().is_empty() {
                 continue;
             }
@@ -670,8 +827,22 @@ fn parse_codex_patch(lines: &[&str]) -> Result<Vec<(String, Vec<PatchHunk>)>, St
             ));
         };
 
+        if let Some(content) = current.add.as_mut() {
+            if let Some(rest) = line.strip_prefix('+') {
+                content.push_str(rest);
+                content.push('\n');
+                continue;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            return Err(format!(
+                "edit: unexpected line in `*** Add File:` body: {line:?}"
+            ));
+        }
+
         if line == "@@" || line.starts_with("@@ ") {
-            push_hunk_if_nonempty(hunks, &mut current_hunk);
+            push_hunk_if_nonempty(&mut current.hunks, &mut current_hunk);
             let (line_hint, anchor_hint) = parse_hunk_header(line);
             current_hunk = Some(PatchHunk {
                 old_lines: Vec::new(),
@@ -732,16 +903,13 @@ fn parse_codex_patch(lines: &[&str]) -> Result<Vec<(String, Vec<PatchHunk>)>, St
         }
     }
 
-    if let Some((path, mut hunks)) = current_file.take() {
-        push_hunk_if_nonempty(&mut hunks, &mut current_hunk);
-        files.push((path, hunks));
-    }
+    flush_parsed_file(&mut files, &mut current_file, &mut current_hunk)?;
     Ok(files)
 }
 
-fn parse_unified_patch(lines: &[&str]) -> Result<Vec<(String, Vec<PatchHunk>)>, String> {
-    let mut files: Vec<(String, Vec<PatchHunk>)> = Vec::new();
-    let mut current_file: Option<(String, Vec<PatchHunk>)> = None;
+fn parse_unified_patch(lines: &[&str]) -> Result<Vec<ParsedPatchFile>, String> {
+    let mut files: Vec<ParsedPatchFile> = Vec::new();
+    let mut current_file: Option<ParsedPatchFile> = None;
     let mut current_hunk: Option<PatchHunk> = None;
     // Declared `@@ -o,len +n,len @@` counts of the active hunk. While any
     // remain, body lines are consumed against the counts and never
@@ -755,21 +923,18 @@ fn parse_unified_patch(lines: &[&str]) -> Result<Vec<(String, Vec<PatchHunk>)>, 
         if let Some((old_left, new_left)) = hunk_counts {
             if old_left > 0 || new_left > 0 {
                 if line.starts_with("diff --git ") {
-                    if let Some((path, mut hunks)) = current_file.take() {
-                        push_hunk_if_nonempty(&mut hunks, &mut current_hunk);
-                        files.push((path, hunks));
-                    }
+                    flush_parsed_file(&mut files, &mut current_file, &mut current_hunk)?;
                     hunk_counts = None;
                     i += 1;
                     continue;
                 }
                 if line == "@@" || line.starts_with("@@ ") {
-                    let Some((_, ref mut hunks)) = current_file else {
+                    let Some(current) = current_file.as_mut() else {
                         return Err(format!(
                             "edit: unexpected line before unified diff header: {line:?}"
                         ));
                     };
-                    push_hunk_if_nonempty(hunks, &mut current_hunk);
+                    push_hunk_if_nonempty(&mut current.hunks, &mut current_hunk);
                     let (line_hint, anchor_hint) = parse_hunk_header(line);
                     hunk_counts = parse_hunk_counts(line);
                     current_hunk = Some(PatchHunk {
@@ -833,45 +998,94 @@ fn parse_unified_patch(lines: &[&str]) -> Result<Vec<(String, Vec<PatchHunk>)>, 
             }
         }
         if line.starts_with("diff --git ") {
-            if let Some((path, mut hunks)) = current_file.take() {
-                push_hunk_if_nonempty(&mut hunks, &mut current_hunk);
-                files.push((path, hunks));
+            flush_parsed_file(&mut files, &mut current_file, &mut current_hunk)?;
+            if let Some((old_p, new_p)) =
+                parse_git_diff_paths(line.strip_prefix("diff --git ").unwrap_or(""))
+            {
+                if old_p != new_p {
+                    current_file = Some(ParsedPatchFile {
+                        path: old_p,
+                        hunks: Vec::new(),
+                        add: None,
+                        delete: false,
+                        move_to: Some(new_p),
+                    });
+                }
             }
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("rename from ") {
+            if let Some(cur) = current_file.as_mut() {
+                cur.path = rest.trim().to_string();
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("rename to ") {
+            if let Some(cur) = current_file.as_mut() {
+                cur.move_to = Some(rest.trim().to_string());
+            }
+            i += 1;
+            continue;
+        }
+        if line.starts_with("index ")
+            || line.starts_with("old mode ")
+            || line.starts_with("new mode ")
+            || line.starts_with("similarity index ")
+            || line == "dissimilarity index"
+        {
             i += 1;
             continue;
         }
         if let Some(next) = lines.get(i + 1) {
             if let Some((old_raw, new_raw)) = parse_unified_header_pair(line, next) {
-                if let Some((path, mut hunks)) = current_file.take() {
-                    push_hunk_if_nonempty(&mut hunks, &mut current_hunk);
-                    files.push((path, hunks));
+                let reuse_rename = current_file.as_ref().is_some_and(|cur| {
+                    cur.hunks.is_empty()
+                        && cur.move_to.is_some()
+                        && cur.add.is_none()
+                        && !cur.delete
+                });
+                if !reuse_rename {
+                    flush_parsed_file(&mut files, &mut current_file, &mut current_hunk)?;
                 }
                 hunk_counts = None;
-                if old_raw == "/dev/null" {
-                    return Err(
-                        "edit: unified diff file creation (`--- /dev/null`) is not supported by edit (use the write tool)"
-                            .to_string(),
-                    );
-                }
-                if new_raw == "/dev/null" {
-                    return Err(
-                        "edit: unified diff file deletion (`+++ /dev/null`) is not supported by edit"
-                            .to_string(),
-                    );
-                }
                 let (old_path, new_path) = normalize_unified_paths(old_raw, new_raw);
-                if old_path != new_path {
-                    return Err(format!(
-                        "edit: unified diff file renames ({old_path:?} -> {new_path:?}) are not supported by edit"
-                    ));
+                if old_raw == "/dev/null" {
+                    current_file = Some(ParsedPatchFile {
+                        path: new_path.to_string(),
+                        hunks: Vec::new(),
+                        add: Some(String::new()),
+                        delete: false,
+                        move_to: None,
+                    });
+                } else if new_raw == "/dev/null" {
+                    current_file = Some(ParsedPatchFile {
+                        path: old_path.to_string(),
+                        hunks: Vec::new(),
+                        add: None,
+                        delete: true,
+                        move_to: None,
+                    });
+                } else if let Some(cur) = current_file.as_mut() {
+                    cur.path = old_path.to_string();
+                    cur.move_to = (old_path != new_path).then(|| new_path.to_string());
+                    cur.hunks.clear();
+                } else {
+                    current_file = Some(ParsedPatchFile {
+                        path: old_path.to_string(),
+                        hunks: Vec::new(),
+                        add: None,
+                        delete: false,
+                        move_to: (old_path != new_path).then(|| new_path.to_string()),
+                    });
                 }
-                current_file = Some((new_path.to_string(), Vec::new()));
                 i += 2;
                 continue;
             }
         }
 
-        let Some((_, ref mut hunks)) = current_file else {
+        let Some(current) = current_file.as_mut() else {
             // Skip git diff metadata headers (`index ...`, `old mode ...`, etc.)
             // and blank lines before the first `---`/`+++` pair.
             if line.trim().is_empty()
@@ -889,7 +1103,7 @@ fn parse_unified_patch(lines: &[&str]) -> Result<Vec<(String, Vec<PatchHunk>)>, 
         };
 
         if line == "@@" || line.starts_with("@@ ") {
-            push_hunk_if_nonempty(hunks, &mut current_hunk);
+            push_hunk_if_nonempty(&mut current.hunks, &mut current_hunk);
             let (line_hint, anchor_hint) = parse_hunk_header(line);
             hunk_counts = parse_hunk_counts(line);
             current_hunk = Some(PatchHunk {
@@ -956,10 +1170,7 @@ fn parse_unified_patch(lines: &[&str]) -> Result<Vec<(String, Vec<PatchHunk>)>, 
         i += 1;
     }
 
-    if let Some((path, mut hunks)) = current_file.take() {
-        push_hunk_if_nonempty(&mut hunks, &mut current_hunk);
-        files.push((path, hunks));
-    }
+    flush_parsed_file(&mut files, &mut current_file, &mut current_hunk)?;
     Ok(files)
 }
 
@@ -1146,6 +1357,7 @@ fn parse_one_spec(obj: &Value) -> Result<FileEditSpec<'_>, String> {
         return Ok(FileEditSpec {
             path: path.to_string(),
             mode: FileEditMode::Anchored { ops },
+            move_to: None,
         });
     }
     let (Some(old), Some(new)) = (
@@ -1168,6 +1380,7 @@ fn parse_one_spec(obj: &Value) -> Result<FileEditSpec<'_>, String> {
             new,
             replace_all,
         },
+        move_to: None,
     })
 }
 
@@ -1334,7 +1547,49 @@ fn compute_file_update(
             new,
             replace_all,
         } => {
-            let count = text.matches(old).count();
+            // CRLF-aware exact match: when the file uses CRLF line endings
+            // and the model supplied LF `old`/`new`, match against the
+            // LF-normalized text and restore CRLF on every output line.
+            let normalized;
+            let (haystack, needle, replacement) = if text.contains("\r\n")
+                && !old.contains('\r')
+                && !new.contains('\r')
+            {
+                normalized = text.replace("\r\n", "\n");
+                (normalized.as_str(), *old, *new)
+            } else if text.contains("\r\n") && (old.contains("\r\n") || new.contains("\r\n")) {
+                normalized = text.replace("\r\n", "\n");
+                let o = old.replace("\r\n", "\n");
+                let n = new.replace("\r\n", "\n");
+                let count = normalized.matches(&o).count();
+                if count == 0 {
+                    return Err(format!(
+                        "edit {}: `old` not found. It must match the file exactly (whitespace included); re-read the file.",
+                        path.display()
+                    ));
+                }
+                if count > 1 && !replace_all {
+                    return Err(format!(
+                        "edit {}: `old` matches {count} times; add \"replace_all\": true or use a longer, unique `old`.",
+                        path.display()
+                    ));
+                }
+                let updated_lf = if *replace_all {
+                    normalized.replace(&o, &n)
+                } else {
+                    normalized.replacen(&o, &n, 1)
+                };
+                let updated = updated_lf.replace('\n', "\r\n");
+                let count_out = if *replace_all { count } else { 1 };
+                let preview = first_changed_line(&o, &n);
+                return Ok((
+                    updated,
+                    format!("{} replacement(s)\n~ {preview}", count_out),
+                ));
+            } else {
+                (text, *old, *new)
+            };
+            let count = haystack.matches(needle).count();
             if count == 0 {
                 return Err(format!(
                     "edit {}: `old` not found. It must match the file exactly (whitespace included); re-read the file.",
@@ -1348,12 +1603,17 @@ fn compute_file_update(
                 ));
             }
             let updated = if *replace_all {
-                text.replace(old, new)
+                haystack.replace(needle, replacement)
             } else {
-                text.replacen(old, new, 1)
+                haystack.replacen(needle, replacement, 1)
+            };
+            let updated = if text.contains("\r\n") && !old.contains('\r') && !new.contains('\r') {
+                updated.replace('\n', "\r\n")
+            } else {
+                updated
             };
             let n = if *replace_all { count } else { 1 };
-            let preview = first_changed_line(old, new);
+            let preview = first_changed_line(needle, replacement);
             Ok((updated, format!("{} replacement(s)\n~ {preview}", n)))
         }
         FileEditMode::Anchored { ops } => {
@@ -1444,6 +1704,10 @@ fn compute_file_update(
             Ok((updated, format!("{} anchored op(s)", ops.len())))
         }
         FileEditMode::Patch { hunks } => apply_patch_hunks(path, text, hunks),
+        FileEditMode::Add { .. } | FileEditMode::Delete => Err(format!(
+            "edit {}: add/delete mode is handled by the batch executor",
+            path.display()
+        )),
     }
 }
 
@@ -1469,6 +1733,7 @@ impl EditHand {
                         "old": { "type": "string", "description": "Exact text to replace" },
                         "new": { "type": "string", "description": "Replacement text" },
                         "replace_all": { "type": "boolean", "description": "Replace every occurrence (exact mode)" },
+                        "force": { "type": "boolean", "description": "Allow editing a binary file (optional, default false)" },
                         "ops": {
                             "type": "array",
                             "description": "Hash-anchored line operations (anchored mode)",
@@ -1529,7 +1794,8 @@ impl EditHand {
                         "file_path": { "type": "string", "description": "Path to the file to edit" },
                         "old_string": { "type": "string", "description": "Exact text to replace" },
                         "new_string": { "type": "string", "description": "Replacement text" },
-                        "replace_all": { "type": "boolean", "description": "Replace every occurrence (default false)" }
+                        "replace_all": { "type": "boolean", "description": "Replace every occurrence (default false)" },
+                        "force": { "type": "boolean", "description": "Allow editing a binary file (optional, default false)" }
                     },
                     "required": ["file_path", "old_string", "new_string"],
                     "additionalProperties": false
@@ -1554,7 +1820,8 @@ impl EditHand {
                         "path": { "type": "string", "description": "Fallback single-file path for exact-match edit" },
                         "old": { "type": "string", "description": "Fallback exact text to replace" },
                         "new": { "type": "string", "description": "Fallback replacement text" },
-                        "replace_all": { "type": "boolean", "description": "Replace every occurrence (exact-match fallback)" }
+                        "replace_all": { "type": "boolean", "description": "Replace every occurrence (exact-match fallback)" },
+                        "force": { "type": "boolean", "description": "Allow editing a binary file (optional, default false)" }
                     }
                 }),
                 clearance: super::Clearance::Write,
@@ -1580,35 +1847,170 @@ impl Hand for EditHand {
                 Ok(s) => s,
                 Err(e) => return ToolOutput::err(e),
             };
+            let force = normalized
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
 
             // Phase 1: verify read ledger + compute every updated file in memory
             // before touching disk (all-or-nothing atomicity).
+            enum Action {
+                Write(String),
+                Delete,
+            }
             struct Prepared {
                 full: PathBuf,
-                original: String,
-                updated: String,
+                dest: Option<PathBuf>,
+                original: Option<Vec<u8>>,
+                action: Action,
                 summary: String,
+                display: String,
             }
             let mut prepared: Vec<Prepared> = Vec::with_capacity(specs.len());
             for spec in &specs {
-                let full = super::read::resolve(ctx, &spec.path);
-                if let Err(e) = ctx.ledger.lock().verify(&full) {
-                    return ToolOutput::err(format!("edit refused: {e}"));
+                if let Some(why) = super::protected::reason(&ctx.cwd, &spec.path) {
+                    return ToolOutput::err(format!(
+                        "edit refused: {} is protected ({why})",
+                        spec.path
+                    ));
                 }
-                let original = match std::fs::read_to_string(&full) {
-                    Ok(t) => t,
-                    Err(e) => return ToolOutput::err(format!("edit {}: {e}", full.display())),
-                };
-                let (updated, summary) = match compute_file_update(&full, &original, &spec.mode) {
-                    Ok(u) => u,
-                    Err(e) => return ToolOutput::err(e),
-                };
-                prepared.push(Prepared {
-                    full,
-                    original,
-                    updated,
-                    summary,
-                });
+                let full = super::read::resolve(ctx, &spec.path);
+                match &spec.mode {
+                    FileEditMode::Add { content } => {
+                        if let Some(to) = &spec.move_to {
+                            return ToolOutput::err(format!(
+                                "edit: cannot combine Add File with `*** Move to: {to}`"
+                            ));
+                        }
+                        let full = super::protected::normalize(&full);
+                        if full.exists() {
+                            return ToolOutput::err(format!(
+                                "edit {}: file already exists; use an update patch or the write tool",
+                                full.display()
+                            ));
+                        }
+                        prepared.push(Prepared {
+                            full: full.clone(),
+                            dest: None,
+                            original: None,
+                            action: Action::Write(content.clone()),
+                            summary: format!(
+                                "added file ({} bytes, {} lines)",
+                                content.len(),
+                                content.lines().count()
+                            ),
+                            display: full.display().to_string(),
+                        });
+                    }
+                    FileEditMode::Delete => {
+                        if let Some(to) = &spec.move_to {
+                            return ToolOutput::err(format!(
+                                "edit: cannot combine Delete File with `*** Move to: {to}`"
+                            ));
+                        }
+                        let full = super::protected::normalize(&full);
+                        if let Err(e) = ctx.ledger.lock().verify(&full) {
+                            return ToolOutput::err(format!("edit refused: {e}"));
+                        }
+                        let original = match std::fs::read(&full) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                return ToolOutput::err(format!("edit {}: {e}", full.display()));
+                            }
+                        };
+                        prepared.push(Prepared {
+                            full: full.clone(),
+                            dest: None,
+                            original: Some(original),
+                            action: Action::Delete,
+                            summary: "deleted file".to_string(),
+                            display: full.display().to_string(),
+                        });
+                    }
+                    _ => {
+                        if let Err(e) = ctx.ledger.lock().verify(&full) {
+                            return ToolOutput::err(format!("edit refused: {e}"));
+                        }
+                        let dest = match &spec.move_to {
+                            Some(to) => {
+                                if let Some(why) = super::protected::reason(&ctx.cwd, to) {
+                                    return ToolOutput::err(format!(
+                                        "edit refused: {} is protected ({why})",
+                                        to
+                                    ));
+                                }
+                                let dest =
+                                    super::protected::normalize(&super::read::resolve(ctx, to));
+                                if dest.exists() {
+                                    return ToolOutput::err(format!(
+                                        "edit {}: move destination {} already exists; refusing to overwrite",
+                                        full.display(),
+                                        dest.display()
+                                    ));
+                                }
+                                Some(dest)
+                            }
+                            None => None,
+                        };
+                        let original = match std::fs::read(&full) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                return ToolOutput::err(format!("edit {}: {e}", full.display()));
+                            }
+                        };
+                        if !force {
+                            let head = &original[..original.len().min(8192)];
+                            if super::read::looks_binary(head) {
+                                return ToolOutput::err(format!(
+                                    "edit refused: {} looks binary ({}); pass force: true to edit",
+                                    full.display(),
+                                    super::read::magic_type(head)
+                                ));
+                            }
+                        }
+                        let original_text = match String::from_utf8(original.clone()) {
+                            Ok(t) => t,
+                            Err(_) => {
+                                return ToolOutput::err(format!(
+                                    "edit {}: file is not valid UTF-8",
+                                    full.display()
+                                ));
+                            }
+                        };
+                        let (body, has_bom) = strip_bom(&original_text);
+                        let (updated_body, summary) = match &spec.mode {
+                            FileEditMode::Patch { hunks }
+                                if hunks.is_empty() && spec.move_to.is_some() =>
+                            {
+                                (body.to_string(), "renamed file".to_string())
+                            }
+                            _ => match compute_file_update(&full, body, &spec.mode) {
+                                Ok(u) => u,
+                                Err(e) => return ToolOutput::err(e),
+                            },
+                        };
+                        let updated = if has_bom {
+                            format!("\u{FEFF}{updated_body}")
+                        } else {
+                            updated_body
+                        };
+                        let (display, summary) = match &dest {
+                            Some(d) => (
+                                format!("{} -> {}", full.display(), d.display()),
+                                format!("moved to {}; {summary}", d.display()),
+                            ),
+                            None => (full.display().to_string(), summary),
+                        };
+                        prepared.push(Prepared {
+                            full,
+                            dest,
+                            original: Some(original),
+                            action: Action::Write(updated),
+                            summary,
+                            display,
+                        });
+                    }
+                }
             }
 
             // Phase 2: snapshot every file before mutating any of them
@@ -1616,21 +2018,62 @@ impl Hand for EditHand {
                 if let Err(e) = ctx.snapshots.lock().snapshot(&item.full) {
                     return ToolOutput::err(format!(
                         "edit {}: snapshot before edit failed ({e}); refusing to mutate",
-                        item.full.display()
+                        item.display
                     ));
+                }
+                if let Some(dest) = &item.dest {
+                    if let Err(e) = ctx.snapshots.lock().snapshot(dest) {
+                        return ToolOutput::err(format!(
+                            "edit {}: snapshot before move failed ({e}); refusing to mutate",
+                            item.display
+                        ));
+                    }
                 }
             }
 
             // Phase 3: write all files, rolling back any earlier writes on failure
+            let rollback = |prepared: &[Prepared], applied: &[usize]| {
+                for &prev in applied.iter().rev() {
+                    let item = &prepared[prev];
+                    if let Some(dest) = &item.dest {
+                        let _ = std::fs::remove_file(dest);
+                    }
+                    match &item.original {
+                        Some(bytes) => {
+                            let _ = std::fs::write(&item.full, bytes);
+                        }
+                        None => {
+                            let _ = std::fs::remove_file(&item.full);
+                        }
+                    }
+                }
+            };
             let mut written: Vec<usize> = Vec::with_capacity(prepared.len());
             for (idx, item) in prepared.iter().enumerate() {
-                if let Err(e) = std::fs::write(&item.full, &item.updated) {
-                    for &prev in written.iter().rev() {
-                        let _ = std::fs::write(&prepared[prev].full, &prepared[prev].original);
+                let outcome = match (&item.action, &item.dest) {
+                    (Action::Delete, _) => std::fs::remove_file(&item.full),
+                    (Action::Write(content), Some(dest)) => {
+                        let dir_ok = match dest.parent() {
+                            Some(parent) if !parent.exists() => std::fs::create_dir_all(parent),
+                            _ => Ok(()),
+                        };
+                        dir_ok
+                            .and_then(|()| std::fs::write(dest, content))
+                            .and_then(|()| std::fs::remove_file(&item.full))
                     }
+                    (Action::Write(content), None) => {
+                        let dir_ok = match item.full.parent() {
+                            Some(parent) if !parent.exists() => std::fs::create_dir_all(parent),
+                            _ => Ok(()),
+                        };
+                        dir_ok.and_then(|()| std::fs::write(&item.full, content))
+                    }
+                };
+                if let Err(e) = outcome {
+                    rollback(&prepared, &written);
                     return ToolOutput::err(format!(
                         "edit {}: {e} (rolled back {} file(s))",
-                        item.full.display(),
+                        item.display,
                         written.len()
                     ));
                 }
@@ -1641,20 +2084,31 @@ impl Hand for EditHand {
             {
                 let mut ledger = ctx.ledger.lock();
                 for item in &prepared {
-                    if let Ok(meta) = std::fs::metadata(&item.full) {
-                        ledger.mint(&item.full, &meta);
+                    match (&item.action, &item.dest) {
+                        (Action::Delete, _) => ledger.drop_path(&item.full),
+                        (Action::Write(_), Some(dest)) => {
+                            ledger.drop_path(&item.full);
+                            if let Ok(meta) = std::fs::metadata(dest) {
+                                ledger.mint(dest, &meta);
+                            }
+                        }
+                        (Action::Write(_), None) => {
+                            if let Ok(meta) = std::fs::metadata(&item.full) {
+                                ledger.mint(&item.full, &meta);
+                            }
+                        }
                     }
                 }
             }
 
             if prepared.len() == 1 {
                 let item = &prepared[0];
-                ToolOutput::ok(format!("edited {}: {}", item.full.display(), item.summary))
+                ToolOutput::ok(format!("edited {}: {}", item.display, item.summary))
             } else {
                 let mut lines = vec![format!("edited {} files atomically:", prepared.len())];
                 for item in &prepared {
                     let first_line = item.summary.lines().next().unwrap_or(&item.summary);
-                    lines.push(format!("- {}: {first_line}", item.full.display()));
+                    lines.push(format!("- {}: {first_line}", item.display));
                 }
                 ToolOutput::ok(lines.join("\n"))
             }
@@ -2128,13 +2582,16 @@ mod tests {
             "-- new comment\nSELECT 1;\nSELECT 2;\n"
         );
 
-        // /dev/null creation rejected instructively
+        // /dev/null creation now applies through the protected/snapshot path
         let create_diff = "--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hi\n";
-        let err = EditHand
+        let created = EditHand
             .execute(&json!({ "patch": create_diff }), &ctx)
             .await;
-        assert!(err.is_error);
-        assert!(err.content.contains("write tool"), "{}", err.content);
+        assert!(!created.is_error, "{}", created.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("new.txt")).unwrap(),
+            "hi\n"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2237,5 +2694,192 @@ diff --git a/.git/hooks/pre-commit b/.git/hooks/pre-commit
         assert!(norm.get("ops").is_some(), "real args survive");
         assert!(norm.get("old").is_none());
         assert!(norm.get("patch").is_none());
+    }
+
+    #[tokio::test]
+    async fn preserves_utf8_bom_and_hashes_line_one_without_bom() {
+        let dir = std::env::temp_dir().join(format!("ka-edit-bom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("bom.txt");
+        std::fs::write(&f, "\u{FEFF}first\nsecond\n").unwrap();
+        let ctx = ctx_for(&dir);
+        ctx.ledger.lock().mint(&f, &std::fs::metadata(&f).unwrap());
+        let h1 = line_hash("first");
+        let out = EditHand
+            .execute(
+                &json!({
+                    "path": "bom.txt",
+                    "ops": [{"op": "replace", "start": format!("1:{h1}"), "content": "FIRST"}]
+                }),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        let got = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(got, "\u{FEFF}FIRST\nsecond\n");
+    }
+
+    #[tokio::test]
+    async fn exact_match_normalizes_crlf_and_preserves_line_endings() {
+        let dir = std::env::temp_dir().join(format!("ka-edit-crlf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("crlf.txt");
+        std::fs::write(&f, "alpha\r\nbeta\r\ngamma\r\n").unwrap();
+        let ctx = ctx_for(&dir);
+        ctx.ledger.lock().mint(&f, &std::fs::metadata(&f).unwrap());
+        let out = EditHand
+            .execute(
+                &json!({"path": "crlf.txt", "old": "beta", "new": "BETA\ndelta"}),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "alpha\r\nBETA\r\ndelta\r\ngamma\r\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn binary_guard_refuses_edit_unless_force() {
+        let dir = std::env::temp_dir().join(format!("ka-edit-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("data.bin");
+        std::fs::write(&f, b"a\0b\0c").unwrap();
+        let ctx = ctx_for(&dir);
+        ctx.ledger.lock().mint(&f, &std::fs::metadata(&f).unwrap());
+        let refused = EditHand
+            .execute(&json!({"path": "data.bin", "old": "a", "new": "A"}), &ctx)
+            .await;
+        assert!(refused.is_error, "{}", refused.content);
+        assert!(refused.content.contains("binary"), "{}", refused.content);
+        let forced = EditHand
+            .execute(
+                &json!({"path": "data.bin", "old": "a", "new": "A", "force": true}),
+                &ctx,
+            )
+            .await;
+        assert!(!forced.is_error, "{}", forced.content);
+        assert_eq!(std::fs::read(&f).unwrap(), b"A\0b\0c");
+    }
+
+    #[tokio::test]
+    async fn codex_patch_add_move_delete_and_protected_refusal() {
+        let dir = std::env::temp_dir().join(format!("ka-edit-patchops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "old\n").unwrap();
+        std::fs::write(&b, "bye\n").unwrap();
+        let ctx = ctx_for(&dir);
+        ctx.ledger.lock().mint(&a, &std::fs::metadata(&a).unwrap());
+        ctx.ledger.lock().mint(&b, &std::fs::metadata(&b).unwrap());
+        let patch = "\
+*** Begin Patch
+*** Add File: new.txt
++hello
++world
+*** Update File: a.txt
+*** Move to: moved.txt
+@@
+-old
++new
+*** Delete File: b.txt
+*** End Patch
+";
+        assert_eq!(
+            target_paths(&json!({"patch": patch})),
+            vec!["new.txt", "a.txt", "moved.txt", "b.txt"]
+        );
+        let out = EditHand.execute(&json!({"patch": patch}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("new.txt")).unwrap(),
+            "hello\nworld\n"
+        );
+        assert!(!a.exists(), "moved source removed");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("moved.txt")).unwrap(),
+            "new\n"
+        );
+        assert!(!b.exists(), "deleted file removed");
+        assert!(ctx.ledger.lock().is_tracked(&dir.join("new.txt")));
+        assert!(ctx.ledger.lock().is_tracked(&dir.join("moved.txt")));
+        assert!(!ctx.ledger.lock().is_tracked(&a));
+        assert!(!ctx.ledger.lock().is_tracked(&b));
+
+        // protected paths are refused even through patch Add File
+        let protected_patch = "*** Begin Patch\n*** Add File: .git/config\n+bad\n*** End Patch\n";
+        let refused = EditHand
+            .execute(&json!({"patch": protected_patch}), &ctx)
+            .await;
+        assert!(refused.is_error, "{}", refused.content);
+        assert!(refused.content.contains("protected"), "{}", refused.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unified_diff_supports_delete_and_rename() {
+        let dir = std::env::temp_dir().join(format!("ka-edit-udiffops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("old.txt");
+        let del = dir.join("del.txt");
+        std::fs::write(&old, "old\n").unwrap();
+        std::fs::write(&del, "gone\n").unwrap();
+        let ctx = ctx_for(&dir);
+        ctx.ledger
+            .lock()
+            .mint(&old, &std::fs::metadata(&old).unwrap());
+        ctx.ledger
+            .lock()
+            .mint(&del, &std::fs::metadata(&del).unwrap());
+        let rename = "\
+--- a/old.txt
++++ b/renamed.txt
+@@ -1 +1 @@
+-old
++new
+";
+        assert_eq!(
+            target_paths(&json!({"patch": rename})),
+            vec!["old.txt", "renamed.txt"]
+        );
+        let out = EditHand.execute(&json!({"patch": rename}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(!old.exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("renamed.txt")).unwrap(),
+            "new\n"
+        );
+        let delete = "--- a/del.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
+        assert_eq!(target_paths(&json!({"patch": delete})), vec!["del.txt"]);
+        let out = EditHand.execute(&json!({"patch": delete}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(!del.exists());
+
+        // pure git rename (metadata only, no hunks)
+        let pure = dir.join("pure.txt");
+        std::fs::write(&pure, "same\n").unwrap();
+        ctx.ledger
+            .lock()
+            .mint(&pure, &std::fs::metadata(&pure).unwrap());
+        let rename_meta = "diff --git a/pure.txt b/renamed2.txt\nsimilarity index 100%\nrename from pure.txt\nrename to renamed2.txt\n";
+        assert_eq!(
+            target_paths(&json!({"patch": rename_meta})),
+            vec!["pure.txt", "renamed2.txt"]
+        );
+        let out = EditHand.execute(&json!({"patch": rename_meta}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(!pure.exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("renamed2.txt")).unwrap(),
+            "same\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
