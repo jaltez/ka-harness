@@ -380,6 +380,10 @@ pub enum Wire {
     OpenaiResponses,
     /// OpenAI Chat Completions (and every compatible endpoint).
     OpenaiChat,
+    /// Native Google Gemini API (`v1beta` `streamGenerateContent`).
+    GoogleGemini,
+    /// AWS Bedrock Converse Stream (SigV4 / bearer Bedrock API key).
+    AwsBedrock,
 }
 
 /// Local-endpoint discovery probe for a dialect.
@@ -516,6 +520,16 @@ pub struct Flags {
     /// `budget_tokens`), which Claude 4.7+ models reject with a 400.
     #[serde(default)]
     pub adaptive_thinking: bool,
+    /// Override the credential header for gateway providers: `"api-key"`
+    /// sends `api-key: <token>` (Azure OpenAI / Azure AI Foundry), while
+    /// `"authorization"` / `"bearer"` forces `Authorization: Bearer`.
+    /// `None` = the wire's default (`authorization` or `x-api-key`).
+    #[serde(default)]
+    pub auth_header: Option<String>,
+    /// Query parameter value appended as `?api-version=<ver>` on request
+    /// URLs when set (Azure OpenAI / Foundry preview APIs).
+    #[serde(default)]
+    pub api_version: Option<String>,
 }
 
 /// One model's wire profile.
@@ -713,6 +727,8 @@ mod embedded_data {
         pub reasoning_field: u16,
         pub max_tokens_field: u16,
         pub cache_ttl: u16,
+        pub auth_header: u16,
+        pub api_version: u16,
         pub efforts_start: u16,
         pub efforts_len: u8,
         pub input_start: u16,
@@ -721,7 +737,8 @@ mod embedded_data {
         pub budgets_len: u8,
         /// wire, cache, discovery, priced, replay_reasoning, structured,
         /// tools, server_search, tool_dialect and strict_tools, packed
-        /// two bits or one; bit 14 is adaptive_thinking
+        /// two bits or one; bit 14 is adaptive_thinking, bit 15 is the
+        /// high wire bit (`google_gemini` = 3, `aws_bedrock` = 4)
         pub bits: u16,
         pub context: u32,
         pub max_output: u32,
@@ -754,6 +771,8 @@ mod embedded_data {
             max_tokens_field: u16_at(blob, at + 14),
             cache_ttl: u16_at(blob, at + 16),
             efforts_start: u16_at(blob, at + 18),
+            auth_header: u16_at(blob, at + 44),
+            api_version: u16_at(blob, at + 46),
             input_start: u16_at(blob, at + 20),
             budgets_start: u16_at(blob, at + 22),
             efforts_len: u8_at(blob, at + 24),
@@ -812,10 +831,17 @@ mod embedded_data {
         let mut dialects = std::collections::BTreeMap::new();
         for i in 0..row_count() {
             let row = row(i);
-            let wire = match row.bits & 0b11 {
+            let wire_code = if row.bits & (1 << 15) != 0 {
+                4
+            } else {
+                row.bits & 0b11
+            };
+            let wire = match wire_code {
                 0 => super::Wire::AnthropicMessages,
                 1 => super::Wire::OpenaiResponses,
-                _ => super::Wire::OpenaiChat,
+                2 => super::Wire::OpenaiChat,
+                3 => super::Wire::GoogleGemini,
+                _ => super::Wire::AwsBedrock,
             };
             let cache = match (row.bits >> 2) & 0b11 {
                 1 => super::Cache::Control,
@@ -898,6 +924,8 @@ mod embedded_data {
                         tool_dialect,
                         strict_tools,
                         adaptive_thinking,
+                        auth_header: opt_str_at(row.auth_header),
+                        api_version: opt_str_at(row.api_version),
                     },
                 },
             );
@@ -1787,6 +1815,23 @@ mod tests {
     }
 
     #[test]
+    fn flags_auth_header_and_api_version_parse_and_roundtrip() {
+        let c = Catalog::parse(
+            "[dialects.\"azure/deploy\"]\nwire = \"openai_chat\"\nbase_url = \"https://x.openai.azure.com/openai/v1\"\n[dialects.\"azure/deploy\".flags]\nauth_header = \"api-key\"\napi_version = \"2025-04-01-preview\"\n",
+        )
+        .unwrap();
+        let d = c.get("azure/deploy").unwrap();
+        assert_eq!(d.flags.auth_header.as_deref(), Some("api-key"));
+        assert_eq!(d.flags.api_version.as_deref(), Some("2025-04-01-preview"));
+        // unknown flags keys stay hard errors
+        let err = Catalog::parse(
+            "[dialects.\"x/y\"]\nwire = \"openai_chat\"\n[dialects.\"x/y\".flags]\nauth_hder = \"api-key\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("auth_hder"));
+    }
+
+    #[test]
     fn overlay_user_wins() {
         let mut c = Catalog::embedded();
         let over = Catalog::parse(
@@ -2041,7 +2086,7 @@ strict_tool = true
             assert_eq!(d.price.cache_read_per_mtok, Some(read), "{id}");
         }
 
-        // Google over the OpenAI-compatible bridge (WP-09 swaps the wire)
+        // Google speaks the native Gemini wire (v1beta streamGenerateContent)
         for (id, wire_model, input, output, read) in [
             ("google/gemini-2.5-pro", None, 0.75, 3.75, 0.075),
             ("google/gemini-2.5-flash", None, 0.3, 2.5, 0.03),
@@ -2054,26 +2099,52 @@ strict_tool = true
             ),
         ] {
             let d = c.get(id).unwrap_or_else(|| panic!("{id} missing"));
-            assert_eq!(d.wire, Wire::OpenaiChat, "{id}");
+            assert_eq!(d.wire, Wire::GoogleGemini, "{id}");
             assert_eq!(d.wire_model.as_deref(), wire_model, "{id}");
             assert_eq!(
                 d.base_url.as_deref(),
-                Some("https://generativelanguage.googleapis.com/v1beta/openai"),
+                Some("https://generativelanguage.googleapis.com"),
                 "{id}"
             );
             assert_eq!(d.api_key_env.as_deref(), Some("GEMINI_API_KEY"), "{id}");
             assert_eq!(d.cache, Cache::Key, "{id}");
             assert_eq!(d.context, 1_048_576, "{id}");
             assert_eq!(d.input, vec![Modality::Text, Modality::Image], "{id}");
-            assert_eq!(
-                d.flags.reasoning_field.as_deref(),
-                Some("reasoning_effort"),
-                "{id}"
-            );
+            assert!(d.flags.replay_reasoning, "{id}");
             assert!(d.priced, "{id}");
             assert_eq!(d.price.input_per_mtok, input, "{id}");
             assert_eq!(d.price.output_per_mtok, output, "{id}");
             assert_eq!(d.price.cache_read_per_mtok, Some(read), "{id}");
+        }
+        // 2.5 rows steer thinking with token budgets; Gemini 3+ with levels
+        assert_eq!(
+            c.get("google/gemini-2.5-pro")
+                .unwrap()
+                .effort_budgets
+                .get("high"),
+            Some(&24_576)
+        );
+        assert!(
+            c.get("google/gemini-3-pro")
+                .unwrap()
+                .effort_budgets
+                .is_empty()
+        );
+        // Bedrock Converse Stream rows: model ids stay url-encoded on the wire
+        for id in [
+            "bedrock/anthropic.claude-sonnet-4-6-v1:0",
+            "bedrock/anthropic.claude-opus-4-6-v1:0",
+        ] {
+            let d = c.get(id).unwrap_or_else(|| panic!("{id} missing"));
+            assert_eq!(d.wire, Wire::AwsBedrock, "{id}");
+            assert_eq!(
+                d.base_url.as_deref(),
+                Some("https://bedrock-runtime.{region}.amazonaws.com"),
+                "{id}"
+            );
+            assert_eq!(d.cache, Cache::Key, "{id}");
+            assert!(d.input.contains(&Modality::Image), "{id}");
+            assert!(!d.priced, "{id}");
         }
 
         // GLM-5.4 on all three tiers: always-on thinking replayed in tool

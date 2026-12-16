@@ -217,6 +217,20 @@ pub async fn post_sse_with_keys(
     }
 }
 
+/// Percent-encode a URL path/query component, leaving RFC 3986
+/// unreserved characters untouched (uppercase hex escapes).
+pub(crate) fn percent_encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 

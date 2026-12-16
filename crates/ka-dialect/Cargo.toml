@@ -19,8 +19,10 @@ keyring = { workspace = true }
 # inflates the build-time compiled catalog (embedded_catalog.deflate);
 # already in the ka binary graph through ka-engine/ka-harness
 flate2 = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
+
 parking_lot = { workspace = true }
 
 [build-dependencies]

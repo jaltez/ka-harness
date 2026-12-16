@@ -200,6 +200,8 @@ pub fn spawn_with_cassette(
         ka_dialect::Wire::AnthropicMessages,
         ka_dialect::Wire::OpenaiChat,
         ka_dialect::Wire::OpenaiResponses,
+        ka_dialect::Wire::GoogleGemini,
+        ka_dialect::Wire::AwsBedrock,
     ];
     let overrides = match cassette {
         CassetteMode::Record(path) => {

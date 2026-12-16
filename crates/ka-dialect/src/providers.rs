@@ -8,15 +8,15 @@
 //! until a catalog row confirms them; the context window is unknown (0).
 //!
 //! Curation (v2): official providers first and FEW — Anthropic, OpenAI,
-//! Google, z.ai (API), z.ai (Coding Readonly), Claude plans — then
-//! community/alternative vendors, then local runtimes last. The z.ai
-//! family is merged: legacy `zhipu`/`zhipuai` selectors resolve to the
-//! z.ai provider (see [`find`]). The final display order for both
-//! providers and catalog models is defined by [`vendor_rank`]; surfaces
-//! sort by it and inherit the order with no per-surface policy.
+//! Google, z.ai (API), z.ai (Coding Readonly), Claude plans, Azure OpenAI
+//! and Azure AI Foundry — then community/alternative vendors, then local
+//! runtimes last. The z.ai family is merged: legacy `zhipu`/`zhipuai`
+//! selectors resolve to the z.ai provider (see [`find`]). The final display
+//! order for both providers and catalog models is defined by [`vendor_rank`];
+//! surfaces sort by it and inherit the order with no per-surface policy.
 //!
-//! Excluded entirely: Azure/Bedrock/Vertex (sigv4/Entra machinery),
-//! JWT-only flows, and mirrors/duplicates of the official five.
+//! Excluded entirely: Vertex AI and JWT-only flows, and mirrors/duplicates
+//! of the first-party providers.
 
 use crate::dialects::{Dialect, Flags, Wire};
 
@@ -37,6 +37,15 @@ pub struct Provider {
     /// (ka-passport), never an env var. `None` = the standard
     /// env/dotenv/registry/keyring ladder over [`Provider::key_env`].
     pub auth: Option<&'static str>,
+    /// Env var holding the per-resource endpoint (Azure OpenAI / Foundry).
+    /// When set in the environment it overrides [`Provider::base_url`] for
+    /// synthesized dialects.
+    pub base_url_env: Option<&'static str>,
+    /// Credential header override for synthesized dialects (`"api-key"` on
+    /// Azure); `None` keeps the wire default.
+    pub auth_header: Option<&'static str>,
+    /// Default `api-version` query value for synthesized dialects.
+    pub api_version: Option<&'static str>,
     /// One-line note for listings.
     pub note: &'static str,
 }
@@ -51,6 +60,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.anthropic.com",
         key_env: Some("ANTHROPIC_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "Claude models",
     },
     Provider {
@@ -59,15 +71,21 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.openai.com/v1",
         key_env: Some("OPENAI_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "GPT models",
     },
     Provider {
         name: "google",
-        wire: Wire::OpenaiChat,
-        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        wire: Wire::GoogleGemini,
+        base_url: "https://generativelanguage.googleapis.com",
         key_env: Some("GEMINI_API_KEY"),
         auth: None,
-        note: "Gemini via OpenAI-compatible bridge",
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
+        note: "Gemini native API (thoughtSignature replay)",
     },
     Provider {
         name: "zai",
@@ -75,6 +93,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.z.ai/api/paas/v4",
         key_env: Some("ZHIPU_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "z.ai API — GLM models (absorbs the legacy zhipu entry)",
     },
     Provider {
@@ -83,6 +104,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.z.ai/api/coding/paas/v4",
         key_env: Some("ZHIPU_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "z.ai Coding Readonly subscription endpoint",
     },
     Provider {
@@ -91,7 +115,32 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.anthropic.com",
         key_env: None,
         auth: Some("passport"),
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "Claude Pro/Max subscription (OAuth via ka-passport)",
+    },
+    Provider {
+        name: "azure",
+        wire: Wire::OpenaiChat,
+        base_url: "https://{resource}.openai.azure.com/openai/v1",
+        key_env: Some("AZURE_OPENAI_API_KEY"),
+        auth: None,
+        base_url_env: Some("AZURE_OPENAI_ENDPOINT"),
+        auth_header: Some("api-key"),
+        api_version: Some("2025-04-01-preview"),
+        note: "Azure OpenAI (api-key + api-version; Entra tokens ride Bearer)",
+    },
+    Provider {
+        name: "azure-foundry",
+        wire: Wire::OpenaiChat,
+        base_url: "https://{resource}.services.ai.azure.com/openai/v1",
+        key_env: Some("AZURE_FOUNDRY_API_KEY"),
+        auth: None,
+        base_url_env: Some("AZURE_FOUNDRY_ENDPOINT"),
+        auth_header: Some("api-key"),
+        api_version: Some("2025-04-01-preview"),
+        note: "Azure AI Foundry (api-key + api-version; Entra tokens ride Bearer)",
     },
     // ── community / alternative ─────────────────────────────────
     Provider {
@@ -100,6 +149,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.deepseek.com",
         key_env: Some("DEEPSEEK_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "DeepSeek models",
     },
     Provider {
@@ -108,6 +160,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.mistral.ai/v1",
         key_env: Some("MISTRAL_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "Mistral models",
     },
     Provider {
@@ -116,6 +171,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.groq.com/openai/v1",
         key_env: Some("GROQ_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "ultra-fast open-model inference",
     },
     Provider {
@@ -124,6 +182,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.cerebras.ai/v1",
         key_env: Some("CEREBRAS_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "very fast Llama/Qwen inference",
     },
     Provider {
@@ -132,6 +193,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
         key_env: Some("DASHSCOPE_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "Alibaba Qwen (DashScope)",
     },
     Provider {
@@ -140,6 +204,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.moonshot.cn/v1",
         key_env: Some("MOONSHOT_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "Kimi models",
     },
     Provider {
@@ -148,6 +215,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.perplexity.ai",
         key_env: Some("PERPLEXITY_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "Perplexity Sonar models (online search)",
     },
     Provider {
@@ -156,6 +226,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.tokenfactory.nebius.com/v1",
         key_env: Some("NEBIUS_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "Nebius Token Factory — hosted open models",
     },
     Provider {
@@ -164,6 +237,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.sambanova.ai/v1",
         key_env: Some("SAMBANOVA_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "SambaNova fast inference",
     },
     Provider {
@@ -172,6 +248,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.upstage.ai/v1/solar",
         key_env: Some("UPSTAGE_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "Upstage Solar models",
     },
     Provider {
@@ -180,6 +259,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.x.ai/v1",
         key_env: Some("XAI_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "Grok models",
     },
     Provider {
@@ -188,6 +270,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://integrate.api.nvidia.com/v1",
         key_env: Some("NVIDIA_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "NVIDIA AI Foundation models",
     },
     Provider {
@@ -196,6 +281,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://opencode.ai/inference/go/openai/v1",
         key_env: Some("OPENCODE_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "OpenCode Go subscription gateway — open coding models",
     },
     Provider {
@@ -204,6 +292,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://openrouter.ai/api/v1",
         key_env: Some("OPENROUTER_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "gateway to 100+ models",
     },
     Provider {
@@ -212,6 +303,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.together.xyz/v1",
         key_env: Some("TOGETHER_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "hosted open models",
     },
     Provider {
@@ -220,6 +314,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.fireworks.ai/inference/v1",
         key_env: Some("FIREWORKS_API_KEY"),
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "fast open-model inference",
     },
     // ── local runtimes (always last) ────────────────────────────
@@ -229,6 +326,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "http://127.0.0.1:11434/v1",
         key_env: None,
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "local runtime",
     },
     Provider {
@@ -237,6 +337,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "http://127.0.0.1:1234/v1",
         key_env: None,
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "local server",
     },
     Provider {
@@ -245,6 +348,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "http://127.0.0.1:8080/v1",
         key_env: None,
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "llama.cpp server",
     },
     Provider {
@@ -253,6 +359,9 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "http://127.0.0.1:8000/v1",
         key_env: None,
         auth: None,
+        base_url_env: None,
+        auth_header: None,
+        api_version: None,
         note: "vLLM server (key optional at the endpoint)",
     },
 ];
@@ -262,7 +371,8 @@ pub const PROVIDERS: &[Provider] = &[
 /// the model id). Final order:
 ///
 /// 1. official block — `anthropic` (0), `openai` (1), `google` (2),
-///    `zai` (3), `zai-plan`/`zai-coding-plan` (4), `claude-plan` (5)
+///    `zai` (3), `zai-plan`/`zai-coding-plan` (4), `claude-plan` (5),
+///    `azure` (6), `azure-foundry` (7)
 /// 2. community / alternative vendors (500)
 /// 3. local runtimes + discovered endpoints — `ollama`, `lmstudio`,
 ///    `llamacpp`, `vllm` (900)
@@ -274,6 +384,8 @@ pub fn vendor_rank(vendor: &str) -> u32 {
         "zai" => 3,
         "zai-plan" | "zai-coding-plan" => 4,
         "claude-plan" => 5,
+        "azure" => 6,
+        "azure-foundry" => 7,
         "ollama" | "lmstudio" | "llamacpp" | "vllm" => 900,
         _ => 500,
     }
@@ -370,13 +482,136 @@ pub fn env_headers_with(
         .collect()
 }
 
+/// Lowercased host of an `http(s)://host[:port]/...` URL.
+fn url_host(url: &str) -> &str {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    host_port
+        .strip_prefix('[')
+        .and_then(|b| b.split(']').next())
+        .unwrap_or_else(|| host_port.split(':').next().unwrap_or(""))
+}
+
+/// Whether `base_url` / `vendor` names an Azure OpenAI or Azure AI Foundry
+/// endpoint: those route credentials through `api-key` (Entra JWTs still
+/// ride `Authorization: Bearer`) and usually append `api-version`.
+pub fn is_azure_endpoint(base_url: &str, vendor: &str) -> bool {
+    if matches!(vendor, "azure" | "azure-foundry") {
+        return true;
+    }
+    let host = url_host(base_url).to_ascii_lowercase();
+    host == "openai.azure.com"
+        || host.ends_with(".openai.azure.com")
+        || host == "services.ai.azure.com"
+        || host.ends_with(".services.ai.azure.com")
+        || host.ends_with(".cognitiveservices.azure.com")
+        || host.ends_with(".ai.azure.com")
+}
+
+/// An Entra ID access token is a compact JWT (`header.payload.signature`,
+/// header base64url of `{` → `eyJ`). Azure accepts one through
+/// `Authorization: Bearer`, never through `api-key`.
+pub fn is_entra_token(token: &str) -> bool {
+    let token = token.trim();
+    token.starts_with("eyJ")
+        && token.split('.').count() == 3
+        && token.split('.').all(|part| !part.is_empty())
+}
+
+/// Credential header + value prefix for one request. `default_header` is
+/// the wire's native header (`"authorization"` for OpenAI-shaped wires,
+/// `"x-api-key"` for Anthropic). `flags.auth_header` overrides it
+/// (`"api-key"` / `"authorization"` / `"bearer"`); Azure endpoints default
+/// to `api-key`, switching to `Authorization: Bearer` for Entra JWTs.
+pub fn auth_header_for(
+    default_header: &'static str,
+    dialect: &Dialect,
+    base_url: &str,
+    vendor: &str,
+    token: &str,
+) -> (&'static str, &'static str) {
+    let flag = dialect
+        .flags
+        .auth_header
+        .as_deref()
+        .map(str::trim)
+        .filter(|f| !f.is_empty());
+    if let Some(flag) = flag {
+        if flag.eq_ignore_ascii_case("authorization") || flag.eq_ignore_ascii_case("bearer") {
+            return ("authorization", "Bearer ");
+        }
+        if flag.eq_ignore_ascii_case("api-key") {
+            return if is_entra_token(token) {
+                ("authorization", "Bearer ")
+            } else {
+                ("api-key", "")
+            };
+        }
+    }
+    if flag.is_none() && is_azure_endpoint(base_url, vendor) {
+        return if is_entra_token(token) {
+            ("authorization", "Bearer ")
+        } else {
+            ("api-key", "")
+        };
+    }
+    match default_header {
+        "authorization" => ("authorization", "Bearer "),
+        "x-api-key" => ("x-api-key", ""),
+        other => (other, ""),
+    }
+}
+
+/// Append `?api-version=<ver>` (or `&api-version=`) to `url` when the
+/// dialect configures one; an existing query or `api-version` is kept.
+pub fn with_api_version(url: String, dialect: &Dialect) -> String {
+    let Some(version) = dialect
+        .flags
+        .api_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return url;
+    };
+    if url.contains("api-version=") {
+        return url;
+    }
+    let sep = if url.contains('?') { '&' } else { '?' };
+    format!("{url}{sep}api-version={}", encode_query_value(version))
+}
+
+fn encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 /// Synthesize a dialect for `provider/model` when the catalog has no row.
 /// Context window unknown (0); tools enabled (every registered provider
-/// accepts tool calls on its wire); everything else conservative.
+/// accepts tool calls on its wire); everything else conservative. A
+/// provider's endpoint env var (`base_url_env`) overrides the static
+/// default when set, and provider auth/version metadata rides `flags`.
 pub fn synthetic_dialect(provider: &Provider, model: &str) -> Dialect {
+    let base_url = provider
+        .base_url_env
+        .and_then(|var| std::env::var(var).ok())
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| provider.base_url.to_string());
     Dialect {
         wire: provider.wire,
-        base_url: Some(provider.base_url.to_string()),
+        base_url: Some(base_url),
         doc_url: None,
         api_key_env: provider.key_env.map(str::to_string),
         auth: provider.auth.map(str::to_string),
@@ -392,6 +627,8 @@ pub fn synthetic_dialect(provider: &Provider, model: &str) -> Dialect {
         priced: false,
         flags: Flags {
             tools: true,
+            auth_header: provider.auth_header.map(str::to_string),
+            api_version: provider.api_version.map(str::to_string),
             ..Flags::default()
         },
         effort_budgets: Default::default(),

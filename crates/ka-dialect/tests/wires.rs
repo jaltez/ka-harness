@@ -11,7 +11,7 @@ use std::sync::Arc;
 use ka_dialect::dialects::{Catalog, Dialect};
 use ka_dialect::speaker::{SpeakRequest, Speaker, StreamEvent, TurnMessage, TurnRole};
 use ka_dialect::wire_responses::OpenaiResponses;
-use ka_dialect::{AnthropicMessages, OpenaiChat};
+use ka_dialect::{AnthropicMessages, AwsBedrock, GoogleGemini, OpenaiChat};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 // ---------------------------------------------------------------- fixtures
@@ -4142,4 +4142,1081 @@ async fn structured_output_skips_strict_for_unnormalizable_schema() {
         serde_json::json!("#/definitions/x"),
         "original schema rides unchanged"
     );
+}
+
+// ═════════════════════════════════ WP-09 · Gemini / Bedrock / Azure ══════
+
+const GEMINI_BASIC: &str = r#"
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}
+
+"#;
+
+const GEMINI_TOOL_STREAM: &str = r#"
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"pondering","thought":true,"thoughtSignature":"sig-thought-1"}]}}]}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hel"}]}}]}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]}}]}
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"src/x.rs"}},"thoughtSignature":"sig-call-1"}]}}]}
+
+data: {"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":18,"cachedContentTokenCount":40,"thoughtsTokenCount":5,"totalTokenCount":143}}
+
+"#;
+
+const GEMINI_MALFORMED: &str = r#"
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"good"}]}}]}
+
+data: !!not-json!!
+
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":" after"}]},"finishReason":"STOP"}]}
+
+"#;
+
+const GEMINI_TRUNCATED: &str = r#"
+data: {"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]}}]}
+
+"#;
+
+const GEMINI_SAFETY: &str = r#"
+data: {"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"SAFETY"}]}
+
+"#;
+
+const GEMINI_ERROR_EVENT: &str = r#"
+data: {"error":{"code":429,"message":"quota exhausted","status":"RESOURCE_EXHAUSTED"}}
+
+"#;
+
+const GEMINI_DIALECT_EXTRA: &str = "max_output = 16000\nefforts = [\"low\", \"medium\", \"high\"]\ninput = [\"text\", \"image\"]\n[dialects.\"test/m\".effort_budgets]\nlow = 1024\nmedium = 4096\nhigh = 12000\n";
+
+#[tokio::test]
+async fn gemini_stream_thought_signature_tool_usage_and_replay() {
+    let (addr, captured) = serve_sse(GEMINI_TOOL_STREAM).await;
+    let dialect = dialect_for("google_gemini", addr, GEMINI_DIALECT_EXTRA);
+    let mut req = request(dialect.clone(), "sys prompt");
+    req.effort = Some("high".into());
+    let events = collect(&GoogleGemini::new(), req).await;
+
+    let raw = captured.lock().clone().expect("request captured");
+    let first = raw.lines().next().unwrap();
+    assert!(
+        first.starts_with("POST /v1/v1beta/models/m:streamGenerateContent?alt=sse "),
+        "{first}"
+    );
+    let headers = header_lines(&raw);
+    assert!(
+        headers.iter().any(|l| l == "x-goog-api-key: k-test-token"),
+        "{raw}"
+    );
+    let body = body_of(&raw);
+    assert_eq!(
+        body["systemInstruction"],
+        serde_json::json!({"parts":[{"text":"sys prompt"}]})
+    );
+    assert_eq!(
+        body["contents"][0],
+        serde_json::json!({"role":"user","parts":[{"text":"hi"}]})
+    );
+    assert_eq!(body["generationConfig"]["maxOutputTokens"], 16000);
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"],
+        serde_json::json!({"includeThoughts": true, "thinkingBudget": 12000})
+    );
+
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Thought(t) if t == "pondering")),
+        "{events:?}"
+    );
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "Hello");
+    let blocks: Vec<serde_json::Value> = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::ReasoningBlock(b) => Some(b.clone()),
+            _ => None,
+        })
+        .collect();
+    let call = events
+        .iter()
+        .find_map(|e| match e {
+            StreamEvent::Call(c) => Some(c.clone()),
+            _ => None,
+        })
+        .expect("tool call");
+    assert_eq!(call.tool, "read");
+    assert_eq!(call.arguments, serde_json::json!({"path": "src/x.rs"}));
+    assert_eq!(
+        blocks,
+        vec![
+            serde_json::json!({
+                "type": "gemini_thinking",
+                "text": "pondering",
+                "thoughtSignature": "sig-thought-1",
+            }),
+            serde_json::json!({
+                "type": "gemini_tool_signature",
+                "call_id": call.id,
+                "tool": "read",
+                "thoughtSignature": "sig-call-1",
+            }),
+        ]
+    );
+    let StreamEvent::Finished { usage, .. } = events.last().unwrap() else {
+        panic!("expected Finished: {events:?}");
+    };
+    assert_eq!(usage.input, 80);
+    assert_eq!(usage.output, 23);
+    assert_eq!(usage.cache_read, 40);
+
+    // Follow-up turn: both thoughtSignature values replay verbatim on their
+    // matching thought / functionCall parts, and the tool result maps back
+    // to the function name via the assistant call id.
+    let (addr, captured) = serve_sse(GEMINI_BASIC).await;
+    let dialect = dialect_for("google_gemini", addr, GEMINI_DIALECT_EXTRA);
+    let mut assistant = call_msg("Hello", &call.id, "read", call.arguments.clone());
+    assistant.reasoning_blocks = blocks;
+    let mut req = request(dialect, "sys prompt");
+    req.effort = Some("high".into());
+    req.messages = vec![
+        plain_msg(TurnRole::User, "look"),
+        assistant,
+        result_msg(&call.id, "file contents"),
+    ];
+    let events = collect(&GoogleGemini::new(), req).await;
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Finished { .. })),
+        "{events:?}"
+    );
+    let body = body_of(&captured.lock().clone().unwrap());
+    let contents = body["contents"].as_array().unwrap();
+    assert_eq!(contents.len(), 3, "{contents:?}");
+    assert_eq!(contents[1]["role"], "model");
+    let parts = contents[1]["parts"].as_array().unwrap();
+    assert_eq!(
+        parts[0],
+        serde_json::json!({
+            "thought": true,
+            "text": "pondering",
+            "thoughtSignature": "sig-thought-1",
+        })
+    );
+    assert_eq!(parts[1], serde_json::json!({"text": "Hello"}));
+    assert_eq!(parts[2]["functionCall"]["name"], "read");
+    assert_eq!(
+        parts[2]["functionCall"]["args"],
+        serde_json::json!({"path": "src/x.rs"})
+    );
+    assert_eq!(parts[2]["thoughtSignature"], "sig-call-1");
+    assert_eq!(contents[2]["role"], "user");
+    let fr = &contents[2]["parts"][0]["functionResponse"];
+    assert_eq!(fr["name"], "read");
+    assert_eq!(fr["response"]["content"], "file contents");
+}
+
+#[tokio::test]
+async fn gemini_request_shapes_system_tools_inline_images_pdf_and_schema() {
+    use ka_dialect::ImagePart;
+    use ka_dialect::speaker::ToolSpec;
+
+    let (addr, captured) = serve_sse(GEMINI_BASIC).await;
+    let dialect = dialect_for(
+        "google_gemini",
+        addr,
+        "input = [\"text\", \"image\"]\nmax_output = 4096\n",
+    );
+    let schema = serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "path": { "type": "string" },
+            "opt": { "type": ["string", "null"] }
+        },
+        "required": ["path"]
+    });
+    let mut req = request(dialect, "sys prompt");
+    req.tools = vec![ToolSpec {
+        name: "read".into(),
+        description: "read a file".into(),
+        parameters: schema.clone(),
+    }];
+    req.schema = Some(schema);
+    req.messages = vec![TurnMessage::user_with_images(
+        "look at these",
+        vec![
+            ImagePart {
+                data: PNG_B64.into(),
+                media_type: "image/png".into(),
+            },
+            ImagePart {
+                data: "JVBERi0xLjQ=".into(),
+                media_type: "application/pdf".into(),
+            },
+        ],
+    )];
+    let events = collect(&GoogleGemini::new(), req).await;
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Finished { .. })),
+        "{events:?}"
+    );
+    let body = body_of(&captured.lock().clone().unwrap());
+    assert_eq!(
+        body["systemInstruction"],
+        serde_json::json!({"parts":[{"text":"sys prompt"}]})
+    );
+    let parts = body["contents"][0]["parts"].as_array().unwrap();
+    assert_eq!(parts[0], serde_json::json!({"text":"look at these"}));
+    assert_eq!(
+        parts[1],
+        serde_json::json!({
+            "inlineData": {"mimeType":"image/png","data": PNG_B64}
+        })
+    );
+    assert_eq!(
+        parts[2],
+        serde_json::json!({
+            "inlineData": {"mimeType":"application/pdf","data":"JVBERi0xLjQ="}
+        })
+    );
+    let decl = &body["tools"][0]["functionDeclarations"][0];
+    assert_eq!(decl["name"], "read");
+    assert!(decl["parameters"].get("$schema").is_none(), "{decl}");
+    assert!(
+        decl["parameters"].get("additionalProperties").is_none(),
+        "{decl}"
+    );
+    assert_eq!(
+        decl["parameters"]["properties"]["opt"],
+        serde_json::json!({"type":"string","nullable":true})
+    );
+    assert_eq!(
+        body["generationConfig"]["responseMimeType"],
+        "application/json"
+    );
+    assert!(
+        body["generationConfig"]["responseSchema"]
+            .get("$schema")
+            .is_none()
+    );
+    assert!(
+        body["generationConfig"]
+            .get("responseSchema")
+            .unwrap()
+            .get("additionalProperties")
+            .is_none()
+    );
+    assert_eq!(body["generationConfig"]["maxOutputTokens"], 4096);
+    assert!(body["generationConfig"].get("thinkingConfig").is_none());
+}
+
+#[tokio::test]
+async fn gemini_vision_gate_and_malformed_truncated_safety_error_paths() {
+    // vision gate refuses image turns on a text-only dialect
+    let (addr, _cap) = serve_sse(GEMINI_BASIC).await;
+    let dialect = dialect_for("google_gemini", addr, "");
+    let mut req = request(dialect, "");
+    req.messages = vec![TurnMessage::user_with_images(
+        "img",
+        vec![ka_dialect::ImagePart {
+            data: PNG_B64.into(),
+            media_type: "image/png".into(),
+        }],
+    )];
+    let events = collect(&GoogleGemini::new(), req).await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(StreamEvent::Failed {
+                class: ka_protocol::ErrorClass::Unsupported,
+                retryable: false,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+
+    // malformed chunks are dropped, streaming continues to Finished
+    let (addr, _cap) = serve_sse(GEMINI_MALFORMED).await;
+    let dialect = dialect_for("google_gemini", addr, "");
+    let events = collect(&GoogleGemini::new(), request(dialect, "")).await;
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "good after");
+    assert!(matches!(events.last(), Some(StreamEvent::Finished { .. })));
+
+    // cut before finishReason -> retryable
+    let (addr, _cap) = serve_sse(GEMINI_TRUNCATED).await;
+    let dialect = dialect_for("google_gemini", addr, "");
+    let events = collect(&GoogleGemini::new(), request(dialect, "")).await;
+    match events.last() {
+        Some(StreamEvent::Failed {
+            class: ka_protocol::ErrorClass::Network,
+            retryable: true,
+            message,
+        }) => assert!(message.contains("finishReason"), "{message}"),
+        other => panic!("expected retryable truncation failure, got {other:?}"),
+    }
+
+    // safety finishReason -> non-retryable refusal
+    let (addr, _cap) = serve_sse(GEMINI_SAFETY).await;
+    let dialect = dialect_for("google_gemini", addr, "");
+    let events = collect(&GoogleGemini::new(), request(dialect, "")).await;
+    match events.last() {
+        Some(StreamEvent::Failed {
+            class: ka_protocol::ErrorClass::Protocol,
+            retryable: false,
+            message,
+        }) => assert!(message.contains("SAFETY"), "{message}"),
+        other => panic!("expected safety refusal, got {other:?}"),
+    }
+
+    // mid-stream RESOURCE_EXHAUSTED error event -> retryable network failure
+    let (addr, _cap) = serve_sse(GEMINI_ERROR_EVENT).await;
+    let dialect = dialect_for("google_gemini", addr, "");
+    let events = collect(&GoogleGemini::new(), request(dialect, "")).await;
+    match events.last() {
+        Some(StreamEvent::Failed {
+            class: ka_protocol::ErrorClass::Network,
+            retryable: true,
+            message,
+        }) => assert!(message.contains("quota"), "{message}"),
+        other => panic!("expected retryable stream error, got {other:?}"),
+    }
+}
+
+// ── Bedrock fixtures: binary AWS EventStream frames ──────────────────────
+
+fn test_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn eventstream_frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {
+    let mut header_bytes = Vec::new();
+    for (name, value) in headers {
+        let name = name.as_bytes();
+        let value = value.as_bytes();
+        header_bytes.push(name.len() as u8);
+        header_bytes.extend_from_slice(name);
+        header_bytes.push(7); // string header value
+        header_bytes.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        header_bytes.extend_from_slice(value);
+    }
+    let total = 16 + header_bytes.len() + payload.len();
+    let mut frame = Vec::with_capacity(total);
+    frame.extend_from_slice(&(total as u32).to_be_bytes());
+    frame.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+    let prelude_crc = test_crc32(&frame[..8]);
+    frame.extend_from_slice(&prelude_crc.to_be_bytes());
+    frame.extend_from_slice(&header_bytes);
+    frame.extend_from_slice(payload);
+    let message_crc = test_crc32(&frame);
+    frame.extend_from_slice(&message_crc.to_be_bytes());
+    frame
+}
+
+fn event_frame(event_type: &str, payload: serde_json::Value) -> Vec<u8> {
+    let text = payload.to_string();
+    eventstream_frame(
+        &[
+            (":event-type", event_type),
+            (":content-type", "application/json"),
+            (":message-type", "event"),
+        ],
+        text.as_bytes(),
+    )
+}
+
+fn exception_frame(kind: &str, message: &str) -> Vec<u8> {
+    eventstream_frame(
+        &[
+            (":message-type", "exception"),
+            (":exception-type", kind),
+            (":error-message", message),
+        ],
+        b"{}",
+    )
+}
+
+fn bedrock_fixture() -> Vec<u8> {
+    let frames = [
+        event_frame("messageStart", serde_json::json!({"role":"assistant"})),
+        event_frame(
+            "contentBlockStart",
+            serde_json::json!({"contentBlockIndex":0,"start":{}}),
+        ),
+        event_frame(
+            "contentBlockDelta",
+            serde_json::json!({"contentBlockIndex":0,"delta":{"text":"Hel"}}),
+        ),
+        event_frame(
+            "contentBlockDelta",
+            serde_json::json!({"contentBlockIndex":0,"delta":{"text":"lo"}}),
+        ),
+        event_frame(
+            "contentBlockStop",
+            serde_json::json!({"contentBlockIndex":0}),
+        ),
+        event_frame(
+            "contentBlockStart",
+            serde_json::json!({
+                "contentBlockIndex":1,
+                "start":{"toolUse":{"toolUseId":"toolu_b1","name":"read"}}
+            }),
+        ),
+        event_frame(
+            "contentBlockDelta",
+            serde_json::json!({
+                "contentBlockIndex":1,
+                "delta":{"toolUse":{"input":"{\"path\":"}}
+            }),
+        ),
+        event_frame(
+            "contentBlockDelta",
+            serde_json::json!({
+                "contentBlockIndex":1,
+                "delta":{"toolUse":{"input":"\"src/b.rs\"}"}}
+            }),
+        ),
+        event_frame(
+            "contentBlockStop",
+            serde_json::json!({"contentBlockIndex":1}),
+        ),
+        event_frame("messageStop", serde_json::json!({"stopReason":"tool_use"})),
+        event_frame(
+            "metadata",
+            serde_json::json!({
+                "usage": {
+                    "inputTokens": 50,
+                    "outputTokens": 12,
+                    "cacheReadInputTokens": 20,
+                    "cacheWriteInputTokens": 5
+                }
+            }),
+        ),
+    ];
+    let mut bytes = Vec::new();
+    for frame in frames {
+        bytes.extend_from_slice(&frame);
+    }
+    bytes
+}
+
+fn bedrock_text_fixture() -> Vec<u8> {
+    let frames = [
+        event_frame("messageStart", serde_json::json!({"role":"assistant"})),
+        event_frame(
+            "contentBlockStart",
+            serde_json::json!({"contentBlockIndex":0,"start":{}}),
+        ),
+        event_frame(
+            "contentBlockDelta",
+            serde_json::json!({"contentBlockIndex":0,"delta":{"text":"ok"}}),
+        ),
+        event_frame(
+            "contentBlockStop",
+            serde_json::json!({"contentBlockIndex":0}),
+        ),
+        event_frame("messageStop", serde_json::json!({"stopReason":"end_turn"})),
+        event_frame(
+            "metadata",
+            serde_json::json!({"usage":{"inputTokens":5,"outputTokens":1}}),
+        ),
+    ];
+    let mut bytes = Vec::new();
+    for frame in frames {
+        bytes.extend_from_slice(&frame);
+    }
+    bytes
+}
+
+/// Serve one binary HTTP response to the wire's own `POST`, capturing the
+/// request text. Stray connections are answered `404` and skipped.
+async fn serve_bytes(response: Vec<u8>) -> (std::net::SocketAddr, Arc<Mutex<Option<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cap = captured.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 8192];
+            loop {
+                let read =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), sock.read(&mut tmp))
+                        .await;
+                let Ok(Ok(n)) = read else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if request_complete(&buf) {
+                    break;
+                }
+            }
+            if !buf.starts_with(b"POST ") {
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+                continue;
+            }
+            *cap.lock() = Some(String::from_utf8_lossy(&buf).into_owned());
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                response.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&response).await;
+            let _ = sock.shutdown().await;
+            return;
+        }
+    });
+    (addr, captured)
+}
+
+#[test]
+fn bedrock_sigv4_known_answer_vector() {
+    use ka_dialect::wire_bedrock::{
+        canonical_request, compute_signature, sha256_hex, sign_v4, string_to_sign,
+    };
+    let headers = vec![
+        ("Host".to_string(), "example.amazonaws.com".to_string()),
+        ("X-Amz-Date".to_string(), "20150830T123600Z".to_string()),
+    ];
+    let payload_hash = sha256_hex(b"");
+    assert_eq!(
+        payload_hash,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    let (canonical, signed_headers) = canonical_request("GET", "/", "", &headers, &payload_hash);
+    assert_eq!(signed_headers, "host;x-amz-date");
+    assert_eq!(
+        canonical,
+        "GET\n/\n\nhost:example.amazonaws.com\nx-amz-date:20150830T123600Z\n\nhost;x-amz-date\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    let scope = "20150830/us-east-1/service/aws4_request";
+    let sts = string_to_sign("20150830T123600Z", scope, &canonical);
+    assert_eq!(
+        sts,
+        "AWS4-HMAC-SHA256\n20150830T123600Z\n20150830/us-east-1/service/aws4_request\nbb579772317eb040ac9ed261061d46c1f17a8133879d6129b6e1c25292927e63"
+    );
+    let signature = compute_signature(
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        "20150830",
+        "us-east-1",
+        "service",
+        &sts,
+    );
+    assert_eq!(
+        signature,
+        "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+    );
+
+    // The full Bedrock signer emits the canonical signed-header set and
+    // the session token header with the same deterministic timestamp.
+    let signed = sign_v4(
+        "POST",
+        "bedrock-runtime.us-east-1.amazonaws.com",
+        "/model/anthropic.claude-sonnet-4-6-v1%3A0/converse-stream",
+        "",
+        "application/json",
+        br#"{"x":1}"#,
+        "us-east-1",
+        "bedrock",
+        "20150830T123600Z",
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        Some("session-token"),
+    )
+    .unwrap();
+    let get = |name: &str| {
+        signed
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(get("x-amz-date"), Some("20150830T123600Z"));
+    assert_eq!(get("x-amz-security-token"), Some("session-token"));
+    let auth = get("authorization").unwrap();
+    assert!(
+        auth.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/bedrock/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature="
+        ),
+        "{auth}"
+    );
+    assert_eq!(auth.rsplit("Signature=").next().unwrap().len(), 64);
+}
+
+#[test]
+fn bedrock_eventstream_decoder_handles_byte_by_byte_chunks() {
+    use ka_dialect::wire_bedrock::EventStreamDecoder;
+    let bytes = bedrock_fixture();
+    let mut decoder = EventStreamDecoder::new();
+    let mut messages = Vec::new();
+    for byte in bytes {
+        messages.extend(decoder.feed(&[byte]).unwrap());
+    }
+    decoder.finish().unwrap();
+    assert_eq!(messages.len(), 11, "{messages:?}");
+    assert_eq!(messages[0].header(":event-type"), Some("messageStart"));
+    assert_eq!(messages[9].header(":event-type"), Some("messageStop"));
+    assert_eq!(messages[10].header(":event-type"), Some("metadata"));
+    assert_eq!(
+        messages[10].header(":content-type"),
+        Some("application/json")
+    );
+}
+
+#[tokio::test]
+async fn bedrock_converse_stream_fixture_text_tool_usage_and_cache_tokens() {
+    let (addr, captured) = serve_bytes(bedrock_fixture()).await;
+    let dialect = dialect_for(
+        "aws_bedrock",
+        addr,
+        "api_key_env = \"AWS_BEARER_TOKEN_BEDROCK\"\nmax_output = 2048\n",
+    );
+    let events = collect(&AwsBedrock::new(), request(dialect, "sys prompt")).await;
+    let raw = captured.lock().clone().expect("request captured");
+    assert!(
+        raw.starts_with("POST /v1/model/m/converse-stream "),
+        "{raw}"
+    );
+    let headers = header_lines(&raw);
+    assert!(
+        headers
+            .iter()
+            .any(|l| l == "authorization: bearer k-test-token"),
+        "{raw}"
+    );
+    let body = body_of(&raw);
+    assert_eq!(
+        body["system"],
+        serde_json::json!([
+            {"text":"sys prompt"},
+            {"cachePoint":{"type":"default"}}
+        ])
+    );
+    assert_eq!(
+        body["messages"][0],
+        serde_json::json!({
+            "role":"user",
+            "content":[
+                {"text":"hi"},
+                {"cachePoint":{"type":"default"}}
+            ]
+        })
+    );
+    assert_eq!(
+        body["inferenceConfig"],
+        serde_json::json!({"maxTokens":2048})
+    );
+
+    let text: String = events
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Text(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "Hello");
+    let call = events
+        .iter()
+        .find_map(|e| match e {
+            StreamEvent::Call(c) => Some(c.clone()),
+            _ => None,
+        })
+        .expect("tool call");
+    assert_eq!(call.id, "toolu_b1");
+    assert_eq!(call.tool, "read");
+    assert_eq!(call.arguments, serde_json::json!({"path":"src/b.rs"}));
+    let StreamEvent::Finished { stop, usage } = events.last().unwrap() else {
+        panic!("expected Finished: {events:?}");
+    };
+    assert_eq!(*stop, ka_protocol::Stop::Done);
+    assert_eq!(usage.input, 50);
+    assert_eq!(usage.output, 12);
+    assert_eq!(usage.cache_read, 20);
+    assert_eq!(usage.cache_write, 5);
+}
+
+#[tokio::test]
+async fn bedrock_request_shapes_tools_images_history_and_thinking() {
+    use ka_dialect::ImagePart;
+    let (addr, captured) = serve_bytes(bedrock_text_fixture()).await;
+    let extra = "wire_model = \"anthropic.claude-sonnet-4-6-v1:0\"\napi_key_env = \"AWS_BEARER_TOKEN_BEDROCK\"\nmax_output = 2048\nefforts = [\"low\", \"medium\", \"high\"]\ninput = [\"text\", \"image\"]\n[dialects.\"test/m\".effort_budgets]\nhigh = 1500\n";
+    let dialect = dialect_for("aws_bedrock", addr, extra);
+    let mut req = request(dialect, "sys prompt");
+    req.effort = Some("high".into());
+    req.tools = vec![spec("read")];
+    let mut assistant = call_msg(
+        "checking",
+        "toolu_1",
+        "read",
+        serde_json::json!({"path":"a"}),
+    );
+    assistant.thinking = Some("pondering".into());
+    req.messages = vec![
+        TurnMessage::user_with_images(
+            "look",
+            vec![
+                ImagePart {
+                    data: PNG_B64.into(),
+                    media_type: "image/png".into(),
+                },
+                ImagePart {
+                    data: "JVBERi0xLjQ=".into(),
+                    media_type: "application/pdf".into(),
+                },
+            ],
+        ),
+        assistant,
+        result_msg("toolu_1", "data"),
+    ];
+    let events = collect(&AwsBedrock::new(), req).await;
+    assert!(
+        matches!(events.last(), Some(StreamEvent::Finished { .. })),
+        "{events:?}"
+    );
+    let raw = captured.lock().clone().unwrap();
+    assert!(
+        raw.starts_with("POST /v1/model/anthropic.claude-sonnet-4-6-v1%3A0/converse-stream "),
+        "{raw}"
+    );
+    let body = body_of(&raw);
+    assert_eq!(
+        body["system"].as_array().unwrap().last().unwrap(),
+        &serde_json::json!({"cachePoint":{"type":"default"}})
+    );
+    let m0 = body["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(m0[0], serde_json::json!({"text":"look"}));
+    assert_eq!(
+        m0[1],
+        serde_json::json!({
+            "image":{"format":"png","source":{"bytes": PNG_B64}}
+        })
+    );
+    assert_eq!(
+        m0[2],
+        serde_json::json!({
+            "document":{"name":"document","format":"pdf","source":{"bytes":"JVBERi0xLjQ="}}
+        })
+    );
+    let m1 = body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(m1[0], serde_json::json!({"text":"checking"}));
+    assert_eq!(
+        m1[1],
+        serde_json::json!({
+            "toolUse":{"toolUseId":"toolu_1","name":"read","input":{"path":"a"}}
+        })
+    );
+    let m2 = body["messages"][2]["content"].as_array().unwrap();
+    assert_eq!(
+        m2[0],
+        serde_json::json!({
+            "toolResult":{"toolUseId":"toolu_1","content":[{"text":"data"}]}
+        })
+    );
+    assert_eq!(
+        m2.last().unwrap(),
+        &serde_json::json!({"cachePoint":{"type":"default"}})
+    );
+    let tools = body["toolConfig"]["tools"].as_array().unwrap();
+    assert_eq!(tools[0]["toolSpec"]["name"], "read");
+    assert_eq!(
+        tools[0]["toolSpec"]["inputSchema"]["json"],
+        serde_json::json!({"type":"object","properties":{}})
+    );
+    assert_eq!(
+        tools.last().unwrap(),
+        &serde_json::json!({"cachePoint":{"type":"default"}})
+    );
+    assert_eq!(
+        body["additionalModelRequestFields"],
+        serde_json::json!({"thinking":{"type":"enabled","budget_tokens":1500}})
+    );
+}
+
+#[tokio::test]
+async fn bedrock_exception_truncated_crc_and_malformed_frame_paths() {
+    // throttling exception frame -> retryable network failure
+    let (addr, _cap) = serve_bytes(exception_frame("ThrottlingException", "slow down")).await;
+    let dialect = dialect_for("aws_bedrock", addr, "");
+    let events = collect(&AwsBedrock::new(), request(dialect, "")).await;
+    match events.last() {
+        Some(StreamEvent::Failed {
+            class: ka_protocol::ErrorClass::Network,
+            retryable: true,
+            message,
+        }) => assert!(message.contains("ThrottlingException"), "{message}"),
+        other => panic!("expected retryable exception, got {other:?}"),
+    }
+
+    // incomplete frame at EOF -> retryable network failure
+    let mut truncated = bedrock_fixture();
+    truncated.truncate(20);
+    let (addr, _cap) = serve_bytes(truncated).await;
+    let dialect = dialect_for("aws_bedrock", addr, "");
+    let events = collect(&AwsBedrock::new(), request(dialect, "")).await;
+    match events.last() {
+        Some(StreamEvent::Failed {
+            class: ka_protocol::ErrorClass::Network,
+            retryable: true,
+            message,
+        }) => assert!(message.contains("truncated"), "{message}"),
+        other => panic!("expected truncation failure, got {other:?}"),
+    }
+
+    // corrupted message CRC -> non-retryable protocol failure
+    let mut corrupt = event_frame("messageStop", serde_json::json!({"stopReason":"end_turn"}));
+    let len = corrupt.len();
+    corrupt[len - 5] ^= 0xFF;
+    let (addr, _cap) = serve_bytes(corrupt).await;
+    let dialect = dialect_for("aws_bedrock", addr, "");
+    let events = collect(&AwsBedrock::new(), request(dialect, "")).await;
+    match events.last() {
+        Some(StreamEvent::Failed {
+            class: ka_protocol::ErrorClass::Protocol,
+            retryable: false,
+            message,
+        }) => assert!(message.contains("CRC"), "{message}"),
+        other => panic!("expected CRC failure, got {other:?}"),
+    }
+
+    // malformed JSON event payload dropped; later well-formed frames finish
+    let mut bytes = Vec::new();
+    bytes.extend(eventstream_frame(
+        &[
+            (":event-type", "contentBlockDelta"),
+            (":message-type", "event"),
+        ],
+        b"!!not json!!",
+    ));
+    bytes.extend(event_frame(
+        "contentBlockStart",
+        serde_json::json!({"contentBlockIndex":0,"start":{}}),
+    ));
+    bytes.extend(event_frame(
+        "contentBlockDelta",
+        serde_json::json!({"contentBlockIndex":0,"delta":{"text":"ok"}}),
+    ));
+    bytes.extend(event_frame(
+        "contentBlockStop",
+        serde_json::json!({"contentBlockIndex":0}),
+    ));
+    bytes.extend(event_frame(
+        "messageStop",
+        serde_json::json!({"stopReason":"end_turn"}),
+    ));
+    let (addr, _cap) = serve_bytes(bytes).await;
+    let dialect = dialect_for("aws_bedrock", addr, "");
+    let events = collect(&AwsBedrock::new(), request(dialect, "")).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Text(t) if t == "ok")),
+        "{events:?}"
+    );
+    assert!(matches!(events.last(), Some(StreamEvent::Finished { .. })));
+
+    // no messageStop -> retryable truncation failure
+    let (addr, _cap) = serve_bytes(event_frame(
+        "contentBlockDelta",
+        serde_json::json!({"contentBlockIndex":0,"delta":{"text":"partial"}}),
+    ))
+    .await;
+    let dialect = dialect_for("aws_bedrock", addr, "");
+    let events = collect(&AwsBedrock::new(), request(dialect, "")).await;
+    match events.last() {
+        Some(StreamEvent::Failed {
+            class: ka_protocol::ErrorClass::Network,
+            retryable: true,
+            message,
+        }) => assert!(message.contains("messageStop"), "{message}"),
+        other => panic!("expected messageStop truncation, got {other:?}"),
+    }
+}
+
+// ── Azure OpenAI / Foundry ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn azure_api_key_header_and_api_version_query_ride_every_wire() {
+    for wire in ["openai_chat", "openai_responses", "anthropic_messages"] {
+        let (addr, captured) = match wire {
+            "openai_chat" => serve_sse(ANY_SSE).await,
+            "openai_responses" => serve_sse(RESPONSES_BASIC).await,
+            _ => serve_sse(ANTHROPIC_ANY_SSE).await,
+        };
+        let dialect = dialect_for(
+            wire,
+            addr,
+            "[dialects.\"test/m\".flags]\nauth_header = \"api-key\"\napi_version = \"2025-04-01-preview\"\n",
+        );
+        let events = match wire {
+            "openai_chat" => collect(&OpenaiChat::new(), request(dialect, "")).await,
+            "openai_responses" => collect(&OpenaiResponses::new(), request(dialect, "")).await,
+            _ => collect(&AnthropicMessages::new(), request(dialect, "")).await,
+        };
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Finished { .. })),
+            "{wire}: {events:?}"
+        );
+        let raw = captured.lock().clone().expect("request captured");
+        let first = raw.lines().next().unwrap();
+        assert!(
+            first.contains("?api-version=2025-04-01-preview "),
+            "{wire}: {first}"
+        );
+        let headers = header_lines(&raw);
+        assert!(
+            headers.iter().any(|l| l == "api-key: k-test-token"),
+            "{wire}: {raw}"
+        );
+        assert!(
+            !raw.to_ascii_lowercase().contains("authorization:"),
+            "{wire}: {raw}"
+        );
+        assert!(
+            !raw.to_ascii_lowercase().contains("x-api-key:"),
+            "{wire}: {raw}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn azure_entra_jwt_rides_bearer_and_vendor_detection_uses_api_key() {
+    // an Entra-issued JWT must ride Authorization: Bearer even with
+    // auth_header = "api-key"
+    let jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJrYSJ9.c2lnbmF0dXJl";
+    let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+    let dialect = dialect_for(
+        "openai_chat",
+        addr,
+        "[dialects.\"test/m\".flags]\nauth_header = \"api-key\"\napi_version = \"2025-04-01-preview\"\n",
+    );
+    let mut req = request(dialect, "");
+    req.token = Some(jwt.into());
+    let events = collect(&OpenaiChat::new(), req).await;
+    assert!(matches!(events.last(), Some(StreamEvent::Finished { .. })));
+    let raw = captured.lock().clone().unwrap();
+    let headers = header_lines(&raw);
+    assert!(
+        headers
+            .iter()
+            .any(|l| l == &format!("authorization: bearer {}", jwt.to_ascii_lowercase())),
+        "{raw}"
+    );
+    assert!(!headers.iter().any(|l| l.starts_with("api-key:")), "{raw}");
+
+    // vendor `azure`/`azure-foundry` triggers api-key even without flags
+    let (addr, captured) = serve_sse(OPENAI_BASIC).await;
+    let dialect = dialect_for("openai_chat", addr, "");
+    let mut req = request(dialect, "");
+    req.model_id = "azure/deployment".into();
+    let events = collect(&OpenaiChat::new(), req).await;
+    assert!(matches!(events.last(), Some(StreamEvent::Finished { .. })));
+    let raw = captured.lock().clone().unwrap();
+    let headers = header_lines(&raw);
+    assert!(
+        headers.iter().any(|l| l == "api-key: k-test-token"),
+        "{raw}"
+    );
+    assert!(!raw.to_ascii_lowercase().contains("api-version="), "{raw}");
+}
+
+#[test]
+fn azure_provider_metadata_and_catalog_flags() {
+    use ka_dialect::providers;
+    let azure = providers::find("azure").expect("azure provider");
+    assert_eq!(azure.key_env, Some("AZURE_OPENAI_API_KEY"));
+    assert_eq!(azure.base_url_env, Some("AZURE_OPENAI_ENDPOINT"));
+    let d = providers::synthetic_dialect(azure, "deployment");
+    assert_eq!(d.api_key_env.as_deref(), Some("AZURE_OPENAI_API_KEY"));
+    assert_eq!(d.flags.auth_header.as_deref(), Some("api-key"));
+    assert_eq!(d.flags.api_version.as_deref(), Some("2025-04-01-preview"));
+
+    let foundry = providers::find("azure-foundry").expect("azure-foundry provider");
+    assert_eq!(foundry.key_env, Some("AZURE_FOUNDRY_API_KEY"));
+    assert_eq!(foundry.base_url_env, Some("AZURE_FOUNDRY_ENDPOINT"));
+    let d = providers::synthetic_dialect(foundry, "deployment");
+    assert_eq!(d.api_key_env.as_deref(), Some("AZURE_FOUNDRY_API_KEY"));
+    assert_eq!(d.flags.auth_header.as_deref(), Some("api-key"));
+
+    // endpoint recognition + Entra token shape helpers
+    assert!(providers::is_azure_endpoint(
+        "https://res.openai.azure.com/openai/v1",
+        "custom"
+    ));
+    assert!(providers::is_azure_endpoint(
+        "https://res.services.ai.azure.com/openai/v1",
+        "custom"
+    ));
+    assert!(!providers::is_azure_endpoint(
+        "https://api.openai.com/v1",
+        "openai"
+    ));
+    assert!(providers::is_entra_token(
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJrYSJ9.sig"
+    ));
+    assert!(!providers::is_entra_token("sk-plain-key"));
+    let catalog = Catalog::parse(
+        "[dialects.\"azure/deploy\"]\nwire = \"openai_chat\"\nbase_url = \"https://res.openai.azure.com/openai/v1\"\n[dialects.\"azure/deploy\".flags]\nauth_header = \"api-key\"\napi_version = \"2025-04-01-preview\"\n",
+    )
+    .unwrap();
+    let d = catalog.get("azure/deploy").unwrap();
+    let (header, prefix) = providers::auth_header_for(
+        "authorization",
+        d,
+        "https://res.openai.azure.com/openai/v1",
+        "azure",
+        "sk-key",
+    );
+    assert_eq!((header, prefix), ("api-key", ""));
+    assert_eq!(
+        providers::with_api_version(
+            "https://res.openai.azure.com/openai/v1/chat/completions".to_string(),
+            d
+        ),
+        "https://res.openai.azure.com/openai/v1/chat/completions?api-version=2025-04-01-preview"
+    );
+    assert_eq!(
+        providers::with_api_version("https://x/y?foo=1".to_string(), d),
+        "https://x/y?foo=1&api-version=2025-04-01-preview"
+    );
+}
+
+#[test]
+fn google_provider_registry_uses_the_native_gemini_wire() {
+    use ka_dialect::providers;
+    let p = providers::find("google").expect("google provider");
+    assert_eq!(p.wire, ka_dialect::Wire::GoogleGemini);
+    assert_eq!(p.base_url, "https://generativelanguage.googleapis.com");
+    let d = providers::synthetic_dialect(p, "gemini-2.5-pro");
+    assert_eq!(d.wire, ka_dialect::Wire::GoogleGemini);
 }

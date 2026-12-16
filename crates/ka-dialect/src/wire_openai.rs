@@ -63,19 +63,34 @@ async fn speak_openai(
             message: format!("dialect {} has no base_url", req.model_id),
         });
     };
-    let url = format!("{}/chat/completions", base.trim_end_matches('/'));
-
     let vendor = req.model_id.split('/').next().unwrap_or_default();
+    let url = crate::providers::with_api_version(
+        format!("{}/chat/completions", base.trim_end_matches('/')),
+        dialect,
+    );
+
     let mut headers: Vec<(String, String)> =
         vec![("content-type".into(), "application/json".into())];
     let has_token = req.token.is_some();
+    let (auth_header, auth_prefix) = crate::providers::auth_header_for(
+        "authorization",
+        dialect,
+        &base,
+        vendor,
+        req.token.as_deref().unwrap_or(""),
+    );
     if let Some(token) = req.token.clone() {
-        headers.push(("authorization".into(), format!("Bearer {token}")));
+        let value = if auth_prefix.is_empty() {
+            token
+        } else {
+            format!("{auth_prefix}{token}")
+        };
+        headers.push((auth_header.to_string(), value));
     }
     // a comma-separated key ring fails over on 401/429
     let keys = KeyRotation {
-        header: "authorization",
-        prefix: "Bearer ",
+        header: auth_header,
+        prefix: auth_prefix,
         alternates: if has_token {
             req.alt_tokens.clone()
         } else {

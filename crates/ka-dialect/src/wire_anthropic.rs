@@ -149,7 +149,11 @@ async fn speak_anthropic(
             message: format!("dialect {} has no base_url", req.model_id),
         });
     };
-    let url = format!("{}/v1/messages", base.trim_end_matches('/'));
+    let url = crate::providers::with_api_version(
+        format!("{}/v1/messages", base.trim_end_matches('/')),
+        dialect,
+    );
+    let vendor = req.model_id.split('/').next().unwrap_or_default();
 
     let mut headers: Vec<(String, String)> = vec![
         ("content-type".into(), "application/json".into()),
@@ -170,8 +174,15 @@ async fn speak_anthropic(
             ("authorization", "Bearer ")
         }
         (_, Some(token)) => {
-            headers.push(("x-api-key".into(), token));
-            ("x-api-key", "")
+            let (header, prefix) =
+                crate::providers::auth_header_for("x-api-key", dialect, &base, vendor, &token);
+            let value = if prefix.is_empty() {
+                token
+            } else {
+                format!("{prefix}{token}")
+            };
+            headers.push((header.to_string(), value));
+            (header, prefix)
         }
         (_, None) => ("", ""),
     };

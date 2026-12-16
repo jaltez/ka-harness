@@ -64,6 +64,8 @@ fn generate() -> Result<(), String> {
             "anthropic_messages" => 0,
             "openai_responses" => 1,
             "openai_chat" => 2,
+            "google_gemini" => 3,
+            "aws_bedrock" => 4,
             other => return Err(format!("{selector}: unknown wire {other:?}")),
         };
         let base_url = opt_str_id(tbl, "base_url", selector, &mut pool)?;
@@ -190,6 +192,8 @@ fn generate() -> Result<(), String> {
             tool_dialect,
             strict_tools,
             adaptive_thinking,
+            auth_header,
+            api_version,
         ) = if let Some(f_v) = tbl.get("flags") {
             let ft = f_v
                 .as_table()
@@ -206,6 +210,8 @@ fn generate() -> Result<(), String> {
                         | "tool_dialect"
                         | "strict_tools"
                         | "adaptive_thinking"
+                        | "auth_header"
+                        | "api_version"
                 ) {
                     return Err(format!("{selector}: unknown flags key {k:?}"));
                 }
@@ -227,6 +233,8 @@ fn generate() -> Result<(), String> {
                 tool_dialect,
                 opt_bool(ft, "strict_tools", selector)?.unwrap_or(false),
                 opt_bool(ft, "adaptive_thinking", selector)?.unwrap_or(false),
+                opt_str_id(ft, "auth_header", selector, &mut pool)?,
+                opt_str_id(ft, "api_version", selector, &mut pool)?,
             )
         } else {
             // When `[flags]` table is absent, serde uses `Flags::default()` (`structured: false`).
@@ -240,10 +248,13 @@ fn generate() -> Result<(), String> {
                 0,
                 false,
                 false,
+                u16::MAX,
+                u16::MAX,
             )
         };
 
-        let packed_bits: u16 = u16::from(wire)
+        let packed_bits: u16 = u16::from(wire & 0b11)
+            | (u16::from((wire >> 2) & 1) << 15)
             | (u16::from(cache) << 2)
             | (u16::from(discovery) << 4)
             | (u16::from(priced) << 6)
@@ -257,7 +268,8 @@ fn generate() -> Result<(), String> {
 
         // little-endian, fixed 96-byte rows: 12 string-pool ids, the
         // three span lengths, one pad byte, the flag bits, two pad
-        // bytes, three u32 scalars, one u32 pad, then six u64 scalars
+        // bytes, three u32 scalars, two auth string-pool ids (the old
+        // pad slot), then six u64 scalars
         for id in [
             id,
             base_url,
@@ -280,7 +292,8 @@ fn generate() -> Result<(), String> {
         for scalar in [context, max_output, ratio.to_bits()] {
             packed_rows.extend_from_slice(&scalar.to_le_bytes());
         }
-        packed_rows.extend_from_slice(&[0; 4]);
+        packed_rows.extend_from_slice(&auth_header.to_le_bytes());
+        packed_rows.extend_from_slice(&api_version.to_le_bytes());
         for scalar in [
             first_byte_timeout_ms,
             input_per_mtok.to_bits(),

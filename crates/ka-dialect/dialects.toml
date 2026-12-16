@@ -11,6 +11,11 @@
 #     "adaptive", display: "summarized"}` + `output_config.effort`; without
 #     it, `effort_budgets` drive the legacy `budget_tokens` mode, which
 #     Claude 4.7+ models reject with a 400)
+#   auth_header = "api-key" | "authorization" (override the credential
+#     header: Azure OpenAI / Azure AI Foundry send `api-key`; Entra JWTs
+#     still ride `Authorization: Bearer`)
+#   api_version = "2025-04-01-preview" (append `?api-version=<ver>` to
+#     request URLs: Azure OpenAI / Foundry preview APIs)
 # Wire model ids that only differ in spelling (`claude-opus-4-6`) ride
 # `wire_model`; a selector stays `vendor/model` in ka's dot notation.
 
@@ -179,10 +184,13 @@ cache_read_per_mtok = 0.25
 replay_reasoning = true
 tool_dialect = "codex_patch"
 
-# ── Google (OpenAI-compatible bridge; WP-09 swaps in the native wire) ──
+# ── Google (native Gemini wire: thoughtSignature replay, inline image/PDF) ──
+# `google_gemini` speaks `v1beta/models/{model}:streamGenerateContent?alt=sse`
+# and replays every `thoughtSignature` verbatim on the next turn. 2.5 rows
+# use token budgets for effort; Gemini 3+ rows use `thinkingLevel`.
 [dialects."google/gemini-2.5-pro"]
-wire = "openai_chat"
-base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+wire = "google_gemini"
+base_url = "https://generativelanguage.googleapis.com"
 api_key_env = "GEMINI_API_KEY"
 doc_url = "https://ai.google.dev/gemini-api/docs/pricing"
 context = 1_048_576
@@ -196,12 +204,16 @@ priced = true
 input_per_mtok = 0.75
 output_per_mtok = 3.75
 cache_read_per_mtok = 0.075
+[dialects."google/gemini-2.5-pro".effort_budgets]
+low = 1024
+medium = 8192
+high = 24576
 [dialects."google/gemini-2.5-pro".flags]
-reasoning_field = "reasoning_effort"
+replay_reasoning = true
 
 [dialects."google/gemini-2.5-flash"]
-wire = "openai_chat"
-base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+wire = "google_gemini"
+base_url = "https://generativelanguage.googleapis.com"
 api_key_env = "GEMINI_API_KEY"
 doc_url = "https://ai.google.dev/gemini-api/docs/pricing"
 context = 1_048_576
@@ -215,14 +227,18 @@ priced = true
 input_per_mtok = 0.3
 output_per_mtok = 2.5
 cache_read_per_mtok = 0.03
+[dialects."google/gemini-2.5-flash".effort_budgets]
+low = 1024
+medium = 8192
+high = 24576
 [dialects."google/gemini-2.5-flash".flags]
-reasoning_field = "reasoning_effort"
+replay_reasoning = true
 
 # The Gemini 3 Pro line: `gemini-3-pro` itself was a preview shut down on
 # 2026-03-09; the 3.1 Pro preview is the model Google serves for it.
 [dialects."google/gemini-3-pro"]
-wire = "openai_chat"
-base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+wire = "google_gemini"
+base_url = "https://generativelanguage.googleapis.com"
 api_key_env = "GEMINI_API_KEY"
 wire_model = "gemini-3.1-pro-preview"
 doc_url = "https://ai.google.dev/gemini-api/docs/pricing"
@@ -238,7 +254,54 @@ input_per_mtok = 2.0
 output_per_mtok = 12.0
 cache_read_per_mtok = 0.2
 [dialects."google/gemini-3-pro".flags]
-reasoning_field = "reasoning_effort"
+replay_reasoning = true
+
+# ── AWS Bedrock (Converse Stream: SigV4 env credentials or bearer API key) ──
+# Endpoint is built per region from `AWS_REGION` (default us-east-1) unless
+# the dialect sets a concrete `base_url`; the `{region}` token substitutes.
+# `AWS_BEARER_TOKEN_BEDROCK` wins when set, else AWS_ACCESS_KEY_ID +
+# AWS_SECRET_ACCESS_KEY (+ optional AWS_SESSION_TOKEN) sign with SigV4.
+# Prompt caching uses Converse `cachePoint` markers after system/tools/history.
+[dialects."bedrock/anthropic.claude-sonnet-4-6-v1:0"]
+wire = "aws_bedrock"
+base_url = "https://bedrock-runtime.{region}.amazonaws.com"
+api_key_env = "AWS_BEARER_TOKEN_BEDROCK"
+context = 1_000_000
+max_output = 128_000
+efforts = ["low", "medium", "high", "max"]
+input = ["text", "image"]
+cache = "key"
+priced = false
+[dialects."bedrock/anthropic.claude-sonnet-4-6-v1:0".effort_budgets]
+low = 2048
+medium = 8192
+high = 16_384
+max = 32_768
+
+[dialects."bedrock/anthropic.claude-opus-4-6-v1:0"]
+wire = "aws_bedrock"
+base_url = "https://bedrock-runtime.{region}.amazonaws.com"
+api_key_env = "AWS_BEARER_TOKEN_BEDROCK"
+context = 1_000_000
+max_output = 128_000
+efforts = ["low", "medium", "high", "max"]
+input = ["text", "image"]
+cache = "key"
+priced = false
+[dialects."bedrock/anthropic.claude-opus-4-6-v1:0".effort_budgets]
+low = 2048
+medium = 8192
+high = 16_384
+max = 32_768
+
+# Azure OpenAI / Azure AI Foundry are provider-registry entries: their
+# per-resource endpoints resolve from AZURE_OPENAI_ENDPOINT /
+# AZURE_FOUNDRY_ENDPOINT (keys from AZURE_OPENAI_API_KEY /
+# AZURE_FOUNDRY_API_KEY). A custom catalog row can carry the same wire
+# flags explicitly:
+# [dialects."azure/my-deployment".flags]
+# auth_header = "api-key"
+# api_version = "2025-04-01-preview"
 
 # ── Kimi K2.5 / Qwen3 Coder (OpenAI-compatible first-party endpoints) ──
 # Thinking models behind tool loops want `reasoning_content` back.

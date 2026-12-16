@@ -2188,6 +2188,8 @@ fn wire_str(w: ka_dialect::Wire) -> String {
         ka_dialect::Wire::OpenaiChat => "openai_chat".to_string(),
         ka_dialect::Wire::OpenaiResponses => "openai_responses".to_string(),
         ka_dialect::Wire::AnthropicMessages => "anthropic_messages".to_string(),
+        ka_dialect::Wire::GoogleGemini => "google_gemini".to_string(),
+        ka_dialect::Wire::AwsBedrock => "aws_bedrock".to_string(),
     }
 }
 

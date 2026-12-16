@@ -13,6 +13,8 @@ pub mod speaker;
 mod sse;
 pub mod strict;
 pub mod wire_anthropic;
+pub mod wire_bedrock;
+pub mod wire_gemini;
 pub mod wire_openai;
 pub mod wire_responses;
 
@@ -26,6 +28,8 @@ pub use speaker::{
     TurnMessage, TurnRole,
 };
 pub use wire_anthropic::AnthropicMessages;
+pub use wire_bedrock::AwsBedrock;
+pub use wire_gemini::GoogleGemini;
 pub use wire_openai::OpenaiChat;
 
 /// Build the right Speaker for a dialect's wire.
@@ -36,5 +40,7 @@ pub fn speaker_for(wire: dialects::Wire) -> std::sync::Arc<dyn Speaker> {
             std::sync::Arc::new(crate::wire_responses::OpenaiResponses::new())
         }
         dialects::Wire::AnthropicMessages => std::sync::Arc::new(AnthropicMessages::new()),
+        dialects::Wire::GoogleGemini => std::sync::Arc::new(GoogleGemini::new()),
+        dialects::Wire::AwsBedrock => std::sync::Arc::new(AwsBedrock::new()),
     }
 }
