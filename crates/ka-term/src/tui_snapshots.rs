@@ -1190,9 +1190,9 @@ fn task_rows() -> Vec<String> {
         "t-14  done      2m    scout — list the hover targets$0.0211",
         "t-13  failed    3m    planner — draft the PRD (timeout)$0.0088",
         "t-12  done      9m    scout — read the status line code$0.0503",
-        "job-1`  running  make test",
-        "job-2`  exit 0   cargo build --release",
-        "job-3`  running  npm run watch",
+        "job-1  running  make test",
+        "job-2  exit 0   cargo build --release",
+        "job-3  running  npm run watch",
         "dap 7  running  breakpoints in 1 file(s)",
         "dap 9  live     breakpoints in 3 file(s)",
         "team alice  idle  turns 3  audit the modals",
@@ -1407,6 +1407,9 @@ fn ask(question: &str, detail: Option<String>, selected: usize) -> PendingAsk {
         options: ids(&["allow", "always", "deny"]),
         selected,
         detail,
+        offset: 0,
+        expanded: false,
+        queued: 0,
     }
 }
 
@@ -2173,14 +2176,7 @@ fn ask_scenes() -> Vec<Scene> {
                 "3 deny",
                 "esc deny",
             ],
-            |_| {
-                asking(ask(
-                    "run `cargo test -p ka-term --lib`? (rough est. ≈ $0.031 — pricing is per-Mtok \
-                 catalog data)",
-                    None,
-                    0,
-                ))
-            },
+            |_| asking(ask("run `cargo test -p ka-term --lib`?", None, 0)),
         ),
         Scene::new(
             "ask-hardstop",

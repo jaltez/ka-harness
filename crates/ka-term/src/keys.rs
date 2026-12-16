@@ -17,6 +17,14 @@
 //! ([`CTX_IDLE`]) or mid-turn ([`CTX_BUSY`]), and Enter legitimately
 //! means `composer.send` when idle and `composer.steer` when busy.
 //!
+//! A chord is matched EXACTLY: every modifier a chord names must be
+//! held and none other (see [`Chord::hits`]). Only two things are
+//! forgiven — SHIFT on a letter (the shifted glyph is the same key) and
+//! SHIFT on a symbol key (the keyboard layout's own shift, not a
+//! second chord). So `enter` never answers `alt+enter` or
+//! `ctrl+enter`: a modified Enter is nobody's key unless a chord names
+//! it, and plain `enter` cannot send a draft the user meant to break.
+//!
 //! Actions without a config entry keep their default chord; an entry
 //! replaces the list wholesale (multi-chord defaults like
 //! `composer.newline` collapse to the one chord you wrote). /help
@@ -60,7 +68,10 @@ pub const ACTIONS: &[Binding] = &[
     Binding {
         id: "composer.newline",
         ctx: CTX_EDIT,
-        default: &["shift+enter", "ctrl+j"],
+        // ⇧⏎ needs the kitty keyboard protocol (or a terminal that
+        // reports it); ctrl+j is the legacy fallback; alt+enter is the
+        // macOS Terminal / tmux-friendly one (ESC + CR survives both)
+        default: &["shift+enter", "ctrl+j", "alt+enter"],
     },
     Binding {
         id: "composer.steer",
@@ -136,6 +147,21 @@ pub const ACTIONS: &[Binding] = &[
         id: "git.panel",
         ctx: CTX_IDLE,
         default: &["alt+g"],
+    },
+    Binding {
+        id: "diff.scroll_up",
+        ctx: CTX_IDLE,
+        default: &["alt+["],
+    },
+    Binding {
+        id: "diff.scroll_down",
+        ctx: CTX_IDLE,
+        default: &["alt+]"],
+    },
+    Binding {
+        id: "diff.focus",
+        ctx: CTX_IDLE,
+        default: &["alt+\\"],
     },
 ];
 
@@ -258,13 +284,20 @@ impl Chord {
         parts.join("+")
     }
 
-    /// Does a live key event answer to this chord? Letters compare
-    /// case-insensitively and carry exact CTRL/ALT/SUPER (`alt+t` must
-    /// never eat a plain `t`); non-letter keys answer when the event
-    /// carries at least the chord's modifiers — plain `enter` answers
-    /// even when the terminal rides SHIFT or ALT along (the old
-    /// `(Enter, _)` arms did), and a chord demanding more never fires
-    /// early: `shift+enter` claims ⇧⏎ before the send arm sees it.
+    /// Does a live key event answer to this chord? EXACTLY, with two
+    /// forgivable shifts:
+    ///
+    /// * letters compare case-insensitively (`alt+t` never eats a plain
+    ///   `t`), and SHIFT is free — crossterm reports `shift+a` as the
+    ///   same letter in upper case;
+    /// * symbol keys (`[`, `]`, `\`, digits) forgive SHIFT too: there
+    ///   it is the keyboard layout's shift, never a second chord;
+    /// * every other key — Enter, Tab, F-keys, arrows — demands the
+    ///   exact modifier set. Plain `enter` used to answer whatever
+    ///   modifiers rode along (the old superset rule), so `alt+enter`
+    ///   and `ctrl+enter` SENT the draft: ⇧⏎ and alt+enter are the
+    ///   newline chords now, and a modified Enter nobody bound does
+    ///   nothing rather than send.
     fn hits(&self, key: &KeyEvent) -> bool {
         let code_ok = match (self.code, key.code) {
             (KeyCode::Char(want), KeyCode::Char(got)) => want.eq_ignore_ascii_case(&got),
@@ -277,27 +310,19 @@ impl Chord {
             self.modds(self.mods, self.code),
             self.modds(key.modifiers, key.code),
         );
-        if matches!(self.code, KeyCode::Char(_)) {
-            // letters: ctrl/alt/super exact, shift free
-            let hard = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER;
-            want.intersection(hard) == got.intersection(hard)
-        } else {
-            // non-letters: the event must carry at least the chord's
-            // modifiers; extras beyond it are ignored (the old
-            // `(Enter, _)` arms sent on ctrl+enter / alt+enter too).
-            // The demand side stays strict: plain `enter` never
-            // answers `shift+enter` — the newline chord can't steal
-            // the send key.
-            want.difference(got).is_empty()
-        }
+        // the exact set (modds has already dropped the character keys'
+        // forgiving SHIFT on both sides)
+        want == got
     }
 
-    /// Letters store shift-stripped: crossterm reports `shift+a` as
-    /// Char('A') + SHIFT, and the chord keeps the lowercase key, so the
-    /// modifier compare must drop shift on alphabetic chords on both
-    /// sides.
+    /// A character key's SHIFT is never a second chord: crossterm
+    /// reports `shift+a` as Char('A') + SHIFT while the chord keeps the
+    /// lowercase letter, and a symbol's shifted glyph (`?` is the
+    /// shifted `/`) belongs to the keyboard layout, not to the user.
+    /// Enter, Tab and the F-keys keep their SHIFT — `shift+enter` and
+    /// `enter` are different chords.
     fn modds(&self, mods: KeyModifiers, code: KeyCode) -> KeyModifiers {
-        if matches!(code, KeyCode::Char(c) if c.is_ascii_alphabetic()) {
+        if matches!(code, KeyCode::Char(_)) {
             mods.difference(KeyModifiers::SHIFT)
         } else {
             mods
@@ -512,9 +537,8 @@ mod tests {
         ));
         // alt never leaks into plain letters
         assert!(!b.matches(&key(KeyCode::Char('t'), KeyModifiers::ALT), "popups.skills"));
-        // enter: bare and modifier-riding presses all answer send
-        // (superset rule); ⇧⏎ is newline's — its arm claims the key
-        // first in dispatch order
+        // enter: only the bare press answers send — the modifier-riding
+        // presses belong to the newline chords (or to nobody)
         assert!(b.matches(&key(KeyCode::Enter, KeyModifiers::NONE), "composer.send"));
         assert!(b.matches(
             &key(KeyCode::Enter, KeyModifiers::SHIFT),
@@ -524,7 +548,6 @@ mod tests {
             &key(KeyCode::Char('j'), KeyModifiers::CONTROL),
             "composer.newline"
         ));
-        assert!(b.matches(&key(KeyCode::Enter, KeyModifiers::CONTROL), "composer.send"));
         assert!(
             !b.matches(&key(KeyCode::Enter, KeyModifiers::NONE), "composer.newline"),
             "plain enter must not newline (⇧⏎ demands the flag)"
@@ -537,6 +560,75 @@ mod tests {
             ),
             "popups.skills"
         ));
+    }
+
+    /// Alt+Enter is a newline and Ctrl+Enter is nobody's key: plain
+    /// `enter` (send) matches exactly, so a modified Enter never sends
+    /// the draft the user meant to break.
+    #[test]
+    fn modified_enter_never_sends_the_draft() {
+        let b = Bindings::default();
+        assert_eq!(
+            b.display("composer.newline"),
+            "shift+enter / ctrl+j / alt+enter"
+        );
+        let alt_enter = key(KeyCode::Enter, KeyModifiers::ALT);
+        let ctrl_enter = key(KeyCode::Enter, KeyModifiers::CONTROL);
+        let shift_ctrl_enter = key(KeyCode::Enter, KeyModifiers::SHIFT | KeyModifiers::CONTROL);
+        assert!(b.matches(&alt_enter, "composer.newline"));
+        assert!(!b.matches(&alt_enter, "composer.send"));
+        assert!(
+            !b.matches(&ctrl_enter, "composer.send"),
+            "ctrl+enter is not send"
+        );
+        assert!(!b.matches(&ctrl_enter, "composer.newline"));
+        assert!(!b.matches(&shift_ctrl_enter, "composer.send"));
+        assert!(!b.matches(&shift_ctrl_enter, "composer.newline"));
+        // shift+enter is still the newline, never the send
+        let shift_enter = key(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert!(b.matches(&shift_enter, "composer.newline"));
+        assert!(!b.matches(&shift_enter, "composer.send"));
+        // a config entry may claim ctrl+enter for the newline
+        let mut cfg = BTreeMap::new();
+        cfg.insert("composer.newline".to_string(), "ctrl+enter".to_string());
+        let remapped = Bindings::resolve(Some(&cfg)).expect("resolves");
+        assert!(remapped.matches(&ctrl_enter, "composer.newline"));
+        assert!(!remapped.matches(&ctrl_enter, "composer.send"));
+        assert!(!remapped.matches(&alt_enter, "composer.newline"));
+        assert!(remapped.matches(&key(KeyCode::Enter, KeyModifiers::NONE), "composer.send"));
+    }
+
+    /// Special keys demand their exact modifiers; a character key's
+    /// SHIFT is forgiven (the layout's own glyph, never a second chord).
+    #[test]
+    fn special_keys_match_exactly_and_symbols_forgive_shift() {
+        let b = Bindings::default();
+        // esc (session.abort) is the bare press, not shift+esc
+        assert!(b.matches(&key(KeyCode::Esc, KeyModifiers::NONE), "session.abort"));
+        assert!(!b.matches(
+            &key(KeyCode::Esc, KeyModifiers::SHIFT | KeyModifiers::ALT),
+            "session.abort"
+        ));
+        // the diff dock chords: symbol keys, SHIFT forgiven
+        let bracket = key(KeyCode::Char('['), KeyModifiers::ALT);
+        let shifted_bracket = key(KeyCode::Char('['), KeyModifiers::ALT | KeyModifiers::SHIFT);
+        assert!(b.matches(&bracket, "diff.scroll_up"));
+        assert!(b.matches(&shifted_bracket, "diff.scroll_up"));
+        assert!(!b.matches(
+            &key(KeyCode::Char('['), KeyModifiers::NONE),
+            "diff.scroll_up"
+        ));
+        assert!(!b.matches(
+            &key(KeyCode::Char(']'), KeyModifiers::ALT),
+            "diff.scroll_up"
+        ));
+        assert!(b.matches(
+            &key(KeyCode::Char(']'), KeyModifiers::ALT),
+            "diff.scroll_down"
+        ));
+        assert!(b.matches(&key(KeyCode::Char('\\'), KeyModifiers::ALT), "diff.focus"));
+        assert_eq!(b.display("diff.focus"), "alt+\\");
+        assert_eq!(b.display("diff.scroll_up"), "alt+[");
     }
 
     #[test]

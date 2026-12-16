@@ -2442,11 +2442,80 @@ fn pane(chunk: ratatui::layout::Rect, mode: FrameMode) -> ratatui::layout::Rect 
     chunk.inner(ratatui::layout::Margin::new(u16::from(!mode.narrow), 0))
 }
 
+/// The ask body's geometry at `width` × `max_rows`: the rows the
+/// question takes, the rows the detail window shows, and the rows the
+/// detail has in full. The options are the decision and always fit;
+/// the question keeps at least one row and the detail takes what is
+/// left — except in the `d` pager, where the detail takes the whole
+/// body and the question and the options step aside.
+fn ask_geometry(ask: &PendingAsk, width: usize, max_rows: usize) -> (usize, usize, usize) {
+    let Some(detail) = ask.detail.as_deref() else {
+        let opts = ask.options.len();
+        let question = wrap_rows(&ask.question, width).len();
+        let q_room = question.min(max_rows.saturating_sub(opts).max(1));
+        return (q_room, 0, 0);
+    };
+    // the summary row leads only a budget with room for a change after it
+    if ask.expanded {
+        return (
+            0,
+            max_rows,
+            ask_detail_lines(detail, max_rows >= 3, width).len(),
+        );
+    }
+    let opts = ask.options.len();
+    let question = wrap_rows(&ask.question, width).len();
+    let q_room = question.min(max_rows.saturating_sub(opts).max(1));
+    let budget = max_rows.saturating_sub(q_room + opts);
+    (
+        q_room,
+        budget,
+        ask_detail_lines(detail, budget >= 3, width).len(),
+    )
+}
+
+/// The detail's visible rows: the window starting `offset` rows into
+/// the full diff. The top of the diff is exactly the budgeted rendering
+/// it always was (`… +N more` when clipped); once scrolled, a dim
+/// `… ↑ N above` marker leads and `… ↓ N more` closes, so a long diff
+/// reads end to end inside the ask instead of stopping at its budget.
+fn ask_detail_window(
+    detail: &str,
+    offset: usize,
+    budget: usize,
+    width: usize,
+) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::style::Style;
+    use ratatui::text::{Line as TuiLine, Span};
+    if budget == 0 {
+        return Vec::new();
+    }
+    if offset == 0 {
+        return ask_detail_rows(detail, budget, width);
+    }
+    let all = ask_detail_lines(detail, budget >= 3, width);
+    let total = all.len();
+    let start = offset.min(total.saturating_sub(budget));
+    let end = (start + budget).min(total);
+    let faint = Style::new().fg(crate::palette::FAINT);
+    let marker = |text: String| TuiLine::from(vec![Span::styled(text, faint)]);
+    let mut rows: Vec<TuiLine<'static>> = all[start..end].to_vec();
+    if start > 0 && !rows.is_empty() {
+        rows[0] = marker(format!("… ↑ {start} above"));
+    }
+    if end < total && !rows.is_empty() {
+        let last = rows.len() - 1;
+        rows[last] = marker(format!("… ↓ {} more", total - end));
+    }
+    rows
+}
+
 /// Body rows of the permission-ask modal, `width` cols wide: the
 /// question wrapped in bold GOLD_HI, the budgeted diff detail, then one
 /// option per row as a FAINT `N ` key cap plus its label. The selected
 /// row leads with the `▌ ` pointer and wears the selection style;
-/// unselected rows lead two blank cols so the caps align.
+/// unselected rows lead two blank cols so the caps align. In the `d`
+/// pager the detail alone fills the body.
 fn ask_modal_body(
     ask: &PendingAsk,
     width: usize,
@@ -2458,21 +2527,17 @@ fn ask_modal_body(
     let strong = Style::new()
         .fg(crate::palette::STRONG)
         .add_modifier(Modifier::BOLD);
-    // the options are the decision: they always fit. The question keeps
-    // at least one row; the detail takes what is left.
-    let question = wrap_rows(&ask.question, width);
-    let opts = ask.options.len();
-    let q_room = question.len().min(max_rows.saturating_sub(opts).max(1));
-    let mut rows: Vec<TuiLine<'static>> = question
+    let (q_room, budget, _) = ask_geometry(ask, width, max_rows);
+    let mut rows: Vec<TuiLine<'static>> = wrap_rows(&ask.question, width)
         .into_iter()
         .take(q_room)
         .map(|r| TuiLine::from(Span::styled(r.text, strong)))
         .collect();
-    let budget = max_rows.saturating_sub(rows.len() + opts);
-    if budget > 0
-        && let Some(detail) = &ask.detail
-    {
-        rows.extend(ask_detail_rows(detail, budget, width));
+    if let Some(detail) = &ask.detail {
+        rows.extend(ask_detail_window(detail, ask.offset, budget, width));
+    }
+    if ask.expanded && budget > 0 {
+        return rows;
     }
     let sel_bg = Style::new().bg(crate::palette::SEL_BG);
     for (i, opt) in ask.options.iter().enumerate() {
@@ -2498,18 +2563,160 @@ fn ask_modal_body(
     rows
 }
 
-/// Colorized rows for an ask's diff detail. The changed lines are the
-/// decision, so they come first and take the rows; file headers never
-/// spend one. A dim `path +N -M` summary leads only when the budget can
-/// still show a change after it, and the `… +N more` trailer is itself
-/// one of the budgeted rows, so the ask never grows past its detail
-/// allowance.
-fn ask_detail_rows(detail: &str, max: usize, width: usize) -> Vec<ratatui::text::Line<'static>> {
+/// The rows the ask body gets from a transcript pane `view_rows` tall
+/// with `pinned` todo rows under it: the pane's height less the WARN
+/// frame's borders and padding — the budget the renderer hands
+/// [`ask_modal_body`], so the key side pages by what is on screen.
+fn ask_body_rows(view_rows: usize, pinned: usize) -> usize {
+    view_rows.saturating_add(pinned).saturating_sub(4)
+}
+
+/// The ask body's text width for a modal area `area_w` wide: the
+/// dialog is 80 cols at most, less its borders and padding.
+fn ask_width(area_w: u16) -> usize {
+    80.min(area_w).saturating_sub(4) as usize
+}
+
+/// One key on the ask on screen. `Some(choice)` is an answer to send;
+/// `None` left the lane alone or only moved its view. Arrows move the
+/// selection, ⏎/space confirm it, `1-9` pick directly, and Esc denies
+/// — except inside the `d` pager, where it backs out to the question
+/// first: a full-screen diff must not turn a habitual Esc into a deny.
+/// `j`/`k` and PgUp/PgDn page the detail inside its `shown` rows.
+fn ask_key(
+    ask: &mut PendingAsk,
+    code: crossterm::event::KeyCode,
+    shown: usize,
+    total: usize,
+) -> Option<usize> {
+    use crossterm::event::KeyCode;
+    let page = shown.max(1);
+    let max_offset = total.saturating_sub(shown);
+    match code {
+        KeyCode::Up | KeyCode::Left => ask.selected = ask.selected.saturating_sub(1),
+        KeyCode::Down | KeyCode::Right => {
+            ask.selected = (ask.selected + 1).min(ask.options.len().saturating_sub(1))
+        }
+        KeyCode::Enter | KeyCode::Char(' ') => return Some(ask.selected),
+        KeyCode::Esc if ask.expanded => {
+            ask.expanded = false;
+            ask.offset = 0;
+        }
+        KeyCode::Esc => return Some(ask.options.len().saturating_sub(1)),
+        // direct pick: 1..9 answers that option at once
+        KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
+            let idx = (c as u8 - b'1') as usize;
+            if idx < ask.options.len() {
+                return Some(idx);
+            }
+        }
+        KeyCode::Char('d') if ask.detail.is_some() => {
+            ask.expanded = !ask.expanded;
+            ask.offset = 0;
+        }
+        // j/k walk the diff a row at a time; the page keys a window at a time
+        KeyCode::Char('j') => ask.offset = ask.offset.saturating_add(1).min(max_offset),
+        KeyCode::Char('k') => ask.offset = ask.offset.saturating_sub(1),
+        KeyCode::PageDown => ask.offset = ask.offset.saturating_add(page).min(max_offset),
+        KeyCode::PageUp => ask.offset = ask.offset.saturating_sub(page),
+        _ => {}
+    }
+    None
+}
+
+/// The answer went out: the lane advances to the next waiting ask, if
+/// any — each dialog opens at the top of its own diff.
+fn next_ask(pending: &mut Option<PendingAsk>, ask_queue: &mut Vec<PendingAsk>) {
+    *pending = if ask_queue.is_empty() {
+        None
+    } else {
+        let mut next = ask_queue.remove(0);
+        next.queued = ask_queue.len();
+        Some(next)
+    };
+}
+
+/// Hints on the permission ask's bottom border. The decision keys lead
+/// and never yield (the row drops pairs from its end); the diff keys
+/// follow only while the detail can scroll, and in the pager Esc backs
+/// out rather than denying, so the row says so.
+fn ask_hints(ask: &PendingAsk, scrollable: bool) -> &'static [(&'static str, &'static str)] {
+    const BASE: &[(&str, &str)] = &[
+        ("↑↓", "select"),
+        ("1-9", "pick"),
+        ("⏎", "confirm"),
+        ("esc", "deny"),
+    ];
+    const WITH_DIFF: &[(&str, &str)] = &[
+        ("↑↓", "select"),
+        ("1-9", "pick"),
+        ("⏎", "confirm"),
+        ("esc", "deny"),
+        ("pgdn/pgup · j/k", "diff"),
+        ("d", "expand"),
+    ];
+    const PAGER: &[(&str, &str)] = &[
+        ("↑↓", "select"),
+        ("⏎", "confirm"),
+        ("d / esc", "back"),
+        ("pgdn/pgup · j/k", "diff"),
+    ];
+    if ask.expanded {
+        PAGER
+    } else if scrollable {
+        WITH_DIFF
+    } else {
+        BASE
+    }
+}
+
+/// The detail's decision rows: the changed lines (a create, a delete
+/// or opaque content without its file headers), plus the `path +N -M`
+/// change counts. The changed lines are the decision, so they come
+/// first and take the rows; file headers never spend one.
+fn ask_detail_picked(detail: &str) -> (Vec<&str>, usize, usize) {
+    let is_change = |l: &str| {
+        (l.starts_with('+') && !l.starts_with("+++"))
+            || (l.starts_with('-') && !l.starts_with("---"))
+    };
+    let mut picked: Vec<&str> = detail.lines().filter(|l| is_change(l)).collect();
+    if picked.is_empty() {
+        picked = detail
+            .lines()
+            .filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ "))
+            .collect();
+    }
+    let adds = picked.iter().filter(|l| l.starts_with('+')).count();
+    let dels = picked.iter().filter(|l| l.starts_with('-')).count();
+    (picked, adds, dels)
+}
+
+/// Whether the `path +N -M` summary may lead the detail: only a real
+/// change (a bash description or other prose gets no empty `  +0 -0`
+/// row), and only when the budget can still show a change after it.
+fn ask_detail_leads(detail: &str) -> bool {
+    let (picked, adds, dels) = ask_detail_picked(detail);
+    let path = detail
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("+++ b/")
+                .or_else(|| l.strip_prefix("--- a/"))
+        })
+        .unwrap_or("");
+    !picked.is_empty() && !(path.is_empty() && adds == 0 && dels == 0)
+}
+
+/// The whole detail as flat rows, `width` cols wide — the list the
+/// ask's detail window pages over. Rows are pre-truncated to the dialog
+/// width, so one source line is one rendered row and every budget is
+/// exact.
+fn ask_detail_lines(
+    detail: &str,
+    summary: bool,
+    width: usize,
+) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::style::Style;
     use ratatui::text::Span;
-    if max == 0 {
-        return Vec::new();
-    }
     let faint = Style::new().fg(crate::palette::FAINT);
     let style_of = |l: &str| -> Style {
         if l.starts_with("@@") {
@@ -2522,52 +2729,48 @@ fn ask_detail_rows(detail: &str, max: usize, width: usize) -> Vec<ratatui::text:
             Style::new()
         }
     };
-    let is_change = |l: &str| {
-        (l.starts_with('+') && !l.starts_with("+++"))
-            || (l.starts_with('-') && !l.starts_with("---"))
-    };
-    let mut picked: Vec<&str> = detail.lines().filter(|l| is_change(l)).collect();
-    if picked.is_empty() {
-        // a create, a delete, or opaque content: show the detail without
-        // the file headers that would otherwise eat the whole budget
-        picked = detail
-            .lines()
-            .filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ "))
-            .collect();
-    }
-    let adds = picked.iter().filter(|l| l.starts_with('+')).count();
-    let dels = picked.iter().filter(|l| l.starts_with('-')).count();
-    // rows are pre-truncated to the dialog width, so one source line is
-    // one rendered row and the budget is exact
+    let (picked, adds, dels) = ask_detail_picked(detail);
     let mut rows: Vec<ratatui::text::Line<'static>> = Vec::new();
-    let mut budget = max;
-    let path = detail
-        .lines()
-        .find_map(|l| {
-            l.strip_prefix("+++ b/")
-                .or_else(|| l.strip_prefix("--- a/"))
-        })
-        .unwrap_or("");
-    // the `path +N -M` summary leads only a real change: a bash
-    // description or other prose gets no empty `  +0 -0` row
-    if budget >= 3 && !picked.is_empty() && !(path.is_empty() && adds == 0 && dels == 0) {
-        // a summary leads only when a change can still follow it
+    if summary && ask_detail_leads(detail) {
+        let path = detail
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("+++ b/")
+                    .or_else(|| l.strip_prefix("--- a/"))
+            })
+            .unwrap_or("");
         rows.push(ratatui::text::Line::from(vec![Span::styled(
             trunc_cols(&format!("{path}  +{adds} -{dels}"), width),
             faint,
         )]));
-        budget -= 1;
     }
-    let room = budget.saturating_sub(usize::from(picked.len() > budget));
-    let more = picked.len().saturating_sub(room);
     rows.extend(
-        picked.into_iter().take(room).map(|l| {
+        picked.into_iter().map(|l| {
             ratatui::text::Line::from(vec![Span::styled(trunc_cols(l, width), style_of(l))])
         }),
     );
-    if more > 0 {
+    rows
+}
+
+/// Colorized rows for an ask's diff detail from its top, clipped to
+/// `max`: the whole thing when it fits, else the first rows with a dim
+/// `… +N more` trailer that is itself one of the budgeted rows — the
+/// ask never grows past its detail allowance.
+fn ask_detail_rows(detail: &str, max: usize, width: usize) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::style::Style;
+    use ratatui::text::Span;
+    if max == 0 {
+        return Vec::new();
+    }
+    let faint = Style::new().fg(crate::palette::FAINT);
+    let all = ask_detail_lines(detail, max >= 3, width);
+    let total = all.len();
+    // the trailer takes the window's last row
+    let room = max.saturating_sub(usize::from(total > max));
+    let mut rows: Vec<ratatui::text::Line<'static>> = all.into_iter().take(room).collect();
+    if total > room {
         rows.push(ratatui::text::Line::from(vec![Span::styled(
-            format!("… +{more} more"),
+            format!("… +{} more", total - room),
             faint,
         )]));
     }
@@ -4304,6 +4507,33 @@ pub struct PendingAsk {
     pub selected: usize,
     /// Optional rendered detail (e.g. a unified diff) above the options.
     pub detail: Option<String>,
+    /// Detail rows scrolled past the window (0 = the top of the diff).
+    pub offset: usize,
+    /// `d`: the full-diff pager — the detail takes the whole body and
+    /// the options step aside; `d` again (or Esc) returns.
+    pub expanded: bool,
+    /// Asks waiting behind this one, in arrival order. They are
+    /// answered one at a time, never auto-denied: a second `Event::Ask`
+    /// while one is open queues here instead of orphaning the first.
+    pub queued: usize,
+}
+
+impl PendingAsk {
+    /// The ask as a multi-question `Event::Ask` poses it: every
+    /// question becomes its own dialog under the shared ask id,
+    /// answered in order — `questions[1..]` is never dropped.
+    fn from_event(id: &AskId, question: &ka_protocol::AskQuestion) -> Self {
+        Self {
+            id: id.clone(),
+            question: question.text.clone(),
+            options: question.options.clone(),
+            selected: 0,
+            detail: question.detail.clone(),
+            offset: 0,
+            expanded: false,
+            queued: 0,
+        }
+    }
 }
 
 /// Agent summaries injected by the CLI for `/agents` (ka-term stays
@@ -5694,7 +5924,7 @@ fn pager_visible(view_rows: usize) -> usize {
 }
 
 /// Task id off a /tasks roster row: `t-<id>  …` → `Some(id)`, any
-/// other row shape (job-`, dap, placeholders) → None.
+/// other row shape (job-, dap, placeholders) → None.
 fn task_id_of_row(row: &str) -> Option<u64> {
     let row = row.trim();
     let digits = row.strip_prefix("t-")?;
@@ -5909,12 +6139,10 @@ impl ratatui::backend::Backend for ThemeBackend {
         if tint.is_none() && depth == crate::color_depth::Depth::TrueColor {
             return self.inner.draw(content);
         }
-        let fit = |color: ratatui::style::Color| {
-            depth.fit(
-                tint.as_ref()
-                    .and_then(|map| map.get(&color).copied())
-                    .unwrap_or(color),
-            )
+        let retint = |color: ratatui::style::Color| {
+            tint.as_ref()
+                .and_then(|map| map.get(&color).copied())
+                .unwrap_or(color)
         };
         self.scratch.clear();
         for (x, y, cell) in content {
@@ -5923,12 +6151,12 @@ impl ratatui::backend::Backend for ThemeBackend {
                 self.scratch.push((x, y, cell.clone()));
             } else {
                 let mut owned = cell.clone();
-                owned.set_style(ratatui::style::Style {
-                    fg: style.fg.map(fit),
-                    bg: style.bg.map(fit),
-                    underline_color: style.underline_color.map(fit),
+                owned.set_style(depth.fit_style(ratatui::style::Style {
+                    fg: style.fg.map(retint),
+                    bg: style.bg.map(retint),
+                    underline_color: style.underline_color.map(retint),
                     ..style
-                });
+                }));
                 self.scratch.push((x, y, owned));
             }
         }
@@ -5999,6 +6227,12 @@ pub static NOTIFY_POLICY: OnceLock<NotifyPolicy> = OnceLock::new();
 pub static FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Run the TUI over an engine handle. Blocks until exit.
+///
+/// `surface` is the `[tui]` + `[keybindings]` slice of the config chain
+/// the harness already resolved for the engine (every layer included:
+/// profile, `--config`, `KA_TUI__*`, `--ignore-user-config`) — see
+/// [`crate::theme::SurfaceConfig`]. The settings panel's config line
+/// names the user-layer file its `s` save writes ([`ka_config_path`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     mut commands: mpsc::Sender<Command>,
@@ -6013,33 +6247,29 @@ pub async fn run(
     fresh: bool,
     ephemeral: bool,
     session_cwd: std::path::PathBuf,
+    surface: crate::theme::SurfaceConfig,
     mut updates: mpsc::Receiver<UpdateNotice>,
 ) -> std::io::Result<Exit> {
     let _ = AGENTS.set(agents.clone());
     let _ = NOTIFY.set(notify);
     let _ = PLAN_CWD.set(session_cwd.clone());
-    // Surface-owned config ([tui] theme/title/status_line/notify_*,
-    // [keybindings]): the files main already validated, re-read here so
-    // the TUI applies its own layer without widening run()'s signature.
-    let surface = crate::theme::surface_config(&session_cwd).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("config: {e}"))
-    })?;
+    let tui = surface.tui();
     // Notification policy + focus reporting ([tui] notify_on,
     // notify_unfocused); the bell/notify command come in via `notify`.
-    let (on_turn, on_ask) = notify_events(surface.tui.notify_on.as_deref());
+    let (on_turn, on_ask) = notify_events(tui.notify_on.as_deref());
     let _ = NOTIFY_POLICY.set(NotifyPolicy {
         turn_finished: on_turn,
         ask: on_ask,
-        unfocused_only: surface.tui.notify_unfocused.unwrap_or(false),
+        unfocused_only: tui.notify_unfocused.unwrap_or(false),
     });
     // The keyboard: resolve [keybindings] (hard error naming the
     // offenders when chords collide or ids don't exist), then the
     // startup theme ([tui] theme; a broken or missing theme file
     // degrades to Essence Dark with a note the app loop prints).
-    let bindings = crate::keys::Bindings::resolve(surface.keybindings.as_ref())
+    let bindings = crate::keys::Bindings::resolve(surface.keybindings())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let mut startup_notes: Vec<String> = Vec::new();
-    if let Some(name) = &surface.tui.theme {
+    if let Some(name) = &tui.theme {
         match crate::theme::load(
             name,
             &session_cwd,
@@ -6054,12 +6284,12 @@ pub async fn run(
     }
     let _ = crate::keys::ACTIVE.set(bindings);
     // The terminal title ([tui] title, default true).
-    let title_enabled = surface.tui.title.unwrap_or(true);
+    let title_enabled = tui.title.unwrap_or(true);
     // OSC 7577 terminal session-resume ([tui] osc_resume, default true).
-    let osc_resume_enabled = surface.tui.osc_resume.unwrap_or(true);
-    let status_order = surface.tui.status_line.clone();
-    let auto_diff_dock = surface.tui.diff_dock.unwrap_or(false);
-    let diff_budget_lines = surface.tui.diff_budget_lines;
+    let osc_resume_enabled = tui.osc_resume.unwrap_or(true);
+    let status_order = tui.status_line.clone();
+    let auto_diff_dock = tui.diff_dock.unwrap_or(false);
+    let diff_budget_lines = tui.diff_budget_lines;
     // Register raw mode in THIS crate's crossterm before ratatui flips
     // it through its own (0.28) copy: crossterm's parser decides whether
     // `\n` means Enter or Ctrl+J by reading its own per-crate raw-mode
@@ -6140,6 +6370,7 @@ pub async fn run(
         auto_diff_dock,
         diff_budget_lines,
         session_cwd.clone(),
+        surface,
     )
     .await;
     let _ = crossterm::execute!(
@@ -6230,6 +6461,9 @@ async fn app(
     auto_diff_dock: bool,
     diff_budget_lines: Option<usize>,
     session_cwd: std::path::PathBuf,
+    // the resolved config chain: the read-only panels (/hooks,
+    // /permissions, /doctor) print the same layers the engine loaded
+    surface: crate::theme::SurfaceConfig,
 ) -> std::io::Result<(Exit, Option<String>, Option<String>)> {
     use crossterm::event::{Event as TermEvent, KeyCode, KeyModifiers};
     let _ = agents.clone();
@@ -6301,10 +6535,12 @@ async fn app(
     let mut live_cache: Option<LiveMdCache> = None;
     let mut turn_ended = false;
     let mut pending: Option<PendingAsk> = None;
+    // asks that arrived while another is on screen, oldest first: the
+    // lane is FIFO — each is answered in turn, none auto-denied
+    let mut ask_queue: Vec<PendingAsk> = Vec::new();
     // user-queued prompts (`+` or alt+q while busy), held locally and auto-sent
     // FIFO, one per turn settle (see the TurnFinished arm below)
     let mut queue: Vec<String> = Vec::new();
-    let mut orphaned: Vec<(String, usize)> = Vec::new();
     let mut turn_usage: Option<(u64, u64, u64)> = None; // (input+cache_read, total_in_seen, output)
     let mut plan_started: Option<std::time::SystemTime> = None;
     let mut current_assistant = String::new();
@@ -6694,49 +6930,27 @@ async fn app(
                     }
                     // any other keypress breaks a quit arm
                     quit_armed = None;
-                    // Ask dialog captures input first
+                    // Ask dialog captures input first — the whole ask lane
+                    // moves here: answering advances to the next waiting ask
                     if let Some(ask) = pending.as_mut() {
                         let key = modal_key(key);
-                        match key.code {
-                            KeyCode::Up | KeyCode::Left => {
-                                ask.selected = ask.selected.saturating_sub(1);
-                            }
-                            KeyCode::Down | KeyCode::Right => {
-                                if ask.selected + 1 < ask.options.len() {
-                                    ask.selected += 1;
-                                }
-                            }
-                            KeyCode::Enter | KeyCode::Char(' ') => {
-                                let (id, choice) = (ask.id.clone(), ask.selected);
-                                let label =
-                                    ask.options.get(choice).cloned().unwrap_or_default();
-                                pending = None;
-                                transcript
-                                    .push_separated(Line::Info(format!("· {label}")));
-                                let _ = commands.send(Command::Answer { question: id, choice }).await;
-                            }
-                            KeyCode::Esc => {
-                                let id = ask.id.clone();
-                                let deny = ask.options.len().saturating_sub(1);
-                                let label = ask.options.get(deny).cloned().unwrap_or_default();
-                                pending = None;
-                                transcript.push_separated(Line::Info(format!("· {label}")));
-                                let _ = commands.send(Command::Answer { question: id, choice: deny }).await;
-                            }
-                            // direct pick: 1..9 answers that option at once
-                            KeyCode::Char(c) if c.is_ascii_digit() && c != '0' => {
-                                let idx = (c as u8 - b'1') as usize;
-                                if idx < ask.options.len() {
-                                    let id = ask.id.clone();
-                                    let label = ask.options[idx].clone();
-                                    pending = None;
-                                    transcript
-                                        .push_separated(Line::Info(format!("· {label}")));
-                                    let _ =
-                                        commands.send(Command::Answer { question: id, choice: idx }).await;
-                                }
-                            }
-                            _ => {}
+                        // the same window the renderer gives the detail:
+                        // the transcript pane's rows less the WARN frame
+                        let (term_w, term_h) =
+                            terminal.size().map(|s| (s.width, s.height)).unwrap_or((80, 24));
+                        let max_rows = ask_body_rows(
+                            view_rows,
+                            pinned_todos_h(busy, &sidebar.todos, FrameMode::of(term_w, term_h)),
+                        );
+                        let (_, budget, total) =
+                            ask_geometry(ask, ask_width(tx_width.get()), max_rows);
+                        if let Some(choice) = ask_key(ask, key.code, budget, total) {
+                            let id = ask.id.clone();
+                            let label = ask.options.get(choice).cloned().unwrap_or_default();
+                            next_ask(&mut pending, &mut ask_queue);
+                            transcript.push_separated(Line::Info(format!("· {label}")));
+                            let _ =
+                                commands.send(Command::Answer { question: id, choice }).await;
                         }
                         continue;
                     }
@@ -8415,14 +8629,17 @@ async fn app(
                             transcript.set_thoughts_open(!transcript.thoughts_open);
                             continue;
                         }
-                        (KeyCode::Char('['), KeyModifiers::ALT)
-                            if sidebar.diff_dock.zone.get().is_some() =>
+                        // the diff dock chords (diff.scroll_* / diff.focus —
+                        // remappable in [keybindings]) only act while the
+                        // pane is on screen
+                        _ if bindings.matches(&key, "diff.scroll_up")
+                            && sidebar.diff_dock.zone.get().is_some() =>
                         {
                             sidebar.diff_dock.scroll_up(4);
                             continue;
                         }
-                        (KeyCode::Char(']'), KeyModifiers::ALT)
-                            if sidebar.diff_dock.zone.get().is_some() =>
+                        _ if bindings.matches(&key, "diff.scroll_down")
+                            && sidebar.diff_dock.zone.get().is_some() =>
                         {
                             if let Some(dock_rect) = sidebar.diff_dock.zone.get() {
                                 let body_h = dock_rect.height.saturating_sub(2) as usize;
@@ -8431,8 +8648,8 @@ async fn app(
                             }
                             continue;
                         }
-                        (KeyCode::Char('\\'), KeyModifiers::ALT)
-                            if sidebar.diff_dock.zone.get().is_some() =>
+                        _ if bindings.matches(&key, "diff.focus")
+                            && sidebar.diff_dock.zone.get().is_some() =>
                         {
                             sidebar.diff_dock.focused = !sidebar.diff_dock.focused;
                             pop_toast(
@@ -8616,9 +8833,10 @@ async fn app(
                             .await;
                         }
                         _ if bindings.matches(&key, "composer.newline") => {
-                            // ⇧⏎ / ctrl+j by default ([keybindings]
-                            // composer.newline) — sits ahead of the send
-                            // arm, which tolerates the extra SHIFT flag
+                            // ⇧⏎ / ctrl+j / alt+enter by default
+                            // ([keybindings] composer.newline) — the send
+                            // arm below matches its Enter exactly, so a
+                            // modified Enter is never mistaken for ⏎
                             input.newline()
                         }
                         // composer.send (⏎ by default): mid-turn the same
@@ -9031,10 +9249,11 @@ async fn app(
                                                     "diff dock on — terminal is {term_w} cols; pane appears at >= {DIFF_DOCK_MIN_COLS} cols"
                                                 )));
                                             } else {
-                                                transcript.push_separated(Line::Info(
-                                                    "diff dock on — Alt+[/] or wheel over right pane to scroll, Alt+\\ to focus"
-                                                        .into(),
-                                                ));
+                                                let (scroll, focus) =
+                                                    diff_dock_keys(&bindings);
+                                                transcript.push_separated(Line::Info(format!(
+                                                    "diff dock on — {scroll} or wheel over right pane to scroll, {focus} to focus"
+                                                )));
                                             }
                                         } else {
                                             transcript.push_separated(Line::Info(
@@ -9351,31 +9570,18 @@ async fn app(
                                                         }
                                                     }
                                                 }
-                                                // TUI-18: the read-only panels read
-                                                // the layered config the surface
-                                                // sees; a broken file warns instead
-                                                // of silently rendering defaults
+                                                // TUI-18: the read-only panels print
+                                                // the config chain the engine loaded
+                                                // for this session — every layer,
+                                                // profile, --config and env included
                                                 ModalKind::Hooks
                                                 | ModalKind::Permissions
                                                 | ModalKind::Doctor => {
-                                                    let cfg =
-                                                        match crate::theme::surface_config(
-                                                            &session_cwd,
-                                                        ) {
-                                                            Ok(cfg) => cfg,
-                                                            Err(e) => {
-                                                                transcript.push_separated(
-                                                                    Line::Warn(format!(
-                                                                        "config: {e}"
-                                                                    )),
-                                                                );
-                                                                continue;
-                                                            }
-                                                        };
+                                                    let cfg = &surface.config;
                                                     modal = Some(match kind {
                                                         ModalKind::Hooks => Modal::Hooks {
                                                             rows: crate::panels::hooks_rows(
-                                                                &cfg,
+                                                                cfg,
                                                                 &session_cwd,
                                                             ),
                                                             scroll: None,
@@ -9383,7 +9589,7 @@ async fn app(
                                                         ModalKind::Permissions => {
                                                             Modal::Permissions {
                                                                 rows: crate::panels::permissions_rows(
-                                                                    &cfg,
+                                                                    cfg,
                                                                     sidebar.sandbox.as_deref(),
                                                                     &meters.mode,
                                                                 ),
@@ -9413,7 +9619,7 @@ async fn app(
                                                                             .mcp,
                                                                     };
                                                                 crate::panels::doctor_rows(
-                                                                    &cfg,
+                                                                    cfg,
                                                                     &facts,
                                                                 )
                                                             },
@@ -10891,7 +11097,7 @@ async fn app(
                             &mut busy_since,
                             &mut meters,
                             &mut pending,
-                            &mut orphaned,
+                            &mut ask_queue,
                             &mut turn_usage,
                             &mut current_assistant,
                             &mut current_thought,
@@ -10906,17 +11112,6 @@ async fn app(
                         {
                             // Ctrl+O and click-to-expand target this call
                             last_tool_ref = transcript.last_tool_ref();
-                        }
-                        // a superseded ask would wedge the engine's
-                        // pose_ask forever — auto-deny it (deny-last,
-                        // the Esc rule)
-                        for (id, deny) in orphaned.drain(..) {
-                            let _ = commands
-                                .send(Command::Answer {
-                                    question: AskId(id),
-                                    choice: deny,
-                                })
-                                .await;
                         }
                         // Idle is settle-complete: a roster that never
                         // came must not leave the modal armed forever
@@ -10963,9 +11158,10 @@ async fn app(
                             // submit arm), the first plain-text item
                             // becomes the next turn. Non-turn Idles
                             // (SetMode, …) are separate events and never
-                            // reach this arm; an unanswered ask holds the
-                            // queue until answered.
-                            if pending.is_none() {
+                            // reach this arm; an unanswered ask — or one
+                            // waiting behind it — holds the queue until
+                            // the lane is clear.
+                            if pending.is_none() && ask_queue.is_empty() {
                                 // an open /queue modal now shows a stale
                                 // snapshot — close it with the drain
                                 if matches!(modal, Some(Modal::Queue { .. })) {
@@ -11052,6 +11248,7 @@ async fn app(
                         if matches!(evt, Event::TurnFinished { .. })
                             && !busy
                             && pending.is_none()
+                            && ask_queue.is_empty()
                         {
                             let _ = commands.send(Command::ReviewOpen).await;
                         }
@@ -11349,7 +11546,7 @@ fn apply_event(
     busy_since: &mut Option<Instant>,
     meters: &mut Meters,
     pending: &mut Option<PendingAsk>,
-    orphaned: &mut Vec<(String, usize)>,
+    ask_queue: &mut Vec<PendingAsk>,
     turn_usage: &mut Option<(u64, u64, u64)>,
     current_assistant: &mut String,
     current_thought: &mut String,
@@ -11483,24 +11680,21 @@ fn apply_event(
             }
         }
         Event::Ask { id, questions } => {
-            if let Some(q) = questions.first() {
-                // a second ask supersedes the open one: report the
-                // orphan for auto-deny (deny-last, the Esc rule) or
-                // its pose_ask wedges the engine forever. The engine's
-                // ask construction always carries options, so deny-last
-                // is always a real option; an empty list (a protocol
-                // violation) degrades to option 0 — answering beats
-                // wedging pose_ask forever.
-                if let Some(old) = pending.as_ref() {
-                    orphaned.push((old.id.0.clone(), old.options.len().saturating_sub(1)));
+            // The ask lane is FIFO. Every question of the event becomes
+            // its own dialog (so `questions[1..]` is answered too, under
+            // the shared id), the first takes the screen when it is
+            // free, and the rest wait behind whatever is open. Nothing
+            // is auto-denied any more: the first of two concurrent asks
+            // used to be orphaned for a deny the user never chose.
+            for q in questions {
+                if pending.is_none() {
+                    *pending = Some(PendingAsk::from_event(id, q));
+                } else {
+                    ask_queue.push(PendingAsk::from_event(id, q));
                 }
-                *pending = Some(PendingAsk {
-                    id: id.clone(),
-                    question: q.text.clone(),
-                    options: q.options.clone(),
-                    detail: q.detail.clone(),
-                    selected: 0,
-                });
+            }
+            if let Some(open) = pending.as_mut() {
+                open.queued = ask_queue.len();
             }
             fire_notifications("permission_ask", "ask");
         }
@@ -12332,48 +12526,118 @@ async fn clip_probe(
     }
 }
 
-/// Save the Windows clipboard image to %TEMP%\ka-clip.png via
-/// PowerShell and read it back across the /mnt/c boundary.
-async fn clip_via_powershell(deadline: tokio::time::Instant) -> Result<Vec<u8>, ()> {
-    const SCRIPT: &str = "$ErrorActionPreference='stop'; \
+/// The image probes whose bytes ARE the image, in order: Wayland and
+/// X11 PNG selections, then macOS through `pngpaste` (Homebrew), which
+/// writes the clipboard picture to stdout.
+const CLIP_IMAGE_PROBES: &[(&str, &[&str])] = &[
+    ("wl-paste", &["--type", "image/png"]),
+    (
+        "xclip",
+        &["-selection", "clipboard", "-t", "image/png", "-o"],
+    ),
+    ("pngpaste", &["-"]),
+];
+
+/// Formats the Wayland and X11 owners may hold besides PNG: a copied
+/// photo is often jpeg, a web asset webp. Each is sniffed again from
+/// its magic bytes before it becomes an attachment.
+const CLIP_IMAGE_FALLBACK_TYPES: &[&str] = &["image/jpeg", "image/webp"];
+
+/// Every Wayland/X11 image probe: the PNG ones above, then the same
+/// tools' other formats.
+fn clip_image_type_probes() -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut out: Vec<(&'static str, Vec<&'static str>)> = CLIP_IMAGE_PROBES
+        .iter()
+        .map(|(program, args)| (*program, args.to_vec()))
+        .collect();
+    for media in CLIP_IMAGE_FALLBACK_TYPES {
+        out.push(("wl-paste", vec!["--type", media]));
+        out.push(("xclip", vec!["-selection", "clipboard", "-t", media, "-o"]));
+    }
+    out
+}
+
+/// The PowerShell that saves the Windows clipboard image to
+/// `%TEMP%\ka-clip.png` and prints that path.
+const POWERSHELL_IMAGE_SCRIPT: &str = "$ErrorActionPreference='stop'; \
 Add-Type -AssemblyName System.Windows.Forms; \
 $i=[System.Windows.Forms.Clipboard]::GetImage(); \
 if ($i) { $p=Join-Path $env:TEMP 'ka-clip.png'; \
 $i.Save($p,[System.Drawing.Imaging.ImageFormat]::Png); Write-Output $p }";
-    let out = clip_probe(
-        "powershell.exe",
-        &["-NoProfile", "-Command", SCRIPT],
-        deadline,
-    )
-    .await?;
+const POWERSHELL_IMAGE_ARGS: &[&str] = &["-NoProfile", "-Command", POWERSHELL_IMAGE_SCRIPT];
+
+/// The AppleScript that writes the macOS clipboard picture to the
+/// user's temporary folder as PNG and prints the POSIX path — no
+/// third-party tool needed (the `pngpaste` probe above is faster
+/// where it is installed).
+const OSASCRIPT_IMAGE_SCRIPT: &str = "set p to (POSIX path of (path to temporary items folder)) & \"ka-clip.png\"\n\
+try\n\
+set f to open for access POSIX file p with write permission\n\
+set eof f to 0\n\
+write (the clipboard as «class PNGf») to f\n\
+close access f\n\
+return p\n\
+on error\n\
+try\n\
+close access POSIX file p\n\
+end try\n\
+return \"\"\n\
+end try";
+const OSASCRIPT_IMAGE_ARGS: &[&str] = &["-e", OSASCRIPT_IMAGE_SCRIPT];
+
+/// Read back an image file a file-writing probe printed: the first
+/// stdout line is the path. A `windows_path` (PowerShell's) is read
+/// across the `/mnt/<drive>` mount under WSL and as it is on native
+/// Windows; an AppleScript POSIX path is read as it is.
+async fn clip_via_file(
+    program: &str,
+    args: &[&str],
+    windows_path: bool,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, ()> {
+    let out = clip_probe(program, args, deadline).await?;
     // the printed path is ASCII; lossy decoding never panics
     let line = String::from_utf8_lossy(&out);
-    let win_path = line.lines().next().ok_or(())?.trim();
-    let path = win_to_wsl(win_path).ok_or(())?;
+    read_clip_file(line.lines().next().ok_or(())?.trim(), windows_path)
+}
+
+fn read_clip_file(printed: &str, windows_path: bool) -> Result<Vec<u8>, ()> {
+    if printed.is_empty() {
+        return Err(());
+    }
+    let path = if windows_path && !cfg!(windows) {
+        win_to_wsl(printed).ok_or(())?
+    } else {
+        std::path::PathBuf::from(printed)
+    };
     std::fs::read(path).map_err(|_| ())
 }
 
-/// Read image bytes off the clipboard: wl-paste → xclip → WSL2
-/// PowerShell bridge, all under one 4 s overall budget.
+/// Read image bytes off the clipboard: Wayland → X11 (PNG, then jpeg
+/// and webp) → macOS (`pngpaste`, else AppleScript) → Windows
+/// (PowerShell: natively on Windows, or across the WSL bridge), all
+/// under one 4 s overall budget.
 async fn clip_image_bytes() -> Result<Vec<u8>, String> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
-    for (program, args) in [
-        ("wl-paste", vec!["--type", "image/png"]),
-        (
-            "xclip",
-            vec!["-selection", "clipboard", "-t", "image/png", "-o"],
-        ),
-    ] {
+    for (program, args) in clip_image_type_probes() {
         if let Ok(bytes) = clip_probe(program, &args, deadline).await {
             return Ok(bytes);
         }
     }
-    if is_wsl() {
-        if let Ok(bytes) = clip_via_powershell(deadline).await {
+    if let Ok(bytes) = clip_via_file("osascript", OSASCRIPT_IMAGE_ARGS, false, deadline).await {
+        return Ok(bytes);
+    }
+    if cfg!(windows) || is_wsl() {
+        if let Ok(bytes) =
+            clip_via_file("powershell.exe", POWERSHELL_IMAGE_ARGS, true, deadline).await
+        {
             return Ok(bytes);
         }
     }
-    Err("no image on clipboard (tried wl-paste, xclip, powershell)".to_string())
+    Err(
+        "no image on clipboard (tried wl-paste, xclip, pngpaste, osascript, powershell)"
+            .to_string(),
+    )
 }
 
 /// Session cache for the custom-command scan (see
@@ -12769,59 +13033,93 @@ pub struct PathPopup {
     pub mentions: bool,
 }
 
-/// Directories the @-mention walk never descends into (plus every
-/// dotfile directory).
+/// Directories the @-mention walk never descends into: dependency and
+/// build trees a `.gitignore` usually names too, kept off the list even
+/// where it does not. Dotfiles and dotfile directories stay off as well
+/// (`hidden(true)` on the walker).
 const WALK_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".venv", "dist"];
 
 /// Entry cap for the @-mention walk.
 const WALK_CAP: usize = 500;
 
-/// Recursive walk of `root` collecting `(relative_path, is_dir)` for
-/// every non-dotfile, skipping [`WALK_SKIP_DIRS`] and dotfile
-/// directories. Sorted for determinism; capped at `cap` entries.
+/// Walk of `root` collecting `(relative_path, is_dir)` for every
+/// non-dotfile entry: `.gitignore`, `.ignore` and `.kaignore` rule
+/// ignored paths out (the parents' ignore files included) and
+/// [`WALK_SKIP_DIRS`] never descends. Sorted for determinism and capped
+/// at `cap` entries chosen BREADTH-FIRST: one directory level at a
+/// time, and within a level round-robin over its directories — the
+/// first child of every sibling before the second of any. A depth-first
+/// listing stopped at the cap wherever its first big directory ended,
+/// so `assets/` starved `src/` of every row.
 pub fn walk_files(root: &std::path::Path, cap: usize) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::with_capacity(cap.min(WALK_CAP));
-    walk_into(root, "", cap, &mut out);
+    if cap == 0 {
+        return out;
+    }
+    // the children lists of the directories at the level being listed
+    let mut level: Vec<Vec<(String, bool)>> = vec![walk_children(root, root)];
+    while !level.is_empty() {
+        let mut below: Vec<std::path::PathBuf> = Vec::new();
+        for i in 0.. {
+            let mut any = false;
+            for children in &level {
+                let Some((rel, is_dir)) = children.get(i) else {
+                    continue;
+                };
+                any = true;
+                out.push((rel.clone(), *is_dir));
+                if out.len() >= cap {
+                    out.sort();
+                    return out;
+                }
+                if *is_dir {
+                    below.push(root.join(rel));
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+        level = below.iter().map(|dir| walk_children(root, dir)).collect();
+    }
     out.sort();
-    out.truncate(cap);
     out
 }
 
-fn walk_into(dir: &std::path::Path, prefix: &str, cap: usize, out: &mut Vec<(String, bool)>) {
-    if out.len() >= cap {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut children: Vec<(String, bool)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        if is_dir && WALK_SKIP_DIRS.contains(&name.as_str()) {
-            continue;
-        }
-        children.push((name, is_dir));
-    }
-    // Sort per directory so DFS visits in deterministic lexicographic order
-    // and can stop as soon as `cap` entries are collected instead of walking
-    // tens of thousands of files in large repositories.
-    children.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, is_dir) in children {
-        if out.len() >= cap {
-            break;
-        }
-        let rel = format!("{prefix}{name}");
-        if is_dir {
-            out.push((rel.clone(), true));
-            walk_into(&dir.join(&name), &format!("{rel}/"), cap, out);
-        } else {
-            out.push((rel, false));
-        }
-    }
+/// The direct children of `dir` the @-mention may list, as
+/// `(relative_path, is_dir)` against `root`, sorted. One `ignore`
+/// walker per directory is what breadth-first costs; it applies the
+/// same ignore rules `git status` does — `.gitignore` (repo, parents
+/// and global), `.git/info/exclude`, `.ignore`, plus ka's own
+/// `.kaignore` — so a root secret such as a signed release key is never
+/// offered for a mention. Unreadable entries are skipped, never fatal.
+fn walk_children(root: &std::path::Path, dir: &std::path::Path) -> Vec<(String, bool)> {
+    let mut builder = ignore::WalkBuilder::new(dir);
+    builder
+        .hidden(true)
+        .parents(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .ignore(true)
+        .add_custom_ignore_filename(".kaignore")
+        .max_depth(Some(1))
+        .filter_entry(|e| !WALK_SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()));
+    let mut out: Vec<(String, bool)> = builder
+        .build()
+        .flatten()
+        .filter_map(|entry| {
+            // depth 0 is `dir` itself
+            if entry.depth() == 0 {
+                return None;
+            }
+            let rel = entry.path().strip_prefix(root).ok()?;
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            Some((rel, entry.file_type().is_some_and(|t| t.is_dir())))
+        })
+        .collect();
+    out.sort();
+    out
 }
 
 /// The @-mention query carried by a completion token: Some(text after
@@ -12938,11 +13236,10 @@ fn path_root(dir_part: &str) -> Option<std::path::PathBuf> {
         return Some(std::path::PathBuf::from(dir_part));
     }
     if dir_part == "~" {
-        return std::env::var("HOME").ok().map(std::path::PathBuf::from);
+        return crate::home_dir();
     }
     if let Some(rest) = dir_part.strip_prefix("~/") {
-        let home = std::env::var("HOME").ok()?;
-        return Some(std::path::PathBuf::from(home).join(rest));
+        return Some(crate::home_dir()?.join(rest));
     }
     let cwd = std::env::current_dir().ok()?;
     Some(if dir_part.is_empty() {
@@ -13105,14 +13402,12 @@ fn mention_popup_for(input: &InputBuffer, entries: &[(String, bool)]) -> Option<
 /// How long the @-mention walk for the ghost text stays cached.
 const MENTION_TTL: Duration = Duration::from_secs(5);
 
-/// The user config path shown in the settings panel (mirrors
-/// ka-engine's `config::user_config_path`).
+/// The user config path shown in the settings panel: the file its `s`
+/// save writes — ka-engine's `config::user_config_write_path`, so under
+/// `--ephemeral` / `--ignore-user-config` the panel names the throwaway
+/// file, not the real layer it never touches.
 fn ka_config_path() -> String {
-    std::env::var("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|_| std::env::var("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("ka/ka.toml")
+    ka_engine::config::user_config_write_path()
         .display()
         .to_string()
 }
@@ -15106,13 +15401,6 @@ fn hint_spans(pairs: &[(&str, &str)], max: usize) -> Vec<ratatui::text::Span<'st
     out
 }
 
-/// Hints on the permission ask's bottom border.
-const ASK_HINTS: &[(&str, &str)] = &[
-    ("↑↓", "select"),
-    ("1-9", "pick"),
-    ("⏎", "confirm"),
-    ("esc", "deny"),
-];
 /// Hints on the slash popup's bottom border.
 const POPUP_HINTS: &[(&str, &str)] = &[
     ("↑↓", "select"),
@@ -15385,28 +15673,56 @@ fn paint_hints(
     put_line(buf, right.saturating_sub(line.width() as u16), y, &line);
 }
 
+/// A chord as the bottom strip spells it: the EFFECTIVE binding
+/// (`[keybindings]` applied), with a lone `ctrl+<key>` in the caret
+/// notation the strip has always worn (`ctrl+t` → `^t`). A strip that
+/// printed the hardcoded default advertised a key the user had remapped.
+fn strip_key(bindings: &crate::keys::Bindings, action: &str) -> String {
+    let shown = bindings.display(action);
+    match shown.strip_prefix("ctrl+") {
+        Some(key) if !key.contains('+') => format!("^{key}"),
+        _ => shown,
+    }
+}
+
+/// The diff dock's chords under the live keyboard: `(scroll up / scroll
+/// down, focus)` as typed — the `/diff dock on` note and the dock's
+/// own hints name what actually works.
+fn diff_dock_keys(bindings: &crate::keys::Bindings) -> (String, String) {
+    (
+        format!(
+            "{} / {}",
+            bindings.display("diff.scroll_up"),
+            bindings.display("diff.scroll_down")
+        ),
+        bindings.display("diff.focus"),
+    )
+}
+
 /// The composer's bottom-border buttons in drawn order:
 /// `(button, icon, label, key)`. Icons are themeable ([symbols] table),
-/// so this is a function, not a const.
-fn strip_buttons() -> [(StripButton, String, &'static str, &'static str); 3] {
+/// so this is a function, not a const — and so is the key, which
+/// follows `[keybindings]`.
+fn strip_buttons() -> [(StripButton, String, &'static str, String); 3] {
+    let bindings = crate::keys::active();
     [
         (
             StripButton::Todos,
             crate::icons::strip_todos(),
             "todos",
-            "alt+o",
+            strip_key(bindings, "popups.todos"),
         ),
         (
             StripButton::Skills,
             crate::icons::strip_skills(),
             "skills",
-            "^t",
+            strip_key(bindings, "popups.skills"),
         ),
         (
             StripButton::Info,
             crate::icons::strip_info(),
             "info",
-            "alt+i",
+            strip_key(bindings, "popups.info"),
         ),
     ]
 }
@@ -18476,8 +18792,18 @@ fn render(
         let height = (body.len() as u16 + 4).min(modal_area.height);
         let rect = centered(width, height, modal_area);
         frame.render_widget(ratatui::widgets::Clear, rect);
+        // asks waiting behind this one say so: a stacked ask is never a
+        // surprise when the current one is answered
+        let (_, budget, total) = ask_geometry(
+            ask,
+            width.saturating_sub(4) as usize,
+            modal_area.height.saturating_sub(4) as usize,
+        );
         let title = TuiLine::styled(
-            format!(" {} permission ", crate::icons::brand()),
+            match ask.queued {
+                0 => format!(" {} permission ", crate::icons::brand()),
+                n => format!(" {} permission · {n} queued ", crate::icons::brand()),
+            },
             Style::new()
                 .fg(crate::palette::WARN)
                 .add_modifier(Modifier::BOLD),
@@ -18496,7 +18822,7 @@ fn render(
                 rect.x + 2,
                 rect.right().saturating_sub(2),
                 rect.bottom() - 1,
-                ASK_HINTS,
+                ask_hints(ask, total > budget),
             );
         }
     }
@@ -19032,9 +19358,21 @@ pub(crate) fn help_modal_rows(width: usize) -> Vec<ratatui::text::Line<'static>>
     ) {
         let col = pairs.iter().map(|(k, _)| k.width()).max().unwrap_or(0) + 2;
         // the description wraps under its own column: a narrow terminal
-        // must not cut it mid-word
-        let desc_w = width.saturating_sub(col).max(8);
+        // must not cut it mid-word. A key column that leaves the
+        // description fewer than 8 cols (a multi-chord action on a
+        // phone) would run every row past the box — and the `… ↓`
+        // marker with it — so the group stacks instead: each key on its
+        // own row, its description beneath.
+        let stacked = width.saturating_sub(col) < 8;
+        let desc_w = width.saturating_sub(col);
         for (k, v) in pairs {
+            if stacked {
+                text.push(TuiLine::styled(k.to_string(), key_style));
+                for part in wrap_rows(v, width) {
+                    text.push(TuiLine::styled(part.text, crate::palette::META_STYLE));
+                }
+                continue;
+            }
             for (i, part) in wrap_rows(v, desc_w).iter().enumerate() {
                 let lead = if i == 0 {
                     Span::styled(format!("{k}{}", " ".repeat(col - k.width())), key_style)
@@ -19069,6 +19407,9 @@ pub(crate) fn help_modal_rows(width: usize) -> Vec<ratatui::text::Line<'static>>
         ("popups.info", "session info popup"),
         ("git.panel", "git staging & commit panel (/git)"),
         ("composer.external_editor", "edit the draft in $EDITOR"),
+        ("diff.scroll_up", "scroll the side-by-side diff dock up"),
+        ("diff.scroll_down", "scroll the side-by-side diff dock down"),
+        ("diff.focus", "focus/unfocus the side-by-side diff dock"),
     ]
     .into_iter()
     .map(|(id, desc)| (b.display(id), desc.to_string()))
@@ -19087,14 +19428,6 @@ pub(crate) fn help_modal_rows(width: usize) -> Vec<ratatui::text::Line<'static>>
         ("ctrl+r".into(), "incremental transcript search".into()),
         ("ctrl+o".into(), "expand/collapse the last tool call".into()),
         ("alt+t".into(), "fold/unfold thinking".into()),
-        (
-            "alt+[ / alt+]".into(),
-            "scroll side-by-side diff dock".into(),
-        ),
-        (
-            "alt+\\".into(),
-            "focus/unfocus side-by-side diff dock".into(),
-        ),
         (
             "ctrl+↑ / ctrl+↓".into(),
             "jump between your messages".into(),
@@ -19955,26 +20288,34 @@ async fn clipboard_text_probes() -> String {
     .await
 }
 
+/// The text clipboard probes in order, first hit wins: PowerShell
+/// (native Windows and WSL2 — the Windows clipboard lives behind it),
+/// macOS `pbpaste`, Wayland `wl-paste`, then X11 (`xclip`, else
+/// `xsel`).
+const CLIP_TEXT_PROBES: &[(&str, &[&str])] = &[
+    (
+        "powershell.exe",
+        &["-NoProfile", "-Command", "Get-Clipboard"],
+    ),
+    ("pbpaste", &[]),
+    ("wl-paste", &["--no-newline"]),
+    ("xclip", &["-selection", "clipboard", "-o"]),
+    ("xsel", &["-ob"]),
+];
+
 async fn clipboard_text_with<F, Fut>(run: F) -> String
 where
     F: Fn(&'static str, &'static [&'static str]) -> Fut,
     Fut: Future<Output = Option<String>>,
 {
-    // ONE outer budget around the whole chain: three sequential
-    // unresponsive owners must not freeze input for seconds on end.
-    // 2s: the first probe is powershell.exe, whose cold start alone
-    // can exceed 500ms on WSL2 — tighter budgets silently kill pastes
-    // that used to succeed.
+    // ONE outer budget around the whole chain: sequential unresponsive
+    // owners must not freeze input for seconds on end. 2s: the first
+    // probe is powershell.exe, whose cold start alone can exceed 500ms
+    // on WSL2 — tighter budgets silently kill pastes that used to
+    // succeed.
     const OVERALL: std::time::Duration = std::time::Duration::from_secs(2);
-    const WL_PASTE_ARGS: &[&str] = &["--no-newline"];
-    const XCLIP_ARGS: &[&str] = &["-selection", "clipboard", "-o"];
-    const POWERSHELL_ARGS: &[&str] = &["-NoProfile", "-Command", "Get-Clipboard"];
     let probes = async {
-        // WSL2 first: the Windows clipboard lives behind powershell.exe.
-        if let Some(text) = run("powershell.exe", POWERSHELL_ARGS).await {
-            return text;
-        }
-        for (program, args) in [("wl-paste", WL_PASTE_ARGS), ("xclip", XCLIP_ARGS)] {
+        for (program, args) in CLIP_TEXT_PROBES {
             if let Some(text) = run(program, args).await {
                 return text;
             }
@@ -21998,6 +22339,9 @@ mod tests {
             options: vec!["allow".into(), "deny".into()],
             selected: 0,
             detail: None,
+            offset: 0,
+            expanded: false,
+            queued: 0,
         };
         let (terminal, _, _) = draw_overlay(Some(&ask), None, None, None);
         let text: String = terminal
@@ -23031,6 +23375,59 @@ mod tests {
         ));
     }
 
+    /// The strip and the dock hints advertise the EFFECTIVE chords: a
+    /// `[keybindings]` remap is the key they print, never the default.
+    #[test]
+    fn strip_and_dock_hints_follow_the_effective_bindings() {
+        let defaults = crate::keys::Bindings::default();
+        assert_eq!(strip_key(&defaults, "popups.skills"), "^t");
+        assert_eq!(strip_key(&defaults, "popups.todos"), "alt+o");
+        assert_eq!(strip_key(&defaults, "popups.info"), "alt+i");
+        // the live keyboard is the default one in tests
+        let buttons = strip_buttons();
+        assert_eq!(buttons[0].3, "alt+o");
+        assert_eq!(buttons[1].3, "^t");
+        assert_eq!(buttons[2].3, "alt+i");
+        assert_eq!(
+            diff_dock_keys(&defaults),
+            ("alt+[ / alt+]".to_string(), "alt+\\".to_string())
+        );
+        let mut cfg: std::collections::BTreeMap<String, String> = Default::default();
+        cfg.insert("popups.skills".into(), "ctrl+shift+k".into());
+        cfg.insert("popups.todos".into(), "f4".into());
+        cfg.insert("diff.scroll_up".into(), "ctrl+[".into());
+        cfg.insert("diff.focus".into(), "f9".into());
+        let remapped = crate::keys::Bindings::resolve(Some(&cfg)).expect("the remap resolves");
+        // a compound chord is not caret-notated; a lone ctrl is
+        assert_eq!(strip_key(&remapped, "popups.skills"), "ctrl+shift+k");
+        assert_eq!(strip_key(&remapped, "popups.todos"), "f4");
+        assert_eq!(strip_key(&remapped, "diff.scroll_up"), "^[");
+        // the dock note spells its chords as typed (the strip alone
+        // wears the caret notation)
+        assert_eq!(
+            diff_dock_keys(&remapped),
+            ("ctrl+[ / alt+]".to_string(), "f9".to_string())
+        );
+        // /help teaches the dock chords as the remappable actions they are
+        let text: String = help_modal_rows(90)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for taught in [
+            "scroll the side-by-side diff dock up",
+            "scroll the side-by-side diff dock down",
+            "focus/unfocus the side-by-side diff dock",
+        ] {
+            assert!(text.contains(taught), "help lacks {taught}");
+        }
+    }
+
     #[test]
     fn usage_rows_render_session_totals_and_recent() {
         let meters = Meters {
@@ -23571,6 +23968,9 @@ mod tests {
             options: vec!["yes".into()],
             detail: None,
             selected: 0,
+            offset: 0,
+            expanded: false,
+            queued: 0,
         };
         let row = working_row(Some(&ask), Some(t0), now);
         let text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -23827,7 +24227,7 @@ mod tests {
         let (mut busy, mut busy_since) = (false, None);
         let mut meters = Meters::default();
         let mut pending = None;
-        let mut orphaned: Vec<(String, usize)> = Vec::new();
+        let mut ask_queue: Vec<PendingAsk> = Vec::new();
         let mut usage = None;
         let (mut a, mut t, mut tool) = (String::new(), String::new(), String::new());
         let mut live_tool: Option<LiveTool> = None;
@@ -23844,7 +24244,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -23887,7 +24287,7 @@ mod tests {
         let (mut busy, mut busy_since) = (false, None);
         let mut meters = Meters::default();
         let mut pending = None;
-        let mut orphaned: Vec<(String, usize)> = Vec::new();
+        let mut ask_queue: Vec<PendingAsk> = Vec::new();
         let mut usage = None;
         let (mut a, mut t, mut tool) = (String::new(), String::new(), String::new());
         let mut live_tool: Option<LiveTool> = None;
@@ -23907,7 +24307,7 @@ mod tests {
                 &mut busy_since,
                 &mut meters,
                 &mut pending,
-                &mut orphaned,
+                &mut ask_queue,
                 &mut usage,
                 &mut a,
                 &mut t,
@@ -23933,7 +24333,7 @@ mod tests {
             let (mut busy, mut busy_since) = (false, None);
             let mut meters = Meters::default();
             let mut pending = None;
-            let mut orphaned: Vec<(String, usize)> = Vec::new();
+            let mut ask_queue: Vec<PendingAsk> = Vec::new();
             let mut usage = None;
             let (mut a, mut t, mut tool) = (String::new(), String::new(), String::new());
             let mut live_tool: Option<LiveTool> = None;
@@ -23950,7 +24350,7 @@ mod tests {
                 &mut busy_since,
                 &mut meters,
                 &mut pending,
-                &mut orphaned,
+                &mut ask_queue,
                 &mut usage,
                 &mut a,
                 &mut t,
@@ -23994,7 +24394,7 @@ mod tests {
                 ..Meters::default()
             };
             let mut pending = None;
-            let mut orphaned: Vec<(String, usize)> = Vec::new();
+            let mut ask_queue: Vec<PendingAsk> = Vec::new();
             let mut usage = None;
             let (mut a, mut t, mut tool) = (String::new(), String::new(), String::new());
             let mut live_tool: Option<LiveTool> = None;
@@ -24011,7 +24411,7 @@ mod tests {
                 &mut busy_since,
                 &mut meters,
                 &mut pending,
-                &mut orphaned,
+                &mut ask_queue,
                 &mut usage,
                 &mut a,
                 &mut t,
@@ -24650,7 +25050,7 @@ mod tests {
         assert_eq!(task_id_of_row("  t-7  running"), Some(7), "leading space");
         assert_eq!(task_id_of_row("t-x  running"), None, "non-numeric id");
         assert_eq!(
-            task_id_of_row("job-1`  exit 0  cargo test"),
+            task_id_of_row("job-1  exit 0  cargo test"),
             None,
             "job rows carry no task id"
         );
@@ -24669,7 +25069,7 @@ mod tests {
         let mut busy_since = None;
         let mut meters = Meters::default();
         let mut pending = None;
-        let mut orphaned: Vec<(String, usize)> = Vec::new();
+        let mut ask_queue: Vec<PendingAsk> = Vec::new();
         let mut usage = None;
         let mut a = String::new();
         let mut t = String::new();
@@ -24689,7 +25089,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -24709,7 +25109,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -24731,7 +25131,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -24755,7 +25155,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -24780,7 +25180,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -24817,14 +25217,18 @@ mod tests {
         assert!(calls[0].ok, "{calls:?}");
     }
 
+    /// The ask lane is FIFO: a second ask waits behind the open one
+    /// instead of orphaning it for a deny the user never chose, and
+    /// every question of a multi-question ask becomes its own dialog
+    /// under the shared id — `questions[1..]` is never dropped.
     #[test]
-    fn superseded_ask_is_orphaned_for_auto_deny() {
+    fn asks_queue_in_order_and_no_question_is_dropped() {
         let mut lines = Transcript::default();
         let mut busy = true;
         let mut busy_since = None;
         let mut meters = Meters::default();
         let mut pending = None;
-        let mut orphaned: Vec<(String, usize)> = Vec::new();
+        let mut ask_queue: Vec<PendingAsk> = Vec::new();
         let mut usage = None;
         let mut a = String::new();
         let mut t = String::new();
@@ -24834,58 +25238,237 @@ mod tests {
         let mut last_error: Option<String> = None;
         let mut spills: Vec<String> = Vec::new();
         let mut sidebar = SidebarState::default();
-        let ask = |id: &str| Event::Ask {
+        let ask = |id: &str, questions: &[&str]| Event::Ask {
             id: AskId(id.into()),
-            questions: vec![ka_protocol::AskQuestion {
-                text: "run it?".into(),
-                options: vec!["allow".into(), "deny".into()],
-                detail: None,
-            }],
+            questions: questions
+                .iter()
+                .map(|q| ka_protocol::AskQuestion {
+                    text: (*q).to_string(),
+                    options: vec!["allow".into(), "deny".into()],
+                    detail: None,
+                })
+                .collect(),
         };
-        let _ = apply_event(
-            &ask("a1"),
-            &mut lines,
-            &mut busy,
-            &mut busy_since,
-            &mut meters,
-            &mut pending,
-            &mut orphaned,
-            &mut usage,
-            &mut a,
-            &mut t,
-            &mut tool,
-            &mut live_tool,
-            &mut last_user,
-            &mut last_error,
-            &mut spills,
-            &mut sidebar,
+        // `pending` and the queue are parameters, not captures, so the
+        // lane can be driven by hand between poses
+        let mut pose =
+            |event: &Event, pending: &mut Option<PendingAsk>, ask_queue: &mut Vec<PendingAsk>| {
+                let _ = apply_event(
+                    event,
+                    &mut lines,
+                    &mut busy,
+                    &mut busy_since,
+                    &mut meters,
+                    pending,
+                    ask_queue,
+                    &mut usage,
+                    &mut a,
+                    &mut t,
+                    &mut tool,
+                    &mut live_tool,
+                    &mut last_user,
+                    &mut last_error,
+                    &mut spills,
+                    &mut sidebar,
+                );
+            };
+        fn on_screen(pending: &Option<PendingAsk>) -> Option<(String, String, usize)> {
+            pending
+                .as_ref()
+                .map(|p| (p.id.0.clone(), p.question.clone(), p.queued))
+        }
+        fn waiting(ask_queue: &[PendingAsk]) -> Vec<(String, String)> {
+            ask_queue
+                .iter()
+                .map(|p| (p.id.0.clone(), p.question.clone()))
+                .collect()
+        }
+        pose(&ask("a1", &["first?"]), &mut pending, &mut ask_queue);
+        pose(&ask("a2", &["second?"]), &mut pending, &mut ask_queue);
+        // the FIRST ask stays on screen with the second waiting behind it
+        assert_eq!(on_screen(&pending), Some(("a1".into(), "first?".into(), 1)));
+        assert_eq!(waiting(&ask_queue), vec![("a2".into(), "second?".into())]);
+        // answering advances to the waiting one, which opens with
+        // nothing behind it; then the lane is clear
+        next_ask(&mut pending, &mut ask_queue);
+        assert_eq!(
+            on_screen(&pending),
+            Some(("a2".into(), "second?".into(), 0))
         );
-        let _ = apply_event(
-            &ask("a2"),
-            &mut lines,
-            &mut busy,
-            &mut busy_since,
-            &mut meters,
-            &mut pending,
-            &mut orphaned,
-            &mut usage,
-            &mut a,
-            &mut t,
-            &mut tool,
-            &mut live_tool,
-            &mut last_user,
-            &mut last_error,
-            &mut spills,
-            &mut sidebar,
+        next_ask(&mut pending, &mut ask_queue);
+        assert_eq!(on_screen(&pending), None);
+        // a multi-question ask: three dialogs in order, one shared id
+        pose(&ask("m", &["q1", "q2", "q3"]), &mut pending, &mut ask_queue);
+        assert_eq!(on_screen(&pending), Some(("m".into(), "q1".into(), 2)));
+        assert_eq!(
+            waiting(&ask_queue),
+            vec![("m".into(), "q2".into()), ("m".into(), "q3".into())]
+        );
+        next_ask(&mut pending, &mut ask_queue);
+        assert_eq!(on_screen(&pending), Some(("m".into(), "q2".into(), 1)));
+        next_ask(&mut pending, &mut ask_queue);
+        assert_eq!(on_screen(&pending), Some(("m".into(), "q3".into(), 0)));
+        next_ask(&mut pending, &mut ask_queue);
+        assert_eq!(on_screen(&pending), None);
+        // an ask that arrives over an empty lane goes straight on screen
+        pose(&ask("a3", &["third?"]), &mut pending, &mut ask_queue);
+        assert_eq!(on_screen(&pending), Some(("a3".into(), "third?".into(), 0)));
+        assert!(ask_queue.is_empty());
+    }
+
+    /// The ask's keys: arrows and digits still answer, `j`/`k` and the
+    /// page keys scroll the diff, `d` opens the full-diff pager, and
+    /// inside it Esc backs out instead of denying.
+    #[test]
+    fn ask_keys_scroll_the_diff_and_the_pager_backs_out_on_esc() {
+        use crossterm::event::KeyCode;
+        let base = PendingAsk {
+            id: AskId("a".into()),
+            question: "allow edit to modify files?".into(),
+            options: vec!["allow".into(), "always".into(), "deny".into()],
+            selected: 0,
+            detail: Some(
+                (0..60)
+                    .map(|i| format!("+line {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            offset: 0,
+            expanded: false,
+            queued: 0,
+        };
+        let (width, max_rows) = (60usize, 12usize);
+        let (q, budget, total) = ask_geometry(&base, width, max_rows);
+        // one question row, three options: the diff gets the other eight;
+        // the `+60 -0` summary leads the sixty changed lines
+        assert_eq!((q, budget, total), (1, 8, 61));
+        // at the top the detail is the budgeted rendering it always was:
+        // clipped, with its `… +N more` trailer and no scroll marker
+        let top = plain_text(&ask_modal_body(&base, width, max_rows));
+        assert_eq!(top.len(), max_rows, "the ask fills its budget exactly");
+        assert!(top.iter().any(|row| row.starts_with("… +")), "{top:?}");
+        assert!(!top.iter().any(|row| row.starts_with("… ↑")));
+        let window = |ask: &PendingAsk| {
+            plain_text(&ask_detail_window(
+                ask.detail.as_deref().unwrap(),
+                ask.offset,
+                budget,
+                width,
+            ))
+        };
+        // a page down moves the window by what it shows
+        let mut ask = base.clone();
+        assert_eq!(ask_key(&mut ask, KeyCode::PageDown, budget, total), None);
+        assert_eq!(ask.offset, budget);
+        let page = window(&ask);
+        assert_eq!(page.len(), budget, "the window never grows past its budget");
+        assert!(
+            page[0].starts_with("… ↑"),
+            "a marker leads once scrolled: {page:?}"
+        );
+        assert!(
+            page.last().unwrap().starts_with("… ↓"),
+            "a marker closes: {page:?}"
+        );
+        // k walks back a row, j forward a row
+        ask_key(&mut ask, KeyCode::Char('k'), budget, total);
+        assert_eq!(ask.offset, budget - 1, "k scrolls one row");
+        ask_key(&mut ask, KeyCode::Char('j'), budget, total);
+        assert_eq!(ask.offset, budget);
+        // PgDn past the end clamps to the last full window: the diff
+        // reads to its final line, with nothing left below
+        for _ in 0..10 {
+            ask_key(&mut ask, KeyCode::PageDown, budget, total);
+        }
+        assert_eq!(ask.offset, total - budget);
+        let tail = window(&ask);
+        assert_eq!(tail.len(), budget);
+        assert!(
+            tail.last().unwrap().contains("+line 59"),
+            "the diff reads to its last line: {tail:?}"
+        );
+        assert!(tail.last().unwrap().starts_with('+'));
+        // a page up from the end lands inside the diff, and further
+        // pages climb back to the top
+        ask_key(&mut ask, KeyCode::PageUp, budget, total);
+        assert!(ask.offset > 0 && ask.offset < total - budget);
+        for _ in 0..10 {
+            ask_key(&mut ask, KeyCode::PageUp, budget, total);
+        }
+        assert_eq!(ask.offset, 0, "the top of the diff again");
+        // d opens the pager: the whole body is the diff, no question and
+        // no options, and the page step is the whole body
+        let mut ask = base.clone();
+        assert_eq!(ask_key(&mut ask, KeyCode::Char('d'), budget, total), None);
+        assert!(ask.expanded);
+        let (q, pager_budget, _) = ask_geometry(&ask, width, max_rows);
+        assert_eq!((q, pager_budget), (0, max_rows));
+        let body = plain_text(&ask_modal_body(&ask, width, max_rows));
+        assert_eq!(body.len(), max_rows);
+        assert!(
+            !body.iter().any(|row| row.contains("allow")),
+            "the options step aside in the pager: {body:?}"
         );
         assert_eq!(
-            orphaned,
-            vec![("a1".to_string(), 1)],
-            "the superseded ask is reported with the deny-last index"
+            ask_key(&mut ask, KeyCode::PageDown, pager_budget, total),
+            None
         );
+        assert_eq!(ask.offset, pager_budget);
+        // inside the pager Esc backs out — it never denies
+        assert_eq!(ask_key(&mut ask, KeyCode::Esc, pager_budget, total), None);
+        assert!(!ask.expanded);
+        assert_eq!(ask.offset, 0);
+        // outside it, Esc still denies (the last option)
+        assert_eq!(ask_key(&mut ask, KeyCode::Esc, budget, total), Some(2));
+        // and the decision keys are untouched by the diff keys
+        let mut ask = base.clone();
+        assert_eq!(ask_key(&mut ask, KeyCode::Down, budget, total), None);
+        assert_eq!(ask.selected, 1);
         assert_eq!(
-            pending.as_ref().map(|p| p.id.clone()),
-            Some(AskId("a2".into()))
+            ask_key(&mut ask, KeyCode::Char('3'), budget, total),
+            Some(2)
+        );
+        assert_eq!(ask_key(&mut ask, KeyCode::Enter, budget, total), Some(1));
+        // a short diff has nothing to scroll, and `d` does nothing
+        // without a detail
+        let mut short = PendingAsk {
+            detail: Some("+only one".into()),
+            ..base.clone()
+        };
+        let (_, budget, total) = ask_geometry(&short, width, max_rows);
+        assert!(total <= budget, "{total} rows fit {budget}");
+        ask_key(&mut short, KeyCode::PageDown, budget, total);
+        assert_eq!(short.offset, 0);
+        let mut bare = PendingAsk {
+            detail: None,
+            ..base.clone()
+        };
+        ask_key(&mut bare, KeyCode::Char('d'), 0, 0);
+        assert!(!bare.expanded);
+        // a stacked ask names what waits behind it in its title row
+        let stacked = PendingAsk {
+            queued: 2,
+            ..base.clone()
+        };
+        assert_eq!(ask_hints(&stacked, false)[3], ("esc", "deny"));
+        assert_eq!(
+            ask_hints(&stacked, true).len(),
+            6,
+            "the diff keys ride along"
+        );
+        let in_pager = PendingAsk {
+            expanded: true,
+            ..base.clone()
+        };
+        let pager = ask_hints(&in_pager, true);
+        assert_eq!(
+            pager[2],
+            ("d / esc", "back"),
+            "the pager says Esc backs out"
+        );
+        assert!(
+            !pager.iter().any(|(key, _)| *key == "1-9"),
+            "the options are hidden, so the digits are not advertised"
         );
     }
 
@@ -24896,7 +25479,7 @@ mod tests {
         let mut busy_since = None;
         let mut meters = Meters::default();
         let mut pending = None;
-        let mut orphaned: Vec<(String, usize)> = Vec::new();
+        let mut ask_queue: Vec<PendingAsk> = Vec::new();
         let mut usage = None;
         let mut a = String::new();
         let mut t = String::new();
@@ -24916,7 +25499,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -24936,7 +25519,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -24959,7 +25542,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -24989,7 +25572,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25013,7 +25596,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25038,7 +25621,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25059,7 +25642,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25081,7 +25664,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25105,7 +25688,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25127,7 +25710,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25148,7 +25731,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25222,7 +25805,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25246,7 +25829,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25270,7 +25853,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25297,7 +25880,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25409,7 +25992,7 @@ mod tests {
         let mut busy_since = None;
         let mut meters = Meters::default();
         let mut pending = None;
-        let mut orphaned: Vec<(String, usize)> = Vec::new();
+        let mut ask_queue: Vec<PendingAsk> = Vec::new();
         let mut usage = None;
         let mut a = String::new();
         let mut t = String::new();
@@ -25432,7 +26015,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25452,7 +26035,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25474,7 +26057,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25504,7 +26087,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25548,7 +26131,7 @@ mod tests {
         let mut busy_since = None;
         let mut meters = Meters::default();
         let mut pending = None;
-        let mut orphaned: Vec<(String, usize)> = Vec::new();
+        let mut ask_queue: Vec<PendingAsk> = Vec::new();
         let mut usage = None;
         let mut a = String::new();
         let mut t = String::new();
@@ -25568,7 +26151,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25589,7 +26172,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -25779,6 +26362,136 @@ mod tests {
             elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(3),
             "bounded by the outer budget with slack: {elapsed:?}"
         );
+    }
+
+    /// The text probes run in order and stop at the first owner that
+    /// answers: PowerShell (native Windows and WSL2), pbpaste, wl-paste,
+    /// xclip, xsel — macOS and the xsel-only X11 desktops included.
+    #[tokio::test]
+    async fn clipboard_text_probes_run_in_order_to_the_first_hit() {
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>> = Default::default();
+        let text = {
+            let seen = seen.clone();
+            clipboard_text_with(move |program, _args| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).push(program);
+                    (program == "xclip").then(|| "pasted".to_string())
+                }
+            })
+            .await
+        };
+        assert_eq!(text, "pasted");
+        assert_eq!(
+            *seen.lock().unwrap_or_else(|e| e.into_inner()),
+            ["powershell.exe", "pbpaste", "wl-paste", "xclip"],
+            "xsel never runs once an owner answers"
+        );
+        // nothing answers: every probe is tried and the paste is empty
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>> = Default::default();
+        let text = {
+            let seen = seen.clone();
+            clipboard_text_with(move |program, _args| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap_or_else(|e| e.into_inner()).push(program);
+                    None
+                }
+            })
+            .await
+        };
+        assert_eq!(text, "");
+        assert_eq!(
+            *seen.lock().unwrap_or_else(|e| e.into_inner()),
+            ["powershell.exe", "pbpaste", "wl-paste", "xclip", "xsel"]
+        );
+        assert_eq!(
+            CLIP_TEXT_PROBES.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            seen.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            "the table is the chain"
+        );
+    }
+
+    /// The image chain reaches every desktop: Wayland and X11 hand over
+    /// PNG, jpeg and webp bytes (sniffed again before they attach), macOS
+    /// has `pngpaste` and a no-tool AppleScript, Windows its PowerShell —
+    /// natively, not only through WSL.
+    #[test]
+    fn image_clip_chain_covers_types_and_platforms() {
+        let probes = clip_image_type_probes();
+        for (program, args) in [
+            ("wl-paste", vec!["--type", "image/png"]),
+            (
+                "xclip",
+                vec!["-selection", "clipboard", "-t", "image/png", "-o"],
+            ),
+            ("pngpaste", vec!["-"]),
+            ("wl-paste", vec!["--type", "image/jpeg"]),
+            (
+                "xclip",
+                vec!["-selection", "clipboard", "-t", "image/jpeg", "-o"],
+            ),
+            ("wl-paste", vec!["--type", "image/webp"]),
+            (
+                "xclip",
+                vec!["-selection", "clipboard", "-t", "image/webp", "-o"],
+            ),
+        ] {
+            assert!(
+                probes.contains(&(program, args.clone())),
+                "{program} {args:?}"
+            );
+        }
+        // PNG first: a clipboard holding several formats is asked for
+        // the lossless one before anything else
+        assert_eq!(probes[0], ("wl-paste", vec!["--type", "image/png"]));
+        assert_eq!(OSASCRIPT_IMAGE_ARGS[0], "-e");
+        assert!(OSASCRIPT_IMAGE_SCRIPT.contains("PNGf"), "the picture class");
+        assert!(POWERSHELL_IMAGE_SCRIPT.contains("GetImage"));
+        assert_eq!(POWERSHELL_IMAGE_ARGS[..2], ["-NoProfile", "-Command"]);
+        // every format a probe can return becomes an attachment by its
+        // own magic bytes, never by the type the tool claims
+        for (bytes, media) in [
+            (
+                vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+                "image/png",
+            ),
+            (vec![0xFF, 0xD8, 0xFF, 0xE0], "image/jpeg"),
+            (b"RIFF\x00\x00\x00\x00WEBP".to_vec(), "image/webp"),
+        ] {
+            let part = image_part_from_bytes(&bytes).expect("sniffs");
+            assert_eq!(part.media_type, media);
+            assert_eq!(part.data, b64encode(&bytes));
+        }
+        assert!(image_part_from_bytes(b"not an image").is_err());
+    }
+
+    /// A file-writing probe's printed path resolves per platform: an
+    /// AppleScript POSIX path reads as it is, PowerShell's Windows path
+    /// only across a WSL mount, and nothing reads an empty answer.
+    #[test]
+    fn clip_file_paths_resolve_per_platform() {
+        let dir = std::env::temp_dir().join(format!("ka-clip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ka-clip.png");
+        std::fs::write(&file, b"png-bytes").unwrap();
+        let printed = file.display().to_string();
+        assert_eq!(
+            read_clip_file(&printed, false).ok(),
+            Some(b"png-bytes".to_vec()),
+            "a POSIX path reads as it is"
+        );
+        // PowerShell prints `C:\…`: outside Windows that only reads
+        // through the WSL mount, and a path that is not there is a miss
+        assert!(read_clip_file("C:\\nope\\ka-clip.png", true).is_err());
+        assert!(
+            read_clip_file("", true).is_err(),
+            "an empty answer is no file"
+        );
+        assert!(read_clip_file("", false).is_err());
+        assert!(read_clip_file("   ", false).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -26057,19 +26770,45 @@ mod tests {
         );
     }
 
+    /// A scratch tree for the walk tests: `(dirs, files)` under a fresh
+    /// temp root.
+    fn walk_fixture(tag: &str, dirs: &[&str], files: &[&str]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ka-walk-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in dirs {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for f in files {
+            if let Some(parent) = std::path::Path::new(f).parent() {
+                std::fs::create_dir_all(dir.join(parent)).unwrap();
+            }
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        dir
+    }
+
+    fn names(entries: &[(String, bool)]) -> Vec<String> {
+        entries.iter().map(|(n, _)| n.clone()).collect()
+    }
+
     #[test]
     fn walk_files_skips_noise_dirs_and_sorts() {
-        let dir = std::env::temp_dir().join(format!("ka-walk-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("src/deep")).unwrap();
-        std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
-        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
-        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
-        std::fs::write(dir.join("README.md"), "x").unwrap();
-        std::fs::write(dir.join("src/main.rs"), "x").unwrap();
-        std::fs::write(dir.join("src/deep/util.rs"), "x").unwrap();
-        std::fs::write(dir.join(".hidden"), "x").unwrap();
-        std::fs::write(dir.join("target/out.bin"), "x").unwrap();
+        let dir = walk_fixture(
+            "skip",
+            &[
+                "src/deep",
+                ".git/objects",
+                "target/debug",
+                "node_modules/pkg",
+            ],
+            &[
+                "README.md",
+                "src/main.rs",
+                "src/deep/util.rs",
+                ".hidden",
+                "target/out.bin",
+            ],
+        );
         let got = walk_files(&dir, WALK_CAP);
         assert_eq!(
             got,
@@ -26082,8 +26821,89 @@ mod tests {
             ],
             "dotfiles, dot-dirs and skip-dirs are gone; sorted, no slashes on dirs"
         );
-        // the cap truncates the sorted listing
+        // the cap truncates the sorted listing; zero asks for nothing
         assert_eq!(walk_files(&dir, 2).len(), 2);
+        assert!(walk_files(&dir, 0).is_empty());
+        // a root that is not there lists nothing instead of failing
+        assert!(walk_files(&dir.join("gone"), WALK_CAP).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A root secret is never offered: `.gitignore` (root, nested and
+    /// the parents'), `.ignore` and ka's own `.kaignore` all rule paths
+    /// out of the @-mention walk, exactly as `git status` skips them.
+    #[test]
+    fn walk_files_honors_gitignore_and_kaignore() {
+        let dir = walk_fixture(
+            "ignore",
+            &[".git", "ignored", "nested"],
+            &[
+                "keep.txt",
+                "secret.key",
+                "custom.txt",
+                "dotignored.txt",
+                "ignored/x.txt",
+                "nested/ok.txt",
+                "nested/deep.txt",
+            ],
+        );
+        std::fs::write(dir.join(".gitignore"), "secret.key\nignored/\n").unwrap();
+        std::fs::write(dir.join(".kaignore"), "custom.txt\n").unwrap();
+        std::fs::write(dir.join(".ignore"), "dotignored.txt\n").unwrap();
+        std::fs::write(dir.join("nested/.gitignore"), "deep.txt\n").unwrap();
+        // the project sits inside an ignored parent directory
+        let project = dir.join("nested/project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("main.rs"), "x").unwrap();
+        std::fs::write(dir.join(".gitignore"), "secret.key\nignored/\nproject/\n").unwrap();
+        std::fs::write(dir.join("nested/.gitignore"), "deep.txt\n").unwrap();
+        let got = names(&walk_files(&dir, WALK_CAP));
+        assert_eq!(
+            got,
+            vec![
+                "keep.txt".to_string(),
+                "nested".to_string(),
+                "nested/ok.txt".to_string()
+            ],
+            "every ignore file rules its paths out"
+        );
+        assert!(
+            !got.iter().any(|n| n.ends_with(".key")),
+            "a gitignored root secret is never a mention: {got:?}"
+        );
+        // a parents' ignore file reaches into the walked root
+        let inside = names(&walk_files(&dir.join("nested"), WALK_CAP));
+        assert_eq!(
+            inside,
+            vec!["ok.txt".to_string()],
+            "the parent .gitignore applies"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The cap is spent breadth-first: a huge `assets/` tree no longer
+    /// starves `src/` of every row.
+    #[test]
+    fn walk_files_keeps_shallow_entries_before_the_cap() {
+        let mut files: Vec<String> = (0..600).map(|i| format!("assets/img{i:04}.png")).collect();
+        files.extend(["src/main.rs", "docs/readme.md", "cargo.toml"].map(String::from));
+        let refs: Vec<&str> = files.iter().map(String::as_str).collect();
+        let dir = walk_fixture("breadth", &[], &refs);
+        let got = names(&walk_files(&dir, 300));
+        assert_eq!(got.len(), 300, "the cap holds");
+        for shallow in [
+            "cargo.toml",
+            "docs",
+            "docs/readme.md",
+            "src",
+            "src/main.rs",
+            "assets",
+        ] {
+            assert!(
+                got.contains(&shallow.to_string()),
+                "{shallow} starved out: {got:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -26431,7 +27251,7 @@ mod tests {
         let mut busy_since = None;
         let mut meters = Meters::default();
         let mut pending = None;
-        let mut orphaned: Vec<(String, usize)> = Vec::new();
+        let mut ask_queue: Vec<PendingAsk> = Vec::new();
         let mut usage = None;
         let mut a = String::new();
         let mut t = String::new();
@@ -26448,7 +27268,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -26807,7 +27627,7 @@ mod tests {
         let mut busy_since = None;
         let mut meters = Meters::default();
         let mut pending = None;
-        let mut orphaned: Vec<(String, usize)> = Vec::new();
+        let mut ask_queue: Vec<PendingAsk> = Vec::new();
         let mut usage = None;
         let mut a = String::new();
         let mut t = String::new();
@@ -26825,7 +27645,7 @@ mod tests {
                 &mut busy_since,
                 &mut meters,
                 &mut pending,
-                &mut orphaned,
+                &mut ask_queue,
                 &mut usage,
                 &mut a,
                 &mut t,
@@ -26887,7 +27707,7 @@ mod tests {
         let mut busy_since = None;
         let mut meters = Meters::default();
         let mut pending = None;
-        let mut orphaned: Vec<(String, usize)> = Vec::new();
+        let mut ask_queue: Vec<PendingAsk> = Vec::new();
         let mut usage = None;
         let mut a = String::new();
         let mut t = String::new();
@@ -26905,7 +27725,7 @@ mod tests {
                 &mut busy_since,
                 &mut meters,
                 &mut pending,
-                &mut orphaned,
+                &mut ask_queue,
                 &mut usage,
                 &mut a,
                 &mut t,
@@ -27161,7 +27981,7 @@ mod tests {
         let mut busy_since = None;
         let mut meters = Meters::default();
         let mut pending = None;
-        let mut orphaned: Vec<(String, usize)> = Vec::new();
+        let mut ask_queue: Vec<PendingAsk> = Vec::new();
         let mut usage = None;
         let mut a = String::new();
         let mut t = String::new();
@@ -27184,7 +28004,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -27207,7 +28027,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -27233,7 +28053,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -27614,6 +28434,9 @@ mod tests {
             options: vec!["allow".into(), "deny".into()],
             detail: Some("+a\n".into()),
             selected: 0,
+            offset: 0,
+            expanded: false,
+            queued: 0,
         };
         let rows = ask_modal_body(&ask, 40, 20);
         let text = |l: &ratatui::text::Line<'static>| {
@@ -27715,6 +28538,9 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
+            offset: 0,
+            expanded: false,
+            queued: 0,
         };
         for max_rows in [6usize, 10, 20] {
             let rows = ask_modal_body(&ask, 76, max_rows);
@@ -27999,7 +28825,7 @@ mod tests {
         let mut busy_since = None;
         let mut meters = Meters::default();
         let mut pending = None;
-        let mut orphaned: Vec<(String, usize)> = Vec::new();
+        let mut ask_queue: Vec<PendingAsk> = Vec::new();
         let mut usage = None;
         let mut a = String::new();
         let mut t = String::new();
@@ -28031,7 +28857,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -28064,7 +28890,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -28085,7 +28911,7 @@ mod tests {
             &mut busy_since,
             &mut meters,
             &mut pending,
-            &mut orphaned,
+            &mut ask_queue,
             &mut usage,
             &mut a,
             &mut t,
@@ -28105,7 +28931,7 @@ mod tests {
         let mut busy_since = None;
         let mut meters = Meters::default();
         let mut pending = None;
-        let mut orphaned: Vec<(String, usize)> = Vec::new();
+        let mut ask_queue: Vec<PendingAsk> = Vec::new();
         let mut usage = None;
         let mut a = String::new();
         let mut t = String::new();
@@ -28123,7 +28949,7 @@ mod tests {
                 &mut busy_since,
                 &mut meters,
                 &mut pending,
-                &mut orphaned,
+                &mut ask_queue,
                 &mut usage,
                 &mut a,
                 &mut t,
@@ -30273,6 +31099,9 @@ mod tests {
             options: vec!["allow".into(), "deny".into()],
             selected: 0,
             detail: None,
+            offset: 0,
+            expanded: false,
+            queued: 0,
         };
         let (terminal, modal_zone, popup_zone) = draw_overlay(Some(&ask), None, None, None);
         assert!(

@@ -4,7 +4,7 @@
 //!
 //! * background delegate tasks: `t-{id}  {state}  {elapsed}  {agent} — {head}${cost}`
 //!   (the `$cost` tail appears only once the runner reported usage);
-//! * bash jobs: ``job-{id}`  {state}  {cmd}``;
+//! * bash jobs: `job-{id}  {state}  {cmd}`;
 //! * DAP sessions: `dap {id}  {status}  breakpoints in {n} file(s)`;
 //! * team members (EXT-12, display-only for ka-term): `team {name}  {state}  turns {n}  {head}`
 //!   — the pill ignores them (member work surfaces as `team · ` notes).
@@ -157,7 +157,7 @@ mod tests {
 
     #[test]
     fn non_task_rows_do_not_parse() {
-        assert!(parse_task_row("job-1`  running  make").is_none());
+        assert!(parse_task_row("job-1  running  make").is_none());
         assert!(parse_task_row("dap 1  running  breakpoints in 2 file(s)").is_none());
         assert!(parse_task_row("no background tasks or jobs").is_none());
     }
@@ -167,8 +167,8 @@ mod tests {
         let rows = vec![
             task_row(),
             "t-4  done      5s  task — x".to_string(),
-            "job-1`  running  make".to_string(),
-            "job-2`  exit 0   make".to_string(),
+            "job-1  running  make".to_string(),
+            "job-2  exit 0   make".to_string(),
             "dap 7  running  breakpoints in 1 file(s)".to_string(),
         ];
         assert_eq!(pill_counts(&rows), (1, 1, 1));

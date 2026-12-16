@@ -1015,6 +1015,21 @@ fn herdr_startup(cli: &Cli) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// The throwaway user-config dir a lone `--ignore-user-config` run writes
+/// its user layer to (see `main`): a fresh temp dir, created here, that
+/// the caller removes at exit. `Err` when it cannot be created — the run
+/// refuses rather than fall back to the real `~/.config/ka`.
+fn throwaway_config_dir() -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dir =
+        std::env::temp_dir().join(format!("ka-no-user-config-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("--ignore-user-config: {e}"))?;
+    Ok(dir)
+}
+
 /// The strands storage root (`<data>/strands`). Delegates to
 /// `ka_strand::data_dir()` so the index scans the same tree the writer
 /// uses (the old local copy was missing the `ka` segment and indexed an
@@ -1049,6 +1064,7 @@ fn main() -> ExitCode {
     // spills and snapshots. Only the session-producing surfaces make
     // sense; resuming contradicts the whole point.
     let mut ephemeral_dir: Option<PathBuf> = None;
+    let mut scratch_config_dir: Option<PathBuf> = None;
     if cli.ephemeral {
         match cli.command {
             None | Some(CliCommand::Run { .. }) => {}
@@ -1071,8 +1087,22 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         ka_strand::set_data_dir_override(Some(dir.clone()));
-        ephemeral_dir = Some(dir);
+        ephemeral_dir = Some(dir.clone());
+        // created on first write, removed with the data dir
+        scratch_config_dir = Some(dir.join("config"));
+    } else if cli.ignore_user_config {
+        scratch_config_dir = Some(match throwaway_config_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("ka: {e}");
+                return ExitCode::FAILURE;
+            }
+        });
     }
+    // M01: under either flag the session's user-layer writers (a
+    // /settings save, an api-key prompt) land in the throwaway dir
+    // above, never in the real ~/.config/ka/{ka.toml,ka.schema.json,.env}
+    ka_engine::config::set_user_config_override(scratch_config_dir.clone());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1081,8 +1111,13 @@ fn main() -> ExitCode {
             std::process::exit(1);
         });
     let outcome = runtime.block_on(dispatch(cli));
+    ka_engine::config::set_user_config_override(None);
     if let Some(dir) = ephemeral_dir {
         ka_strand::set_data_dir_override(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    } else if let Some(dir) = scratch_config_dir {
+        // --ignore-user-config without --ephemeral: the throwaway
+        // config dir is this run's only scratch, removed the same way
         let _ = std::fs::remove_dir_all(&dir);
     }
     match outcome {
@@ -1358,6 +1393,81 @@ mod load_config_tests {
         .expect("compatible overlay must load");
         assert!((cfg.classifier.effective_hard_deny_threshold() - 0.90).abs() < 1e-9);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The TUI's `[tui]`/`[keybindings]` slice is cut from the chain the
+    /// engine loaded: a `--profile` layer and an extra `--config` file
+    /// reach the screen exactly as they reach the engine, with the user
+    /// layer skipped when asked. (The `KA_TUI__*` env layer rides the
+    /// same `cfg.tui` — `env_key_spelling_maps_double_underscore_to_dot`
+    /// and `config_set_get_roundtrip_on_the_pure_table` cover that path.)
+    #[test]
+    fn surface_config_is_cut_from_the_resolved_chain() {
+        let dir = temp_layer_dir("surface");
+        let profile = dir.join("profile.toml");
+        std::fs::write(
+            &profile,
+            "[tui]\ntheme = \"solarized\"\nmouse = \"native\"\n\n[keybindings]\n\"popups.todos\" = \"alt+x\"\n",
+        )
+        .expect("write profile layer");
+        let extra = dir.join("extra.toml");
+        std::fs::write(&extra, "[tui]\ntitle = false\n").expect("write extra layer");
+        let cfg = load_config(
+            std::slice::from_ref(&extra),
+            None,
+            None,
+            None,
+            &FeatureFlags::default(),
+            true,
+            Some(profile.clone()),
+        )
+        .expect("profile + extra load");
+        let surface = ka_term::theme::SurfaceConfig::from_config(&cfg);
+        assert_eq!(surface.tui().theme.as_deref(), Some("solarized"));
+        assert_eq!(
+            surface.tui().title,
+            Some(false),
+            "the --config layer rides along"
+        );
+        // the engine's own mouse answer and the screen's agree
+        assert!(!cfg.effective_mouse_capture());
+        assert_eq!(
+            surface.tui().mouse,
+            Some(ka_engine::config::MouseMode::Native)
+        );
+        fn todos(k: Option<&std::collections::BTreeMap<String, String>>) -> Option<&str> {
+            k.and_then(|t| t.get("popups.todos")).map(String::as_str)
+        }
+        assert_eq!(todos(surface.keybindings()), Some("alt+x"));
+        assert_eq!(todos(cfg.keybindings.as_ref()), Some("alt+x"));
+        // the keyboard resolves from that slice: the remap is live
+        let bindings = ka_term::keys::Bindings::resolve(surface.keybindings())
+            .expect("the profile's chords resolve");
+        assert_eq!(bindings.display("popups.todos"), "alt+x");
+        // the read-only panels print the same chain: a profile [[hooks]]
+        // row reaches /hooks exactly as the engine's hooks see it
+        std::fs::write(
+            &profile,
+            "[[hooks]]\nevent = \"pre_tool_use\"\ntool = \"bash\"\ncommand = \"guard.sh\"\n",
+        )
+        .expect("rewrite profile with a hook");
+        let with_hook = load_config(
+            std::slice::from_ref(&extra),
+            None,
+            None,
+            None,
+            &FeatureFlags::default(),
+            true,
+            Some(profile.clone()),
+        )
+        .expect("profile loads");
+        let hooks =
+            ka_term::panels::hooks_rows(&with_hook, std::path::Path::new("/nonexistent-ka"));
+        assert!(
+            hooks.iter().any(|row| row.contains("guard.sh")),
+            "{hooks:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -1838,10 +1948,9 @@ fn profile_layer_path(name: &str) -> Result<PathBuf, String> {
             "--profile {name:?}: profile names are [a-zA-Z0-9_-] (they name a file)"
         ));
     }
-    let dir = ka_engine::config::user_config_path()
-        .parent()
-        .map(|p| p.join("profiles"))
-        .unwrap_or_else(|| PathBuf::from("profiles"));
+    // the REAL user dir: profiles stay readable under --ephemeral /
+    // --ignore-user-config, where only the writers are redirected
+    let dir = ka_engine::config::user_config_dir().join("profiles");
     Ok(dir.join(format!("{name}.toml")))
 }
 
@@ -4068,6 +4177,20 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
     // land on stderr while the screen is up
     let otel =
         otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), cli.offline, true);
+    // the screen's slice of the SAME chain the engine loaded — profile,
+    // --config, KA_TUI__* env and --ignore-user-config included — read
+    // off `cfg` before it moves into the engine. Re-loading the files
+    // here (the old path) saw neither the profile nor the env layer and
+    // ignored --ignore-user-config, so the TUI could apply a theme,
+    // mouse mode or keyboard the engine was told to skip.
+    let surface = ka_term::theme::SurfaceConfig::from_config(&cfg);
+    let cfg_tui_header_glyph = cfg.effective_header_glyph();
+    let tui_notify = ka_term::tui::NotifySettings {
+        bell: cfg.effective_bell(),
+        command: cfg.tui.notify.clone(),
+    };
+    let tui_mouse_capture = cfg.effective_mouse_capture();
+    let tui_herdr = cfg.tui.herdr.unwrap_or(false);
     let handle = ka_engine::spawn_full(cfg, catalog, choice);
     let ka_engine::EngineHandle { commands, events } = handle;
     // Board presence marker: bootstraps as `pid-<pid>` and migrates to the
@@ -4141,40 +4264,6 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
             .map(|a| (a.name, a.description))
             .collect()
     };
-    let (cfg_tui_header_glyph, tui_notify, tui_mouse_capture, tui_herdr) = {
-        let trust = trust_for_cwd(false);
-        load_config(
-            &cli.configs,
-            cli.model.clone(),
-            cli.mode.clone(),
-            trusted_project_cwd(trust),
-            &features,
-            cli.ignore_user_config,
-            None,
-        )
-        .map(|c| {
-            (
-                c.effective_header_glyph(),
-                ka_term::tui::NotifySettings {
-                    bell: c.effective_bell(),
-                    command: c.tui.notify.clone(),
-                },
-                c.effective_mouse_capture(),
-                c.tui.herdr.unwrap_or(false),
-            )
-        })
-        .unwrap_or_else(|_| {
-            (
-                "\u{25c6}".to_string(),
-                ka_term::tui::NotifySettings {
-                    bell: true,
-                    command: None,
-                },
-                true,
-                false,
-            )
-        })
-    };
     // opt-in Herdr integration: inert unless [tui] herdr = true AND the
     // process runs inside a Herdr pane
     let mut herdr = herdr::init(tui_herdr, herdr_startup(&cli));
@@ -4194,6 +4283,7 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
         fresh,
         cli.ephemeral,
         session_cwd,
+        surface,
         update_rx,
     )
     .await;
@@ -6486,6 +6576,39 @@ mod completions_tests {
         assert_eq!(max_time, Some(120));
         assert_eq!(out.as_deref(), Some(std::path::Path::new("out.txt")));
         assert_eq!(image.len(), 2);
+    }
+
+    /// M01: a `--ignore-user-config` / `--ephemeral` run writes its user
+    /// layer (settings saves, api keys) into the throwaway `main` installs
+    /// — the real `~/.config/ka/ka.toml` and `.env` are never touched, and
+    /// the read path stays on the real layer.
+    #[test]
+    fn throwaway_config_dir_redirects_the_user_layer_writers() {
+        let real = ka_engine::config::user_config_path();
+        let scratch = throwaway_config_dir().expect("the temp dir is creatable");
+        assert!(scratch.is_dir(), "{scratch:?}");
+        assert!(scratch.starts_with(std::env::temp_dir()));
+        ka_engine::config::set_user_config_override(Some(scratch.clone()));
+        assert_eq!(
+            ka_engine::config::user_config_write_path(),
+            scratch.join("ka.toml")
+        );
+        assert_eq!(
+            ka_engine::config::user_config_path(),
+            real,
+            "reads keep resolving the real layer"
+        );
+        // the profile dir is the REAL user dir under the redirect too
+        assert_eq!(
+            profile_layer_path("fast").unwrap(),
+            real.parent().unwrap().join("profiles/fast.toml")
+        );
+        let saved = ka_engine::config::save_user_settings(Some("a/b"), None, None, None, None)
+            .expect("saves into the redirect");
+        assert_eq!(saved, scratch.join("ka.toml"));
+        assert!(scratch.join("ka.schema.json").is_file());
+        ka_engine::config::set_user_config_override(None);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// `--effort` rejects unknown levels with the documented spelling.

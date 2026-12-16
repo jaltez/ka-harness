@@ -1978,10 +1978,23 @@ mod tests {
         })
         .await;
         let text = wait_contains(&buf, "turn_finished", 10).await;
+        assert!(
+            text.contains("serve-ran"),
+            "the allowed turn must run the tool: {text}"
+        );
+        assert!(
+            text.contains("permission denied by user for bash"),
+            "the denied turn must be refused: {text}"
+        );
         assert_eq!(
-            text.matches("serve-ran").count(),
+            text.matches("\"ok\":true").count(),
             1,
-            "one allowed run; the denied turn never ran the tool: {text}"
+            "exactly one allowed call: {text}"
+        );
+        assert_eq!(
+            text.matches("\"ok\":false").count(),
+            1,
+            "exactly one denied call: {text}"
         );
         stream.abort();
         let _ = std::fs::remove_dir_all(&dir);

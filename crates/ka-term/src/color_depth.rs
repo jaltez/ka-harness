@@ -10,7 +10,7 @@
 
 use std::sync::LazyLock;
 
-use ratatui::style::Color;
+use ratatui::style::{Color, Style};
 
 /// How many colors the terminal shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,6 +22,15 @@ pub enum Depth {
     TwoFiftySix,
     /// The sixteen ANSI colors, whatever the terminal's theme makes them.
     Sixteen,
+    /// No color (`NO_COLOR`): crossterm strips every color escape, so
+    /// a color that carried meaning is silently gone — on a dark
+    /// terminal a dim ink vanishes, and a selection band drawn only as
+    /// a background disappears. Text falls back to the terminal's own
+    /// ink and its "dim" gray, every background is dropped, and the
+    /// selection, drag and hover grounds come back as reverse video,
+    /// which is not a color. Dim is never emitted: on a dark terminal
+    /// it is the invisible trap.
+    Mono,
 }
 
 /// What a terminal says about itself. `COLORTERM` announces 24-bit
@@ -32,15 +41,48 @@ pub enum Depth {
 /// This is crossterm's rule with two gaps closed: that one ignored a
 /// `256color` TERM whenever COLORTERM was set to anything at all, and
 /// did not know `direct`. It reads the environment itself, so it
-/// cannot be tried against a table; this can.
+/// cannot be tried against a table; this can. The Windows variables
+/// (`WT_SESSION`, `ConEmuANSI`, `ANSICON`) and `NO_COLOR` are read by
+/// [`depth_from_env`].
 pub fn depth_from(term: Option<&str>, colorterm: Option<&str>) -> Depth {
+    depth_from_env(term, colorterm, None, None, None, None)
+}
+
+/// [`depth_from`] with the rest of what a terminal can say about
+/// itself: `NO_COLOR` (any non-empty value asks for no color at all,
+/// whatever the value), and the Windows terminals, which set no
+/// useful `TERM`: Windows Terminal (`WT_SESSION`) has shown 24-bit
+/// since its first release, ConEmu announces itself with
+/// `ConEmuANSI=ON`, and ANSICON (`ANSICON` set) maps everything above
+/// the first sixteen to the nearest of them, so it gets no more than
+/// those sixteen — ka's own fit is closer than its fallback.
+pub fn depth_from_env(
+    term: Option<&str>,
+    colorterm: Option<&str>,
+    no_color: Option<&str>,
+    wt_session: Option<&str>,
+    conemu_ansi: Option<&str>,
+    ansicon: Option<&str>,
+) -> Depth {
+    let set = |value: Option<&str>| value.is_some_and(|v| !v.is_empty());
+    if set(no_color) {
+        return Depth::Mono;
+    }
+    if set(ansicon) {
+        return Depth::Sixteen;
+    }
     let says = |value: Option<&str>, words: &[&str]| {
         value.is_some_and(|v| {
             let v = v.to_ascii_lowercase();
             words.iter().any(|word| v.contains(word))
         })
     };
-    if says(colorterm, &["truecolor", "24bit"]) || says(term, &["direct"]) {
+    let conemu = matches!(conemu_ansi, Some(v) if v.eq_ignore_ascii_case("on") || v == "1");
+    if says(colorterm, &["truecolor", "24bit"])
+        || says(term, &["direct"])
+        || set(wt_session)
+        || conemu
+    {
         Depth::TrueColor
     } else if says(term, &["256color"]) || says(colorterm, &["256"]) {
         Depth::TwoFiftySix
@@ -52,9 +94,14 @@ pub fn depth_from(term: Option<&str>, colorterm: Option<&str>) -> Depth {
 /// This terminal's depth, read once.
 pub fn terminal_depth() -> Depth {
     static DEPTH: LazyLock<Depth> = LazyLock::new(|| {
-        depth_from(
-            std::env::var("TERM").ok().as_deref(),
-            std::env::var("COLORTERM").ok().as_deref(),
+        let var = |name: &str| std::env::var(name).ok();
+        depth_from_env(
+            var("TERM").as_deref(),
+            var("COLORTERM").as_deref(),
+            var("NO_COLOR").as_deref(),
+            var("WT_SESSION").as_deref(),
+            var("ConEmuANSI").as_deref(),
+            var("ANSICON").as_deref(),
         )
     });
     *DEPTH
@@ -189,6 +236,21 @@ const ANSI_CHROMATIC: [usize; 12] = [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14];
 /// Above this OKLab chroma a color is a hue, not a neutral.
 const CHROMA_FLOOR: f32 = 0.06;
 
+/// Below this OKLab lightness a neutral is the palette's quiet ink or
+/// its lines: at [`Depth::Mono`] it becomes the terminal's own dim
+/// gray. The palette's faint text sits at ~0.66 and its meta text,
+/// which must stay at full strength, at ~0.73.
+const MONO_DIM: f32 = 0.70;
+
+/// The grounds that mark a row: the selection, the drag-selection band
+/// and the hover lift. Under [`Depth::Mono`] they are not colors but
+/// reverse video.
+const HIGHLIGHT_GROUNDS: [Color; 3] = [
+    crate::palette::SEL_BG,
+    crate::palette::BG_SELECT,
+    crate::palette::BG_HOVER,
+];
+
 /// The nearest ANSI color that carries a hue. A pale violet can sit a
 /// hair closer to the terminal's gray than to cyan, but dropping the
 /// hue reads worse than the extra distance.
@@ -210,6 +272,21 @@ impl Depth {
     /// or below this depth is left alone: reset, an ANSI color, a
     /// palette index this depth has.
     pub fn fit(self, color: Color) -> Color {
+        if self == Self::Mono {
+            return match color {
+                Color::Rgb(r, g, b) => {
+                    let lab = Lab::of([r, g, b]);
+                    if lab.chroma() < CHROMA_FLOOR && lab.l < MONO_DIM {
+                        Color::DarkGray
+                    } else {
+                        Color::Reset
+                    }
+                }
+                // reset, an ANSI color and a palette index are no color
+                // escape beyond what a monochrome terminal already shows
+                other => other,
+            };
+        }
         match self.index(color) {
             Some(index) if index < 16 => ANSI[index],
             Some(index) => Color::Indexed(index as u8),
@@ -217,10 +294,35 @@ impl Depth {
         }
     }
 
+    /// A whole style at this depth: every color through [`Self::fit`].
+    /// Under [`Depth::Mono`] no background survives the strip, so the
+    /// backgrounds are dropped and a highlight ground turns into
+    /// `REVERSED` — the selection stays visible without a color — and
+    /// `DIM` is removed rather than passed on.
+    pub fn fit_style(self, style: ratatui::style::Style) -> ratatui::style::Style {
+        use ratatui::style::Modifier;
+        let mut out = Style {
+            fg: style.fg.map(|c| self.fit(c)),
+            bg: style.bg.map(|c| self.fit(c)),
+            underline_color: style.underline_color.map(|c| self.fit(c)),
+            add_modifier: style.add_modifier,
+            sub_modifier: style.sub_modifier,
+        };
+        if self == Self::Mono {
+            let highlighted = style.bg.is_some_and(|c| HIGHLIGHT_GROUNDS.contains(&c));
+            out.bg = None;
+            if highlighted {
+                out.add_modifier |= Modifier::REVERSED;
+            }
+            out.add_modifier -= Modifier::DIM;
+        }
+        out
+    }
+
     /// The palette index `color` becomes at this depth; `None` when it
     /// goes out as it is.
     fn index(self, color: Color) -> Option<usize> {
-        if self == Self::TrueColor {
+        if matches!(self, Self::TrueColor | Self::Mono) {
             return None;
         }
         let rgb = match color {
@@ -255,6 +357,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use ratatui::style::Modifier;
 
     /// Relative luminance, for the contrast between a text and its surface.
     fn luminance(rgb: [u8; 3]) -> f32 {
@@ -312,6 +415,150 @@ mod tests {
         assert_eq!(depth_from(Some("screen"), None), Depth::Sixteen);
         assert_eq!(depth_from(Some("linux"), None), Depth::Sixteen);
         assert_eq!(depth_from(None, None), Depth::Sixteen);
+    }
+
+    #[test]
+    fn depth_from_env_reads_no_color_and_the_windows_terminals() {
+        // NO_COLOR: present and not empty, whatever the value
+        assert_eq!(
+            depth_from_env(None, None, Some("1"), None, None, None),
+            Depth::Mono
+        );
+        assert_eq!(
+            depth_from_env(None, None, Some("false"), None, None, None),
+            Depth::Mono
+        );
+        // empty does not count
+        assert_eq!(
+            depth_from_env(None, None, Some(""), None, None, None),
+            Depth::Sixteen
+        );
+        // Windows Terminal, ConEmu by termenv's rule
+        assert_eq!(
+            depth_from_env(None, None, None, Some("{guid}"), None, None),
+            Depth::TrueColor
+        );
+        assert_eq!(
+            depth_from_env(None, None, None, None, Some("ON"), None),
+            Depth::TrueColor
+        );
+        assert_eq!(
+            depth_from_env(None, None, None, None, Some("on"), None),
+            Depth::TrueColor
+        );
+        assert_eq!(
+            depth_from_env(None, None, None, None, Some("1"), None),
+            Depth::TrueColor
+        );
+        assert_eq!(
+            depth_from_env(None, None, None, None, Some("OFF"), None),
+            Depth::Sixteen
+        );
+        assert_eq!(
+            depth_from_env(None, None, None, Some(""), None, None),
+            Depth::Sixteen
+        );
+        // ANSICON caps even a truecolor announcement
+        assert_eq!(
+            depth_from_env(None, Some("truecolor"), None, None, None, Some("x")),
+            Depth::Sixteen
+        );
+        assert_eq!(
+            depth_from_env(Some("xterm-256color"), None, None, None, None, Some("")),
+            Depth::TwoFiftySix
+        );
+        // precedence: NO_COLOR over ANSICON over truecolor
+        assert_eq!(
+            depth_from_env(None, Some("truecolor"), Some("1"), None, None, Some("x")),
+            Depth::Mono
+        );
+        // without the new variables this is `depth_from`
+        for (term, colorterm) in [
+            (Some("xterm-256color"), Some("truecolor")),
+            (Some("screen"), Some("1")),
+            (None, None),
+            (Some("xterm-direct"), None),
+        ] {
+            assert_eq!(
+                depth_from_env(term, colorterm, None, None, None, None),
+                depth_from(term, colorterm)
+            );
+        }
+    }
+
+    const MONO_PALETTES: [(Color, Color); 7] = [
+        (crate::palette::FAINT, Color::DarkGray),
+        (crate::palette::BORDER, Color::DarkGray),
+        (crate::palette::CHIP_FG, Color::DarkGray),
+        (crate::palette::FG, Color::Reset),
+        (crate::palette::STRONG, Color::Reset),
+        (crate::palette::ACCENT, Color::Reset),
+        (crate::palette::META, Color::Reset),
+    ];
+
+    #[test]
+    fn mono_keeps_a_dim_neutral_and_reset_the_rest() {
+        for (color, want) in MONO_PALETTES {
+            assert_eq!(Depth::Mono.fit(color), want, "{color:?}");
+        }
+        assert_eq!(Depth::Mono.fit(Color::Reset), Color::Reset);
+        assert_eq!(Depth::Mono.fit(Color::Red), Color::Red);
+        assert_eq!(Depth::Mono.fit(Color::Indexed(203)), Color::Indexed(203));
+        for color in [Color::Rgb(1, 2, 3), Color::White, Color::Indexed(1)] {
+            assert_eq!(Depth::TrueColor.fit(color), color);
+        }
+    }
+
+    #[test]
+    fn mono_style_drops_backgrounds_and_reverses_the_highlights() {
+        for ground in [
+            crate::palette::SEL_BG,
+            crate::palette::BG_SELECT,
+            crate::palette::BG_HOVER,
+        ] {
+            let out = Depth::Mono.fit_style(
+                Style::new()
+                    .fg(crate::palette::SEL_FG)
+                    .bg(ground)
+                    .add_modifier(Modifier::BOLD),
+            );
+            assert_eq!(out.bg, None);
+            assert!(out.add_modifier.contains(Modifier::REVERSED), "{ground:?}");
+            assert!(out.add_modifier.contains(Modifier::BOLD));
+            assert_eq!(out.fg, Some(Color::Reset));
+        }
+        // a surface is just dropped, and dim never comes out
+        let plain = Depth::Mono.fit_style(
+            Style::new()
+                .bg(crate::palette::BG)
+                .fg(crate::palette::FAINT)
+                .add_modifier(Modifier::DIM),
+        );
+        assert_eq!(plain.bg, None);
+        assert!(!plain.add_modifier.contains(Modifier::DIM));
+        assert_eq!(plain.fg, Some(Color::DarkGray));
+        // true color returns the style as it is; fewer colors fit each field and add nothing
+        let full = Style::new()
+            .fg(Color::Rgb(192, 163, 255))
+            .bg(crate::palette::SEL_BG)
+            .underline_color(crate::palette::BG);
+        assert_eq!(Depth::TrueColor.fit_style(full), full);
+        let out = Depth::Sixteen.fit_style(full);
+        assert_eq!(out.fg, Some(Depth::Sixteen.fit(full.fg.unwrap())));
+        assert_eq!(out.bg, Some(Depth::Sixteen.fit(crate::palette::SEL_BG)));
+        assert_eq!(
+            out.underline_color,
+            Some(Depth::Sixteen.fit(crate::palette::BG))
+        );
+        for depth in [
+            Depth::TrueColor,
+            Depth::TwoFiftySix,
+            Depth::Sixteen,
+            Depth::Mono,
+        ] {
+            assert!(!depth.fit_style(full).add_modifier.contains(Modifier::DIM));
+            assert_eq!(depth.fit_style(Style::new()), Style::new());
+        }
     }
 
     #[test]
@@ -430,7 +677,7 @@ mod tests {
         assert_eq!(Depth::Sixteen.fit(Color::Indexed(3)), Color::Indexed(3));
         assert_eq!(Depth::Sixteen.fit(Color::Indexed(203)), Color::LightRed);
         assert_eq!(Depth::Sixteen.fit(Color::Rgb(255, 95, 95)), Color::LightRed);
-        for depth in [Depth::TwoFiftySix, Depth::Sixteen] {
+        for depth in [Depth::TwoFiftySix, Depth::Sixteen, Depth::Mono] {
             assert_eq!(depth.fit(Color::Reset), Color::Reset);
             assert_eq!(depth.fit(Color::Cyan), Color::Cyan);
         }

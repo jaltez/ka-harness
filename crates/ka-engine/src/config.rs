@@ -2904,11 +2904,61 @@ pub fn save_project_sandbox_grants(
     Some(path)
 }
 
-/// The user config layer path (`~/.config/ka/ka.toml`, XDG-aware).
-/// Upsert an API key into `~/.config/ka/.env` (created 0600) and the
+thread_local! {
+    /// Where the user-layer *writers* land for this thread: `None` is
+    /// the real layer, `Some(dir)` the redirect [`set_user_config_override`]
+    /// installed.
+    static USER_CONFIG_WRITE_DIR: std::cell::RefCell<Option<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Redirect the user-layer writers — [`save_user_settings`] and
+/// [`save_api_key`] — to `dir` for this thread; `None` restores the
+/// real location. The `--ephemeral` and `--ignore-user-config` harness
+/// paths install it: a session told to leave no trace (or to skip the
+/// user layer) must never rewrite the real `~/.config/ka/ka.toml`,
+/// `ka.schema.json` or `.env` from a `/settings` save or an api-key
+/// prompt. Readers are deliberately untouched — [`user_config_path`]
+/// keeps resolving the real layer, so an ephemeral run still starts
+/// with the user's model, theme and keys. Same thread-local shape as
+/// `ka_strand::set_data_dir_override` (the current-thread runtime runs
+/// every task, the engine's command loop included, on the calling
+/// thread).
+pub fn set_user_config_override(dir: Option<std::path::PathBuf>) {
+    USER_CONFIG_WRITE_DIR.with(|o| *o.borrow_mut() = dir);
+}
+
+/// The user config layer path (`~/.config/ka/ka.toml`, XDG-aware) —
+/// what the config chain READS.
+pub fn user_config_path() -> std::path::PathBuf {
+    user_config_dir().join("ka.toml")
+}
+
+/// The directory holding the user layer (`~/.config/ka`): the parent
+/// of [`user_config_path`], where `--profile` files and themes live.
+pub fn user_config_dir() -> std::path::PathBuf {
+    std::env::var("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|_| std::env::var("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        .join("ka")
+}
+
+/// Where the user-layer WRITERS land: `ka.toml` under the redirect dir
+/// when [`set_user_config_override`] is active (its `.env` and
+/// `ka.schema.json` siblings follow), else the real layer.
+pub fn user_config_write_path() -> std::path::PathBuf {
+    match USER_CONFIG_WRITE_DIR.with(|o| o.borrow().clone()) {
+        Some(dir) => dir.join("ka.toml"),
+        None => user_config_path(),
+    }
+}
+
+/// Upsert an API key into the user layer's `.env` (`~/.config/ka/.env`,
+/// created 0600 — or the [`set_user_config_override`] redirect) and the
 /// live dotenv layer, so the key works immediately without a restart.
 pub fn save_api_key(env_var: &str, value: &str) -> std::io::Result<std::path::PathBuf> {
-    let path = user_config_path().with_file_name(".env");
+    let path = user_config_write_path().with_file_name(".env");
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -2937,16 +2987,9 @@ pub fn save_api_key(env_var: &str, value: &str) -> std::io::Result<std::path::Pa
     Ok(path)
 }
 
-pub fn user_config_path() -> std::path::PathBuf {
-    std::env::var("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|_| std::env::var("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("ka/ka.toml")
-}
-
 /// Persist default settings to the user layer, preserving unrelated keys
-/// (rules, hooks, roles) from an existing file. Returns the path written.
+/// (rules, hooks, roles) from an existing file. Returns the path written
+/// — the real layer, or the [`set_user_config_override`] redirect.
 pub fn save_user_settings(
     model: Option<&str>,
     effort: Option<Effort>,
@@ -2954,7 +2997,14 @@ pub fn save_user_settings(
     mouse: Option<&str>,
     features: Option<&[String]>,
 ) -> Result<std::path::PathBuf, String> {
-    save_settings_to(&user_config_path(), model, effort, mode, mouse, features)
+    save_settings_to(
+        &user_config_write_path(),
+        model,
+        effort,
+        mode,
+        mouse,
+        features,
+    )
 }
 
 /// [`save_user_settings`] against an explicit path (tests, layers).
@@ -3388,6 +3438,51 @@ mod tests {
         assert!(Config::parse_layer("[update]\ncheck = \"of\"\n", "t").is_err());
         // unknown keys in [update] stay hard errors
         assert!(Config::parse_layer("[update]\nchek = \"off\"\n", "t").is_err());
+    }
+
+    /// The `--ephemeral` / `--ignore-user-config` redirect: both session
+    /// writers follow it, the schema sidecar follows the layer, and the
+    /// read path never moves.
+    #[test]
+    fn user_config_writers_follow_the_override() {
+        let dir = std::env::temp_dir().join(format!("ka-cfg-override-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = user_config_path();
+        assert_eq!(
+            user_config_write_path(),
+            real,
+            "no redirect: writers hit the real layer"
+        );
+        let throwaway = dir.join("config");
+        set_user_config_override(Some(throwaway.clone()));
+        // the read path is untouched: an ephemeral run still reads the user's layer
+        assert_eq!(user_config_path(), real);
+        assert_eq!(user_config_write_path(), throwaway.join("ka.toml"));
+        let saved = save_user_settings(Some("a/x"), None, None, Some("native"), None).unwrap();
+        assert_eq!(saved, throwaway.join("ka.toml"));
+        let text = std::fs::read_to_string(&saved).unwrap();
+        let layer = Config::parse_layer(&text, "redirect").unwrap();
+        assert_eq!(layer.model.as_deref(), Some("a/x"));
+        assert_eq!(layer.tui.mouse, Some(MouseMode::Native));
+        assert!(
+            throwaway.join("ka.schema.json").is_file(),
+            "the schema sidecar follows the layer into the redirect"
+        );
+        let key = save_api_key("KA_OVERRIDE_TEST_KEY", "v").unwrap();
+        assert_eq!(key, throwaway.join(".env"));
+        assert!(
+            std::fs::read_to_string(&key)
+                .unwrap()
+                .contains("KA_OVERRIDE_TEST_KEY=v")
+        );
+        set_user_config_override(None);
+        assert_eq!(
+            user_config_write_path(),
+            real,
+            "cleared: back to the real layer"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

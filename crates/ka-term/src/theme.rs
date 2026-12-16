@@ -239,8 +239,8 @@ pub fn theme_dirs(cwd: &Path, project_trusted: bool) -> Vec<PathBuf> {
     if project_trusted {
         dirs.push(ka_engine::project_root(cwd).join(".ka/themes"));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let mut dir = PathBuf::from(home);
+    if let Some(home) = crate::home_dir() {
+        let mut dir = home;
         dir.extend([".config", "ka", "themes"]);
         dirs.push(dir);
     }
@@ -360,39 +360,121 @@ pub fn surface_trusted(cwd: &Path) -> bool {
     ka_engine::trust::project_trusted(&ka_engine::project_root(cwd))
 }
 
-/// The layered `[tui]`/`[keybindings]` config the surface applies at
-/// startup: defaults < user `~/.config/ka/ka.toml` < project
-/// `.ka/ka.toml` (only when the project is trusted). The main binary
-/// owns the richer chain (profiles, `--config`, env layer); the TUI
-/// only ever needs these two files.
-pub fn surface_config(cwd: &Path) -> Result<ka_engine::Config, String> {
-    let project = surface_trusted(cwd);
-    let user = ka_engine::config::user_config_path();
-    let project_path = ka_engine::project_root(cwd).join(".ka/ka.toml");
-    let mut cfg = ka_engine::Config::default();
-    for path in [Some(user), project.then_some(project_path)]
-        .into_iter()
-        .flatten()
-    {
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        };
-        let layer = ka_engine::Config::parse_layer(&text, &path.display().to_string())
-            .map_err(|e| e.to_string())?;
-        // Merged layers re-validate (cross-field invariants like
-        // classifier thresholds): a broken overlay fails the surface
-        // load loudly instead of silently changing gate behavior.
-        cfg.overlay_checked(layer).map_err(|e| e.to_string())?;
+/// The config the surface reads for itself: the WHOLE chain the main
+/// binary resolved for the engine — defaults < user (unless
+/// `--ignore-user-config`) < `--profile` < project < `--config` files <
+/// `KA_*` env (`KA_TUI__MOUSE=native`) < flags — handed to
+/// `ka_term::tui::run`, so every layer that shapes the engine shapes
+/// the screen identically: `[tui]` (theme, title, mouse, status line,
+/// notifications, diff dock), `[keybindings]`, and the tables the
+/// read-only panels print (`/hooks`, `/permissions`, `/doctor`). A
+/// surface with no harness behind it takes [`SurfaceConfig::load`],
+/// which sees the two files it can read on its own.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SurfaceConfig {
+    /// The resolved chain.
+    pub config: ka_engine::Config,
+}
+
+impl SurfaceConfig {
+    /// The resolved chain, as the engine loaded it.
+    pub fn from_config(cfg: &ka_engine::Config) -> Self {
+        Self {
+            config: cfg.clone(),
+        }
     }
-    Ok(cfg)
+
+    /// The merged `[tui]` table.
+    pub fn tui(&self) -> &ka_engine::config::Tui {
+        &self.config.tui
+    }
+
+    /// The merged `[keybindings]` table (action id → chord), when set.
+    pub fn keybindings(&self) -> Option<&std::collections::BTreeMap<String, String>> {
+        self.config.keybindings.as_ref()
+    }
+
+    /// Defaults < user `~/.config/ka/ka.toml` < project `.ka/ka.toml`
+    /// (only when the project is trusted) — the fallback for a surface
+    /// with no harness to resolve the chain for it.
+    pub fn load(cwd: &Path) -> Result<Self, String> {
+        let project = surface_trusted(cwd);
+        let user = ka_engine::config::user_config_path();
+        let project_path = ka_engine::project_root(cwd).join(".ka/ka.toml");
+        let mut cfg = ka_engine::Config::default();
+        for path in [Some(user), project.then_some(project_path)]
+            .into_iter()
+            .flatten()
+        {
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            };
+            let layer = ka_engine::Config::parse_layer(&text, &path.display().to_string())
+                .map_err(|e| e.to_string())?;
+            // Merged layers re-validate (cross-field invariants like
+            // classifier thresholds): a broken overlay fails the surface
+            // load loudly instead of silently changing gate behavior.
+            cfg.overlay_checked(layer).map_err(|e| e.to_string())?;
+        }
+        Ok(Self::from_config(&cfg))
+    }
+}
+
+/// The two-file fallback ([`SurfaceConfig::load`]) as the surface's
+/// config — what standalone ka-term surfaces (`ka board`) read.
+pub fn surface_config(cwd: &Path) -> Result<SurfaceConfig, String> {
+    SurfaceConfig::load(cwd)
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// The surface's slice of a resolved chain: the merged `[tui]` table
+    /// and `[keybindings]` come through as the engine saw them, so the
+    /// keyboard resolves from the same chords the harness validated.
+    #[test]
+    fn surface_config_slices_tui_and_keybindings_off_the_chain() {
+        let cfg = ka_engine::Config::parse_layer(
+            "[tui]\ntheme = \"solarized\"\nmouse = \"native\"\n\n[keybindings]\n\"popups.todos\" = \"alt+x\"\n\n[[hooks]]\nevent = \"pre_tool_use\"\ntool = \"bash\"\ncommand = \"guard.sh\"\n",
+            "test",
+        )
+        .unwrap();
+        let surface = SurfaceConfig::from_config(&cfg);
+        assert_eq!(surface.tui().theme.as_deref(), Some("solarized"));
+        assert_eq!(
+            surface.tui().mouse,
+            Some(ka_engine::config::MouseMode::Native)
+        );
+        assert!(!surface.config.effective_mouse_capture());
+        let todos = surface
+            .keybindings()
+            .and_then(|t| t.get("popups.todos"))
+            .map(String::as_str);
+        assert_eq!(todos, Some("alt+x"));
+        let bindings = crate::keys::Bindings::resolve(surface.keybindings()).unwrap();
+        assert_eq!(bindings.display("popups.todos"), "alt+x");
+        // the read-only panels read the same chain: /hooks prints the
+        // profile's [[hooks]] row exactly as the engine's hooks see it
+        assert_eq!(surface.config.hooks.len(), 1);
+        assert!(
+            crate::panels::hooks_rows(&surface.config, Path::new("/nonexistent-ka"))
+                .iter()
+                .any(|row| row.contains("guard.sh"))
+        );
+        // nothing set: the plain defaults, and the default keyboard
+        let bare = SurfaceConfig::from_config(&ka_engine::Config::default());
+        assert_eq!(bare, SurfaceConfig::default());
+        assert_eq!(
+            crate::keys::Bindings::resolve(bare.keybindings())
+                .unwrap()
+                .display("popups.todos"),
+            "alt+o"
+        );
+    }
 
     #[test]
     fn parse_color_reads_hex_and_index() {

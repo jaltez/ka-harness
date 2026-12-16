@@ -6837,11 +6837,7 @@ impl Voice {
         if let Some((command, analysis)) = &exec {
             if let Some(stop) = hardstop(command, analysis) {
                 return Gate::Ask {
-                    question: format!(
-                        "HARDSTOP — {}: `{command}`. Proceed anyway?{}",
-                        stop.reason,
-                        self.cost_suffix()
-                    ),
+                    question: format!("HARDSTOP — {}: `{command}`. Proceed anyway?", stop.reason),
                     reviewable: false,
                     kind: AskKind::Unbypassable,
                 };
@@ -7070,10 +7066,7 @@ use /build to switch to implementation"
         match self.mode {
             ka_protocol::Mode::Allow => Gate::Allow,
             ka_protocol::Mode::Readonly => Gate::Ask {
-                question: format!(
-                    "plan mode: run `{command}`? (build with /build){}",
-                    self.cost_suffix()
-                ),
+                question: format!("plan mode: run `{command}`? (build with /build)"),
                 reviewable: false,
                 kind: AskKind::Scoped,
             },
@@ -7081,11 +7074,9 @@ use /build to switch to implementation"
             // ask_gate renders the dont-ask deny
             ka_protocol::Mode::AcceptEdits
             | ka_protocol::Mode::Ask
-            | ka_protocol::Mode::DontAsk => self.ask_gate(
-                format!("run `{command}`?{}", self.cost_suffix()),
-                true,
-                AskKind::Scoped,
-            ),
+            | ka_protocol::Mode::DontAsk => {
+                self.ask_gate(format!("run `{command}`?"), true, AskKind::Scoped)
+            }
         }
     }
 
@@ -7158,35 +7149,6 @@ use /build to switch to implementation"
             reviewable,
             kind,
         }
-    }
-
-    /// One-line cost estimate appended to exec-tier permission asks:
-    /// current context (chars/ratio) billed at the catalog's input
-    /// price plus an assumed 2 048 output tokens at its output price.
-    /// Empty for unpriced models (pricing honesty: no fake numbers).
-    fn cost_suffix(&self) -> String {
-        let Some(selector) = self.model_selector.as_deref() else {
-            return String::new();
-        };
-        let Ok(parsed) = ka_dialect::parse_selector(selector) else {
-            return String::new();
-        };
-        let Some(dialect) = self.catalog.get(&parsed.model_id()) else {
-            return String::new();
-        };
-        if !dialect.priced {
-            return String::new();
-        }
-        let ratio = if self.ratio > 0.0 { self.ratio } else { 4.0 };
-        let mut ctx_tokens: u64 = self.history.iter().map(|m| message_tokens(m, ratio)).sum();
-        // the digest rides in the system prompt, not history — it counts
-        // toward billed context too
-        if let Some(digest) = &self.digest {
-            ctx_tokens += (digest.len() as f64 / ratio).ceil() as u64;
-        }
-        let est = ctx_tokens as f64 / 1_000_000.0 * dialect.price.input_per_mtok
-            + 2048.0 / 1_000_000.0 * dialect.price.output_per_mtok;
-        format!(" (rough est. ≈ ${est:.3} — pricing is per-Mtok catalog data)")
     }
 }
 
@@ -9077,11 +9039,12 @@ pub(crate) fn format_model_meter(reading: &MeterReading) -> String {
 }
 
 /// Short argument summary for [`Event::CallStarted`] transcript headers:
-/// bash → the model's `description` (≤24 cols) followed by the start of
-/// the command (≤20), so a label never hides what actually runs; file
-/// tools → the path's last segment (≤32), searches → the pattern (≤32),
+/// bash → the model's `description` (≤40 cols) followed by the start of
+/// the command (≤53), so a label never hides what actually runs; file
+/// tools → the path's last segment (≤64), searches → the pattern (≤64),
 /// anything else empty (the header shows the bare tool name). Control
-/// characters never reach the header.
+/// characters never reach the header. A truncated value ends in `…`
+/// in place of its last kept character, so no part exceeds its cap.
 pub(crate) fn call_detail(tool: &str, arguments: &serde_json::Value) -> String {
     let str_arg = |key: &str| arguments.get(key).and_then(serde_json::Value::as_str);
     let flat = |s: &str| {
@@ -9093,14 +9056,22 @@ pub(crate) fn call_detail(tool: &str, arguments: &serde_json::Value) -> String {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let head = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+    let head = |s: &str, n: usize| {
+        if s.chars().count() <= n {
+            s.to_string()
+        } else {
+            let mut kept: String = s.chars().take(n - 1).collect();
+            kept.push('…');
+            kept
+        }
+    };
     match tool {
         "bash" => {
             let description = str_arg("description").map(flat).filter(|d| !d.is_empty());
             let command = str_arg("command").map(flat).filter(|c| !c.is_empty());
             match (description, command) {
-                (Some(d), Some(c)) => format!("{} · {}", head(&d, 24), head(&c, 20)),
-                (Some(d), None) | (None, Some(d)) => head(&d, 48),
+                (Some(d), Some(c)) => format!("{} · {}", head(&d, 40), head(&c, 53)),
+                (Some(d), None) | (None, Some(d)) => head(&d, 96),
                 (None, None) => String::new(),
             }
         }
@@ -9109,13 +9080,13 @@ pub(crate) fn call_detail(tool: &str, arguments: &serde_json::Value) -> String {
             if paths.len() > 1 {
                 let first = flat(&paths[0]);
                 let base = first.rsplit('/').next().unwrap_or(&first);
-                format!("{} files ({}, …)", paths.len(), head(base, 18))
+                format!("{} files ({}, …)", paths.len(), head(base, 40))
             } else {
                 paths
                     .first()
                     .map(|p| {
                         let clean = flat(p);
-                        head(clean.rsplit('/').next().unwrap_or(&clean), 32)
+                        head(clean.rsplit('/').next().unwrap_or(&clean), 64)
                     })
                     .unwrap_or_default()
             }
@@ -9123,15 +9094,15 @@ pub(crate) fn call_detail(tool: &str, arguments: &serde_json::Value) -> String {
         "write" | "read" => str_arg("path")
             .map(|p| {
                 let clean = flat(p);
-                head(clean.rsplit('/').next().unwrap_or(&clean), 32)
+                head(clean.rsplit('/').next().unwrap_or(&clean), 64)
             })
             .unwrap_or_default(),
         "glob" | "grep" => str_arg("pattern")
-            .map(|p| head(&flat(p), 32))
+            .map(|p| head(&flat(p), 64))
             .unwrap_or_default(),
         "code_map" => str_arg("symbol")
             .or_else(|| str_arg("path"))
-            .map(|p| head(&flat(p), 32))
+            .map(|p| head(&flat(p), 64))
             .unwrap_or_default(),
         _ => String::new(),
     }
@@ -10001,22 +9972,60 @@ mod tests {
     #[test]
     fn call_detail_summarizes_head_path_and_pattern() {
         use serde_json::json;
-        // bash: multiline command flattened, capped at 48
+        // a truncation ends in `…` over its last kept character: exactly
+        // the cap wide, never wider
+        let trunc = |s: &str, cap: usize| {
+            assert_eq!(s.chars().count(), cap, "{s:?}");
+            assert!(s.ends_with('…'), "{s:?}");
+            assert!(!s[..s.len() - '…'.len_utf8()].chars().any(char::is_control));
+        };
+        // bash: multiline command flattened, single values capped at 96
         let d = call_detail("bash", &json!({"command": "echo  a\nb\nc"}));
         assert_eq!(d, "echo a b c");
-        let long = call_detail("bash", &json!({"command": "x".repeat(60)}));
-        assert_eq!(long.chars().count(), 48);
-        // file tools: last path segment, capped at 32
+        // 60 chars fits under 96 untouched
+        let fits = call_detail("bash", &json!({"command": "x".repeat(60)}));
+        assert_eq!(fits, "x".repeat(60));
+        let long = call_detail("bash", &json!({"command": "x".repeat(200)}));
+        trunc(&long, 96);
+        assert_eq!(long, format!("{}…", "x".repeat(95)));
+        // file tools: last path segment, capped at 64
         assert_eq!(
             call_detail("edit", &json!({"path": "src/deep/lib/mod.rs"})),
             "mod.rs"
         );
         assert_eq!(call_detail("read", &json!({"path": "/a/b.rs"})), "b.rs");
-        // searches: pattern
+        let seg = call_detail(
+            "read",
+            &json!({"path": format!("/a/{}.rs", "y".repeat(80))}),
+        );
+        trunc(&seg, 64);
+        let code_map = call_detail("code_map", &json!({"symbol": "s".repeat(100)}));
+        trunc(&code_map, 64);
+        // multi-edit batch: first base name capped at 40
+        let batch = call_detail(
+            "edit",
+            &json!({"edits": [{"path": "/a/one.rs"}, {"path": "/b/two.rs"}]}),
+        );
+        assert_eq!(batch, "2 files (one.rs, …)");
+        let long_base = call_detail(
+            "edit",
+            &json!({"edits": [
+                {"path": format!("/a/{}.rs", "z".repeat(90))},
+                {"path": "/b/two.rs"}
+            ]}),
+        );
+        assert!(long_base.starts_with("2 files ("), "{long_base}");
+        let base = long_base
+            .trim_start_matches("2 files (")
+            .trim_end_matches(", …)");
+        assert_eq!(base, format!("{}…", "z".repeat(39)));
+        // searches: pattern, capped at 64
         assert_eq!(
             call_detail("grep", &json!({"pattern": "foo.*bar"})),
             "foo.*bar"
         );
+        let pattern_long = call_detail("glob", &json!({"pattern": "p".repeat(65)}));
+        trunc(&pattern_long, 64);
         // path and pattern are flattened too: a model-chosen ESC must not
         // reach the TUI header as a control sequence
         assert_eq!(
@@ -10035,8 +10044,28 @@ mod tests {
                 "bash",
                 &json!({"command": "cargo test --workspace", "description": "Run the test suite"})
             ),
-            "Run the test suite · cargo test --workspa"
+            "Run the test suite · cargo test --workspace"
         );
+        // two-part bash: a 40-char label is kept whole, a longer one is
+        // cut at 40 with `…`; the command part caps at 53 the same way
+        let two_part = |description: &str, command: &str| {
+            call_detail(
+                "bash",
+                &json!({"command": command, "description": description}),
+            )
+        };
+        let label40 = "d".repeat(40);
+        let cmd = "c".repeat(53);
+        assert_eq!(two_part(&label40, &cmd), format!("{label40} · {cmd}"));
+        assert_eq!(
+            two_part(&"d".repeat(41), "ls"),
+            format!("{}… · ls", "d".repeat(39))
+        );
+        let cut = two_part("label", &"c".repeat(54));
+        assert_eq!(cut, format!("label · {}…", "c".repeat(52)));
+        assert_eq!(cut.chars().count(), 5 + 3 + 53);
+        // the whole detail stays within 96
+        assert!(cut.chars().count() <= 96);
         assert_eq!(
             call_detail("bash", &json!({"command": "ls -la", "description": "   "})),
             "ls -la"
@@ -11894,7 +11923,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exec_ask_appends_cost_estimate_for_priced_models_only() {
+    async fn command_asks_carry_no_dollar_estimate() {
         struct WantsBash;
         impl Speaker for WantsBash {
             fn speak<'a>(
@@ -11936,6 +11965,12 @@ mod tests {
         let mut voice = Voice::new(priced, dir.clone(), ka_protocol::Mode::Ask, 5)
             .with_speaker(Wire::OpenaiChat, std::sync::Arc::new(WantsBash));
         let mut guards = GuardRuntime::default();
+        // the figure estimated the next model step, not this local command
+        let no_estimate = |ask: &str| {
+            assert!(!ask.contains("est."), "no estimate in ask: {ask}");
+            assert!(!ask.contains('$'), "no dollar figure in ask: {ask}");
+            assert!(ask.contains("run `touch priced-marker`?"), "{ask}");
+        };
         // choice 2 = deny: the ask text is what we assert on
         let (events, _) = drive_turn(&mut voice, &mut guards, "run it", Some(2)).await;
         let ask_text = events
@@ -11945,12 +11980,9 @@ mod tests {
                 _ => None,
             })
             .expect("exec ask fired");
-        assert!(
-            ask_text.contains("rough est. ≈ $"),
-            "priced model ask carries the estimate: {ask_text}"
-        );
+        no_estimate(&ask_text);
 
-        // unpriced row: no estimate, identical question otherwise
+        // unpriced row: the same question, still no estimate
         let unpriced = Catalog::parse(
             "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 1000\n",
         )
@@ -11965,10 +11997,8 @@ mod tests {
                 _ => None,
             })
             .expect("ask fired");
-        assert!(
-            !ask2.contains("rough est."),
-            "unpriced model must not show an estimate: {ask2}"
-        );
+        no_estimate(&ask2);
+        assert_eq!(ask2, ask_text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1240,7 +1240,7 @@ fn tasks_roster_feeds_pill_and_cost() {
     let rows = vec![
         "t-3  running   12s  scout — summarize$0.1234".to_string(),
         "t-4  done      5s  task — merge".to_string(),
-        "job-1`  running  make".to_string(),
+        "job-1  running  make".to_string(),
         "dap 7  running  breakpoints in 1 file(s)".to_string(),
     ];
     assert_eq!(pill_counts(&rows), (1, 1, 1));
@@ -1562,6 +1562,9 @@ fn plain_render_contract() {
         options: vec!["allow".into(), "deny".into()],
         selected: 0,
         detail: None,
+        offset: 0,
+        expanded: false,
+        queued: 0,
     };
     let rows = ask_lines(&ask);
     assert!(rows.contains(&"> 1. allow".to_string()), "{rows:?}");

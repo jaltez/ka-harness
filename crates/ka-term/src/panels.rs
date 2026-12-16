@@ -1,6 +1,7 @@
 //! Read-only management panels (TUI-18): `/hooks`, `/permissions`,
 //! `/doctor`. Every row is a fact the surface can actually see — the
-//! layered ka.toml files the TUI reads (user + trusted project) and
+//! config chain the harness resolved for this session (every layer the
+//! engine itself loaded: user, profile, project, `--config`, env) and
 //! live session state. Nothing probes the network here: the doctor
 //! CLI owns those checks, the TUI panel states that out of scope at
 //! the bottom.
@@ -12,7 +13,7 @@ use std::path::Path;
 pub fn hooks_rows(cfg: &ka_engine::Config, cwd: &Path) -> Vec<String> {
     let mut rows = Vec::new();
     if cfg.hooks.is_empty() {
-        rows.push("(no [[hooks]] in the ka.toml layers the TUI reads)".to_string());
+        rows.push("(no [[hooks]] in the config this session loaded)".to_string());
     } else {
         rows.push("config hooks ([[hooks]], first listed runs first)".to_string());
         for h in &cfg.hooks {
@@ -43,8 +44,8 @@ pub fn hooks_rows(cfg: &ka_engine::Config, cwd: &Path) -> Vec<String> {
         }
     }
     rows.push(String::new());
-    rows.push("sources: user + trusted-project ka.toml; profile/CLI".to_string());
-    rows.push("layers stay engine-side and are not shown here".to_string());
+    rows.push("sources: the config chain the engine loaded (user, profile,".to_string());
+    rows.push("project, --config, env) — the layers its hooks run on".to_string());
     rows
 }
 
@@ -75,9 +76,23 @@ fn file_state(path: &Path) -> FileState {
 }
 
 fn short(path: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    path.strip_prefix(&home)
-        .map(|r| format!("~{r}"))
+    short_with(crate::home_dir().as_deref(), path)
+}
+
+/// `path` as `~` plus what is under `home`. Without a home the path is
+/// shown as it is: a text prefix of "" would have turned every path
+/// into `~something`, and on Windows `~C:\\…`. The prefix is a path
+/// component, not shared text, so `/home/ux` is not under `/home/u`.
+fn short_with(home: Option<&Path>, path: &str) -> String {
+    let full = Path::new(path);
+    home.and_then(|home| full.strip_prefix(home).ok())
+        .map(|rest| {
+            if rest.as_os_str().is_empty() {
+                "~".to_string()
+            } else {
+                format!("~{}", Path::new("/").join(rest).display())
+            }
+        })
         .unwrap_or_else(|| path.to_string())
 }
 
@@ -284,6 +299,22 @@ mod tests {
         base.overlay_checked(layer)
             .expect("test layer merges into a valid config");
         base
+    }
+
+    #[test]
+    fn short_uses_the_home_directory_as_a_path_prefix() {
+        assert_eq!(short_with(None, "/home/u/x/y.rs"), "/home/u/x/y.rs");
+        assert_eq!(short_with(None, "C:\\Users\\u\\x.rs"), "C:\\Users\\u\\x.rs");
+        let home = Path::new("/home/u");
+        assert_eq!(short_with(Some(home), "/home/u/x/y.rs"), "~/x/y.rs");
+        assert_eq!(short_with(Some(home), "/home/u"), "~");
+        assert_eq!(short_with(Some(home), "/home/ux/y.rs"), "/home/ux/y.rs");
+        assert_eq!(short_with(Some(home), "/etc/x.rs"), "/etc/x.rs");
+        // a separator in the middle of the home path is still one component boundary
+        assert_eq!(
+            short_with(Some(Path::new("/home/u")), "/home/u//x.rs"),
+            "~/x.rs"
+        );
     }
 
     #[test]

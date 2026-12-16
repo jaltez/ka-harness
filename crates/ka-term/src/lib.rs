@@ -2,6 +2,7 @@
 //! decoding. The full TUI (transcript, editor, footer) lands in Phase 3 on
 //! top of ratatui; this crate keeps the input contract frozen and testable.
 
+use std::ffi::OsString;
 use std::io;
 
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -120,6 +121,22 @@ impl Drop for Terminal {
     }
 }
 
+/// The user's home directory: `$HOME`, else `$USERPROFILE`, else
+/// unknown. PowerShell and cmd on Windows set no `HOME`, so a lookup
+/// through `HOME` alone finds no user themes and no `~` paths there.
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    home_from(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"))
+}
+
+fn home_from(home: Option<OsString>, userprofile: Option<OsString>) -> Option<std::path::PathBuf> {
+    let set = |value: Option<OsString>| {
+        value
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    };
+    set(home).or_else(|| set(userprofile))
+}
+
 /// Current terminal size as (columns, rows).
 pub fn size() -> io::Result<(u16, u16)> {
     crossterm::terminal::size()
@@ -175,6 +192,31 @@ mod tests {
             map_key_event(&key(KeyCode::F(1), KeyModifiers::NONE)),
             Key::Other
         );
+    }
+
+    #[test]
+    fn home_is_home_then_userprofile() {
+        let home = Some(OsString::from("/home/u"));
+        let profile = Some(OsString::from("C:\\Users\\u"));
+        assert_eq!(
+            home_from(home.clone(), profile.clone()),
+            Some("/home/u".into())
+        );
+        // an empty HOME falls through to USERPROFILE
+        assert_eq!(
+            home_from(Some(OsString::new()), profile.clone()),
+            Some("C:\\Users\\u".into())
+        );
+        assert_eq!(
+            home_from(None, profile.clone()),
+            Some("C:\\Users\\u".into())
+        );
+        assert_eq!(home_from(home, None), Some("/home/u".into()));
+        assert_eq!(
+            home_from(Some(OsString::new()), Some(OsString::new())),
+            None
+        );
+        assert_eq!(home_from(None, None), None);
     }
 
     #[test]

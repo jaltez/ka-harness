@@ -498,6 +498,13 @@ pub fn ask_lines(ask: &PendingAsk) -> Vec<String> {
     }
     rows.push(String::new());
     rows.push("enter answers the marked option · esc denies".to_string());
+    if ask.queued > 0 {
+        rows.push(format!(
+            "{} more ask{} waiting behind this one",
+            ask.queued,
+            if ask.queued == 1 { "" } else { "s" }
+        ));
+    }
     rows
 }
 
@@ -592,6 +599,9 @@ mod tests {
             options: vec!["allow".into(), "always".into(), "deny".into()],
             selected: 1,
             detail: None,
+            offset: 0,
+            expanded: false,
+            queued: 0,
         };
         let rows = ask_lines(&ask);
         assert!(rows.contains(&"> 2. always".to_string()), "{rows:?}");

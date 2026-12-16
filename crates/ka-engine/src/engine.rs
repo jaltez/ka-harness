@@ -3570,7 +3570,7 @@ async fn handle_command(
                     crate::hands::jobs::JobState::Exited(c) => format!("exit {c}"),
                 };
                 let cmd: String = j.cmd.chars().take(60).collect();
-                rows.push(format!("job-{}`  {state}  {cmd}", j.id));
+                rows.push(format!("job-{}  {state}  {cmd}", j.id));
             }
             if let Some(debug) = &ctx.debug {
                 for s in debug.sessions() {
