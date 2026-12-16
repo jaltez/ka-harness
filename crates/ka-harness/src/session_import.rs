@@ -2,7 +2,8 @@
 //! ka strand so history recorded by other tools becomes browsable (and
 //! greppable/exportable) through ka's own store.
 //!
-//! Two formats, both append-only JSONL transcripts:
+//! Foreign agent session transcripts (JSONL, or a JSON document for
+//! `opencode`):
 //!
 //! - `claude` — Claude Code session files
 //!   (`~/.claude/projects/<encoded-cwd>/<uuid>.jsonl`). Each line carries
@@ -34,12 +35,21 @@
 //!   dropped, never fatal.
 //!
 //! The destination strand is created fresh with
-//! [`ka_strand::StrandFile::create`] + `set_persist(true)`; its first user
-//! message is one line of import metadata (origin, source file, date — no
-//! message content), followed by the mapped messages in chain order.
+//! [`ka_strand::StrandFile::create`] + `set_persist(true)`: one
+//! `Record::Custom` provenance record ([`IMPORT_META_NS`]: origin, source
+//! file, date, counts — no message content), then the mapped messages in
+//! chain order. Provenance rides outside the message stream on purpose:
+//! the first user message stays the user's own prompt, so the session
+//! title, `ka receipt` and `ka audit` read the conversation and never an
+//! import banner.
 //!
 //! Privacy: [`ImportReport`] carries counters and short aggregated notes
 //! only, never message content (transcripts are the user's private data).
+//!
+//! The exporters (`export_claude` / `export_codex` / `export_pi` /
+//! `export_opencode`) write the strand's active logical view — see
+//! [`active_view`]: rewound, collapsed, dropped and pre-edit content never
+//! leaves the strand.
 
 use std::path::{Path, PathBuf};
 
@@ -52,8 +62,8 @@ use ka_strand::{Role, StoredCall, StoredResult};
 pub struct ImportReport {
     /// The strand file that was created.
     pub path: PathBuf,
-    /// Records appended to the strand: 1 context line + every mapped
-    /// message.
+    /// Records appended to the strand: the provenance record + every
+    /// mapped message.
     pub records: usize,
     /// Source lines successfully mapped into strand messages.
     pub mapped: usize,
@@ -127,6 +137,11 @@ const MAX_SESSION_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum recursion depth when unwrapping nested Codex `output` envelopes.
 const MAX_CODEX_OUTPUT_DEPTH: usize = 16;
 
+/// Namespace of the provenance record every import appends right after the
+/// header: `x.ka.import_meta` with `format`, `source`, `date`, `messages`
+/// and `skipped` — counters and paths only, never message content.
+pub const IMPORT_META_NS: &str = "x.ka.import_meta";
+
 /// Import a foreign session transcript into a fresh ka strand for `cwd`.
 ///
 /// `format` is `"claude"`, `"codex"`, `"pi"`, or `"opencode"`; anything
@@ -152,7 +167,7 @@ pub fn import_session(format: &str, source: &Path, cwd: &Path) -> Result<ImportR
 }
 
 /// Materialize the parsed transcript as a new strand: header (written by
-/// `create`), one context line, then the mapped messages in order.
+/// `create`), one provenance record, then the mapped messages in order.
 fn write_strand(
     format: &str,
     source: &Path,
@@ -166,14 +181,21 @@ fn write_strand(
         )
     })?;
     strand.set_persist(true);
-    let context = format!(
-        "[imported session] origin: {format}; source: {}; date: {}; messages: {}",
-        source.display(),
-        ka_strand::now_rfc3339(),
-        outcome.mapped.len(),
-    );
+    // Provenance is a Custom record, not a message: it never becomes the
+    // session title, a receipt line, or an audit row.
+    let meta = ka_strand::Record::Custom {
+        id: ka_strand::new_record_id(),
+        ns: IMPORT_META_NS.to_string(),
+        data: serde_json::json!({
+            "format": format,
+            "source": source.display().to_string(),
+            "date": ka_strand::now_rfc3339(),
+            "messages": outcome.mapped.len(),
+            "skipped": outcome.skipped,
+        }),
+    };
     let mut all_records = Vec::with_capacity(1 + outcome.mapped.len());
-    all_records.push(to_record(MappedRecord::message(Role::User, context)));
+    all_records.push(meta);
     for mapped in outcome.mapped {
         all_records.push(to_record(mapped));
     }
@@ -1122,7 +1144,7 @@ pub fn parse_opencode(text: &str) -> Result<ParseOutcome, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Bidirectional session exporters (ka strand → claude | codex | pi JSONL)
+// Bidirectional session exporters (ka strand → claude | codex | pi | opencode)
 // ---------------------------------------------------------------------------
 
 /// Extract `(session_id, cwd, timestamp)` from the first `Record::Header`,
@@ -1140,16 +1162,114 @@ fn header_meta(records: &[ka_strand::Record]) -> (String, String, String) {
     )
 }
 
-/// Export ka strand records as Claude Code JSONL (`type: "user"|"assistant"`,
-/// `uuid`/`parentUuid` chain, `message.content` blocks for text, thinking,
-/// `tool_use`, and `tool_result`).
+/// The active logical replay view of a strand — what a resumed session
+/// puts back in front of the model, and the only thing the foreign
+/// exporters write:
+///
+/// - the digest summary still in effect (the last [`Record::Digest`]
+///   unless a [`Record::Boundary`] cleared it), then
+/// - the live context window ([`ka_strand::context_window`]): what a
+///   `Rewind` retracted, a `Boundary`/`Digest` collapsed, or a
+///   `ContextEdit` dropped is gone, and an edit's replacement stands in
+///   for the pre-edit original.
+///
+/// For a tool message an edit rewrites the result the model sees (the
+/// engine's replay rule): the first result carries the new text and the
+/// rest are trimmed — a trimmed tool output never exports at full size.
+fn active_view(records: &[ka_strand::Record]) -> (Option<String>, Vec<ka_strand::Record>) {
+    let mut digest = None;
+    for record in records {
+        match record {
+            ka_strand::Record::Digest { summary, .. } => digest = Some(summary.clone()),
+            ka_strand::Record::Boundary { .. } => digest = None,
+            _ => {}
+        }
+    }
+    // Original content by record id: an edited window entry differs from it.
+    let originals: std::collections::HashMap<&ka_protocol::RecordId, &str> = records
+        .iter()
+        .filter_map(|r| match r {
+            ka_strand::Record::Message { id, content, .. } => Some((id, content.as_str())),
+            _ => None,
+        })
+        .collect();
+    let mut window = ka_strand::context_window(records);
+    for record in &mut window {
+        let ka_strand::Record::Message {
+            id,
+            role,
+            content,
+            results,
+            ..
+        } = record
+        else {
+            continue;
+        };
+        let Some(original) = originals.get(id) else {
+            continue;
+        };
+        if *role != Role::Tool || *original == content.as_str() {
+            continue;
+        }
+        // The fold put the edit text in `content`; for a tool message the
+        // model sees it in the result instead.
+        if !results.is_empty() {
+            results[0].content = std::mem::take(content);
+            for extra in results.iter_mut().skip(1) {
+                extra.content = "[trimmed]".to_string();
+            }
+            *content = original.to_string();
+        }
+    }
+    (digest, window)
+}
+
+/// Export the active logical view as Claude Code JSONL
+/// (`type: "user"|"assistant"`, `uuid`/`parentUuid` chain, `message.content`
+/// blocks for text, thinking, `tool_use`, and `tool_result`). A digest
+/// summary in effect leads as a user line flagged `isCompactSummary` —
+/// Claude Code's own shape for a compaction.
 pub fn export_claude(records: &[ka_strand::Record]) -> String {
     let (session_id, cwd, ts) = header_meta(records);
+    let (digest, view) = active_view(records);
     let mut out = String::new();
     let mut parent_uuid: Option<String> = None;
     let mut seq = 0usize;
 
-    for record in records {
+    let mut emit = |role: &str, blocks: Vec<serde_json::Value>, compact_summary: bool| {
+        seq += 1;
+        let uuid = format!("ka-{seq:04}");
+        let mut line = serde_json::json!({
+            "type": role,
+            "uuid": uuid,
+            "parentUuid": parent_uuid,
+            "sessionId": session_id,
+            "cwd": cwd,
+            "timestamp": ts,
+            "message": {
+                "role": role,
+                "content": blocks,
+            }
+        });
+        if compact_summary {
+            line["isCompactSummary"] = serde_json::Value::Bool(true);
+        }
+        if let Ok(s) = serde_json::to_string(&line) {
+            out.push_str(&s);
+            out.push('\n');
+        }
+        parent_uuid = Some(uuid);
+    };
+
+    if let Some(summary) = &digest {
+        emit(
+            "user",
+            vec![serde_json::json!({ "type": "text", "text": summary })],
+            true,
+        );
+    }
+
+    for record in &view {
         let ka_strand::Record::Message {
             role,
             content,
@@ -1162,16 +1282,16 @@ pub fn export_claude(records: &[ka_strand::Record]) -> String {
             continue;
         };
 
-        let (line_type, msg_role, blocks) = match role {
+        match role {
             Role::User => {
                 if content.is_empty() {
                     continue;
                 }
-                (
-                    "user",
+                emit(
                     "user",
                     vec![serde_json::json!({ "type": "text", "text": content })],
-                )
+                    false,
+                );
             }
             Role::Assistant => {
                 let mut blocks = Vec::new();
@@ -1194,7 +1314,7 @@ pub fn export_claude(records: &[ka_strand::Record]) -> String {
                 if blocks.is_empty() {
                     continue;
                 }
-                ("assistant", "assistant", blocks)
+                emit("assistant", blocks, false);
             }
             Role::Tool => {
                 let mut blocks = Vec::new();
@@ -1212,40 +1332,24 @@ pub fn export_claude(records: &[ka_strand::Record]) -> String {
                 if blocks.is_empty() {
                     continue;
                 }
-                ("user", "user", blocks)
+                // tool results ride as `user` lines: Claude Code's own shape
+                emit("user", blocks, false);
             }
             Role::System => continue,
-        };
-
-        seq += 1;
-        let uuid = format!("ka-{seq:04}");
-        let line = serde_json::json!({
-            "type": line_type,
-            "uuid": uuid,
-            "parentUuid": parent_uuid,
-            "sessionId": session_id,
-            "cwd": cwd,
-            "timestamp": ts,
-            "message": {
-                "role": msg_role,
-                "content": blocks,
-            }
-        });
-        if let Ok(s) = serde_json::to_string(&line) {
-            out.push_str(&s);
-            out.push('\n');
         }
-        parent_uuid = Some(uuid);
     }
 
     out
 }
 
-/// Export ka strand records as Codex CLI rollout JSONL (`response_item`
-/// payloads for `message`, `reasoning`, `function_call`, and
-/// `function_call_output`).
+/// Export the active logical view as Codex CLI rollout JSONL
+/// (`response_item` payloads for `message`, `reasoning`, `function_call`,
+/// and `function_call_output`). A digest summary in effect rides as a user
+/// message — a `compacted` envelope line would only be skipped on the way
+/// back in.
 pub fn export_codex(records: &[ka_strand::Record]) -> String {
     let (session_id, cwd, ts) = header_meta(records);
+    let (digest, view) = active_view(records);
     let mut out = String::new();
 
     let meta = serde_json::json!({
@@ -1273,7 +1377,18 @@ pub fn export_codex(records: &[ka_strand::Record]) -> String {
         }
     };
 
-    for record in records {
+    if let Some(summary) = &digest {
+        push_item(
+            &mut out,
+            serde_json::json!({
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": summary }],
+            }),
+        );
+    }
+
+    for record in &view {
         let ka_strand::Record::Message {
             role,
             content,
@@ -1364,11 +1479,12 @@ pub fn export_codex(records: &[ka_strand::Record]) -> String {
     out
 }
 
-/// Export ka strand records as Pi / OMP JSONL (`type: "session"` header +
-/// `type: "message"` lines with `id`/`parentId`, `toolCall`, and
-/// `toolResult`).
+/// Export the active logical view as Pi / OMP JSONL (`type: "session"`
+/// header + `type: "message"` lines with `id`/`parentId`, `toolCall`, and
+/// `toolResult`). A digest summary in effect rides as a user message.
 pub fn export_pi(records: &[ka_strand::Record]) -> String {
     let (session_id, cwd, ts) = header_meta(records);
+    let (digest, view) = active_view(records);
     let mut out = String::new();
     let mut parent_id: Option<String> = None;
     let mut seq = 0usize;
@@ -1402,7 +1518,14 @@ pub fn export_pi(records: &[ka_strand::Record]) -> String {
         parent_id = Some(id);
     };
 
-    for record in records {
+    if let Some(summary) = &digest {
+        emit_msg(serde_json::json!({
+            "role": "user",
+            "content": [{ "type": "text", "text": summary }],
+        }));
+    }
+
+    for record in &view {
         let ka_strand::Record::Message {
             role,
             content,
@@ -1464,6 +1587,85 @@ pub fn export_pi(records: &[ka_strand::Record]) -> String {
     }
 
     out
+}
+
+/// Export the active logical view as an OpenCode session document — the
+/// `{"info": …, "messages": [{"info": {"role": …}, "parts": […]}]}` shape
+/// [`parse_opencode`] reads back: `text` and `reasoning` parts,
+/// `tool-invocation` parts for calls, and `tool` messages whose
+/// `tool_result` parts carry each result (keyed by call id, error flag
+/// kept). A digest summary in effect leads as a user message.
+pub fn export_opencode(records: &[ka_strand::Record]) -> String {
+    let (session_id, cwd, _ts) = header_meta(records);
+    let (digest, view) = active_view(records);
+    let text_part = |text: &str| serde_json::json!({ "type": "text", "text": text });
+    let role_name = |role: &Role| match role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+        Role::System => "system",
+    };
+    let mut messages = Vec::new();
+
+    if let Some(summary) = &digest {
+        messages.push(serde_json::json!({
+            "info": { "id": "ka-0000", "role": "user" },
+            "parts": [text_part(summary)],
+        }));
+    }
+
+    for (idx, record) in view.iter().enumerate() {
+        let ka_strand::Record::Message {
+            role,
+            content,
+            calls,
+            results,
+            thinking,
+            ..
+        } = record
+        else {
+            continue;
+        };
+        let mut parts = Vec::new();
+        if *role == Role::Assistant
+            && let Some(t) = thinking
+            && !t.is_empty()
+        {
+            parts.push(serde_json::json!({ "type": "reasoning", "text": t }));
+        }
+        if !content.is_empty() {
+            parts.push(text_part(content));
+        }
+        for call in calls {
+            parts.push(serde_json::json!({
+                "type": "tool-invocation",
+                "toolCallId": call.id,
+                "toolName": call.tool,
+                "args": call.arguments,
+            }));
+        }
+        for res in results {
+            parts.push(serde_json::json!({
+                "type": "tool_result",
+                "toolCallId": res.call_id,
+                "output": res.content,
+                "isError": res.is_error,
+            }));
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        messages.push(serde_json::json!({
+            "info": { "id": format!("ka-{:04}", idx + 1), "role": role_name(role) },
+            "parts": parts,
+        }));
+    }
+
+    serde_json::json!({
+        "info": { "id": session_id, "directory": cwd },
+        "messages": messages,
+    })
+    .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -1718,21 +1920,50 @@ mod session_import_tests {
         .unwrap();
         let report = import_session("claude", &src, &dir).unwrap();
         assert_eq!(report.mapped, 2);
-        assert_eq!(report.records, 3, "context line + 2 messages");
+        assert_eq!(report.records, 3, "provenance record + 2 messages");
         assert_eq!(report.skipped, 0);
         // privacy: no message content in the report
         let rendered = format!("{report:?}");
         assert!(!rendered.contains("question") && !rendered.contains("answer"));
         let records = ka_strand::read(&report.path).unwrap();
         assert!(matches!(records[0], ka_strand::Record::Header { .. }));
-        let ka_strand::Record::Message { content, .. } = &records[1] else {
-            panic!("expected context message, got {:?}", records[1]);
+        // provenance is a Custom record carrying counters and the source
+        // path only — never a message, never message content
+        let ka_strand::Record::Custom { ns, data, .. } = &records[1] else {
+            panic!("expected import provenance, got {:?}", records[1]);
         };
+        assert_eq!(ns, "x.ka.import_meta");
+        assert_eq!(ns, &IMPORT_META_NS);
+        assert_eq!(data["format"], "claude");
+        assert_eq!(data["messages"], 2);
+        assert_eq!(data["skipped"], 0);
         assert!(
-            content.starts_with("[imported session] origin: claude"),
-            "{content}"
+            data["source"].as_str().unwrap().contains("session.jsonl"),
+            "{data}"
         );
-        assert!(content.contains("session.jsonl"));
+        let provenance = serde_json::to_string(&records[1]).unwrap();
+        assert!(
+            !provenance.contains("question") && !provenance.contains("answer"),
+            "provenance carries no message content: {provenance}"
+        );
+        // the first message is the user's own prompt, so the title reads
+        // the conversation — no synthetic import banner anywhere
+        let ka_strand::Record::Message { role, content, .. } = &records[2] else {
+            panic!("expected the first user message, got {:?}", records[2]);
+        };
+        assert_eq!(*role, Role::User);
+        assert_eq!(content, "question");
+        assert_eq!(ka_strand::title_of(&records), "question");
+        // `ka audit` reads the conversation only: the 8-char prompt is the
+        // whole user-token estimate (the old banner line counted as ~30)
+        let audit = ka_strand::audit::analyze_records("imported", &records);
+        assert_eq!(audit.metrics.est_user_tokens, 2);
+        assert_eq!(audit.metrics.digest_count, 0);
+        assert!(records.iter().all(|r| match r {
+            ka_strand::Record::Message { content, .. } =>
+                !content.starts_with("[imported session]"),
+            _ => true,
+        }));
         let roles: Vec<Role> = records[2..]
             .iter()
             .filter_map(|r| match r {
@@ -1743,6 +1974,294 @@ mod session_import_tests {
         // chain order, not file order
         assert_eq!(roles, vec![Role::User, Role::Assistant]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A strand whose log carries view markers: an edited prompt, reply
+    /// and tool output, a dropped note, and a rewound (abandoned) tail.
+    /// The file keeps every line; the active view keeps three messages.
+    fn viewed_ka_records() -> Vec<ka_strand::Record> {
+        let msg = |id: &str, role: Role, content: &str| ka_strand::Record::Message {
+            id: ka_protocol::RecordId(id.to_string()),
+            role,
+            content: content.to_string(),
+            calls: Vec::new(),
+            results: Vec::new(),
+            thinking: None,
+            images: Vec::new(),
+        };
+        let edit = |target: &str, new_content: Option<&str>| ka_strand::Record::ContextEdit {
+            id: ka_strand::new_record_id(),
+            target: ka_protocol::RecordId(target.to_string()),
+            new_content: new_content.map(str::to_string),
+        };
+        let mut assistant = msg("a1", Role::Assistant, "ORIGINAL REPLY");
+        if let ka_strand::Record::Message { calls, .. } = &mut assistant {
+            calls.push(StoredCall {
+                id: "c1".to_string(),
+                tool: "bash".to_string(),
+                arguments: serde_json::json!({ "command": "ls" }),
+            });
+        }
+        let mut tool = msg("t1", Role::Tool, "");
+        if let ka_strand::Record::Message { results, .. } = &mut tool {
+            results.push(StoredResult {
+                call_id: "c1".to_string(),
+                content: "FULL ORIGINAL TOOL OUTPUT".to_string(),
+                is_error: false,
+                images: Vec::new(),
+            });
+        }
+        let mut records = sample_ka_records();
+        records.truncate(1); // the header only
+        records.extend([
+            msg("u1", Role::User, "ORIGINAL PROMPT"),
+            assistant,
+            tool,
+            msg("u3", Role::User, "DROPPED NOTE"),
+            edit("u1", Some("EDITED PROMPT")),
+            edit("a1", Some("EDITED REPLY")),
+            // the engine's context trim: a tool output edited down
+            edit("t1", Some("TRIMMED TOOL OUTPUT")),
+            edit("u3", None),
+            msg("u2", Role::User, "SECRET ABANDONED PROMPT"),
+            msg("a2", Role::Assistant, "SECRET ABANDONED REPLY"),
+            ka_strand::Record::Rewind {
+                id: ka_strand::new_record_id(),
+                kept_from: ka_protocol::RecordId("t1".to_string()),
+            },
+        ]);
+        records
+    }
+
+    #[test]
+    fn exports_write_the_active_view_never_rewound_or_pre_edit_content() {
+        let records = viewed_ka_records();
+        // the file keeps all six messages; the view keeps three, edited
+        let (digest, view) = active_view(&records);
+        assert_eq!(digest, None);
+        let contents: Vec<String> = view
+            .iter()
+            .map(|r| match r {
+                ka_strand::Record::Message { content, .. } => content.clone(),
+                _ => unreachable!("the window is messages only"),
+            })
+            .collect();
+        assert_eq!(contents, ["EDITED PROMPT", "EDITED REPLY", ""]);
+        let ka_strand::Record::Message { results, .. } = &view[2] else {
+            panic!("the third message is the tool record");
+        };
+        // engine parity: a tool-message edit rewrites the result the model
+        // sees, so the trimmed output — not the original — is what exports
+        assert_eq!(results[0].content, "TRIMMED TOOL OUTPUT");
+
+        for (format, exported) in [
+            ("claude", export_claude(&records)),
+            ("codex", export_codex(&records)),
+            ("pi", export_pi(&records)),
+            ("opencode", export_opencode(&records)),
+        ] {
+            for gone in [
+                "SECRET ABANDONED",
+                "ORIGINAL PROMPT",
+                "ORIGINAL REPLY",
+                "FULL ORIGINAL TOOL OUTPUT",
+                "DROPPED NOTE",
+            ] {
+                assert!(
+                    !exported.contains(gone),
+                    "{format} export leaked {gone:?}: {exported}"
+                );
+            }
+            for kept in ["EDITED PROMPT", "EDITED REPLY", "TRIMMED TOOL OUTPUT"] {
+                assert!(
+                    exported.contains(kept),
+                    "{format} export lost {kept:?}: {exported}"
+                );
+            }
+        }
+    }
+
+    /// Every exporter's output re-imports to exactly the active view, so
+    /// a rewind survives a round trip instead of resurrecting its tail.
+    #[test]
+    fn rewound_strands_roundtrip_through_every_export_format() {
+        let records = viewed_ka_records();
+
+        let claude = parse_claude(&export_claude(&records)).unwrap();
+        assert_eq!(claude.skipped, 0, "{:?}", claude.notes);
+        let codex = parse_codex(&export_codex(&records)).unwrap();
+        // session_meta is the one envelope line
+        assert_eq!(codex.skipped, 1, "{:?}", codex.notes);
+        let pi = parse_pi(&export_pi(&records)).unwrap();
+        assert_eq!(pi.skipped, 0, "{:?}", pi.notes);
+        let opencode = parse_opencode(&export_opencode(&records)).unwrap();
+        assert_eq!(opencode.skipped, 0, "{:?}", opencode.notes);
+
+        for (format, outcome) in [
+            ("claude", &claude),
+            ("codex", &codex),
+            ("pi", &pi),
+            ("opencode", &opencode),
+        ] {
+            let roles: Vec<Role> = outcome.mapped.iter().map(|m| m.role).collect();
+            // Codex splits an assistant message into its response items
+            // (text, then each function call); the others keep it whole
+            let expected_roles = if format == "codex" {
+                vec![Role::User, Role::Assistant, Role::Assistant, Role::Tool]
+            } else {
+                vec![Role::User, Role::Assistant, Role::Tool]
+            };
+            assert_eq!(roles, expected_roles, "{format}");
+            assert_eq!(outcome.mapped[0].content, "EDITED PROMPT", "{format}");
+            let reply = &outcome.mapped[1];
+            assert_eq!(reply.content, "EDITED REPLY", "{format}");
+            // one bash call answering to `c1` rides on an assistant record
+            let calls: Vec<&StoredCall> = outcome.mapped[1..]
+                .iter()
+                .flat_map(|m| m.calls.iter())
+                .collect();
+            assert_eq!(calls.len(), 1, "{format}");
+            assert_eq!(calls[0].tool, "bash", "{format}");
+            assert_eq!(calls[0].arguments["command"], "ls", "{format}");
+            let result = outcome.mapped.last().unwrap();
+            assert_eq!(result.role, Role::Tool, "{format}");
+            assert_eq!(result.results.len(), 1, "{format}");
+            assert_eq!(result.results[0].call_id, "c1", "{format}");
+            assert_eq!(result.results[0].content, "TRIMMED TOOL OUTPUT", "{format}");
+            assert!(!result.results[0].is_error, "{format}");
+        }
+    }
+
+    /// A digest carries everything before it as the summary: exports keep
+    /// the summary (as the first message) and nothing it replaced, until
+    /// a `Boundary` clears the summary too.
+    #[test]
+    fn exports_carry_the_digest_summary_and_nothing_before_it() {
+        let msg = |id: &str, role: Role, content: &str| ka_strand::Record::Message {
+            id: ka_protocol::RecordId(id.to_string()),
+            role,
+            content: content.to_string(),
+            calls: Vec::new(),
+            results: Vec::new(),
+            thinking: None,
+            images: Vec::new(),
+        };
+        let mut records = sample_ka_records();
+        records.truncate(1);
+        records.extend([
+            msg("u1", Role::User, "PRE-DIGEST SECRET"),
+            msg("a1", Role::Assistant, "PRE-DIGEST REPLY"),
+            ka_strand::Record::Digest {
+                id: ka_strand::new_record_id(),
+                summary: "DIGEST SUMMARY".to_string(),
+                kept_from: ka_protocol::RecordId("u1".to_string()),
+            },
+            msg("u2", Role::User, "post-digest prompt"),
+        ]);
+        for (format, exported) in [
+            ("claude", export_claude(&records)),
+            ("codex", export_codex(&records)),
+            ("pi", export_pi(&records)),
+            ("opencode", export_opencode(&records)),
+        ] {
+            assert!(exported.contains("DIGEST SUMMARY"), "{format}: {exported}");
+            assert!(
+                exported.contains("post-digest prompt"),
+                "{format}: {exported}"
+            );
+            assert!(
+                !exported.contains("PRE-DIGEST"),
+                "{format} leaked: {exported}"
+            );
+        }
+        // Claude Code's own compaction flag rides on the summary line
+        let claude = export_claude(&records);
+        let first = claude.lines().next().unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(first).unwrap()["isCompactSummary"],
+            true,
+            "{first}"
+        );
+
+        // a rewind naming an anchor behind the digest keeps nothing, and
+        // a Boundary (rewind-to-zero) drops the summary as well
+        records.extend([
+            ka_strand::Record::Rewind {
+                id: ka_strand::new_record_id(),
+                kept_from: ka_protocol::RecordId("u1".to_string()),
+            },
+            ka_strand::Record::Boundary {
+                id: ka_strand::new_record_id(),
+            },
+            msg("u3", Role::User, "after the reset"),
+        ]);
+        let exported = export_opencode(&records);
+        assert!(exported.contains("after the reset"), "{exported}");
+        assert!(!exported.contains("DIGEST SUMMARY"), "{exported}");
+        assert!(!exported.contains("post-digest prompt"), "{exported}");
+    }
+
+    /// `--format opencode` is the fourth exit: the document re-imports to
+    /// the same messages (roles, text, thinking, calls, results, error
+    /// flags) — full parity with `ka import-session opencode`.
+    #[test]
+    fn roundtrip_opencode_export_and_import() {
+        let mut records = sample_ka_records();
+        let mut failing = ka_strand::Record::Message {
+            id: ka_strand::new_record_id(),
+            role: Role::Tool,
+            content: String::new(),
+            calls: Vec::new(),
+            results: vec![StoredResult {
+                call_id: "call_1".to_string(),
+                content: "ls: permission denied".to_string(),
+                is_error: true,
+                images: Vec::new(),
+            }],
+            thinking: None,
+            images: Vec::new(),
+        };
+        if let ka_strand::Record::Message { results, .. } = &mut failing {
+            results[0].call_id = "call_missing".to_string();
+        }
+        records.push(failing);
+
+        let exported = export_opencode(&records);
+        let doc: serde_json::Value = serde_json::from_str(&exported).unwrap();
+        assert_eq!(doc["info"]["id"], "strand-42");
+        assert_eq!(doc["info"]["directory"], "/tmp/proj");
+        let outcome = parse_opencode(&exported).unwrap();
+        assert_eq!(outcome.skipped, 0, "{:?}", outcome.notes);
+        assert_eq!(outcome.mapped.len(), 5, "{:?}", outcome.mapped);
+        assert_eq!(outcome.mapped[0].role, Role::User);
+        assert_eq!(outcome.mapped[0].content, "list files");
+        let reply = &outcome.mapped[1];
+        assert_eq!(reply.role, Role::Assistant);
+        assert_eq!(reply.content, "Checking directory.");
+        assert_eq!(
+            reply.thinking.as_deref(),
+            Some("Need to inspect files first.")
+        );
+        assert_eq!(reply.calls.len(), 1);
+        assert_eq!(reply.calls[0].id, "call_1");
+        assert_eq!(reply.calls[0].tool, "bash");
+        assert_eq!(reply.calls[0].arguments["command"], "ls");
+        assert!(reply.results.is_empty(), "results stay on the tool message");
+        let result = &outcome.mapped[2];
+        assert_eq!(result.role, Role::Tool);
+        assert_eq!(result.content, "", "the tool message's own text");
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(result.results[0].call_id, "call_1");
+        assert_eq!(result.results[0].content, "Cargo.toml\nsrc");
+        assert!(!result.results[0].is_error);
+        assert_eq!(outcome.mapped[3].role, Role::Assistant);
+        assert_eq!(outcome.mapped[3].content, "Found Cargo.toml and src.");
+        // a result whose call never appeared still lands, error flag kept
+        let orphan = &outcome.mapped[4];
+        assert_eq!(orphan.role, Role::Tool);
+        assert_eq!(orphan.results.len(), 1);
+        assert_eq!(orphan.results[0].call_id, "call_missing");
+        assert!(orphan.results[0].is_error);
     }
 
     fn sample_ka_records() -> Vec<ka_strand::Record> {

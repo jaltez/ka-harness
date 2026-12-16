@@ -719,7 +719,7 @@ async fn create_session(
         return;
     };
     let mut otel =
-        crate::otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), false);
+        crate::otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), false, false);
     let presence_model = cfg.model.clone().unwrap_or_default();
     let ka_engine::EngineHandle {
         commands, events, ..

@@ -12,6 +12,11 @@
 - **`monitor`** passes `KA_CONTROL_PORTS` to its children (bash and `external_agent` parity), so nested proxies refuse the control plane.
 - **`external_agent`**: the optional `cwd` must stay inside the project root (traversal, absolute paths and symlink escapes are refused before anything is spawned), and `allow_permissions = true` no longer approves blindly — a tool call that trips a hardstop, writes a protected path or reads a sensitive one is refused and the refusal is reported to the model with its reason.
 
+### Fixed
+- **`ka board`**: Enter on a live session with no `serve_url` is refused instead of spawning a second writer on the same strand file (strands are single-writer with no cross-process lock; the board stays up and says why — observe via `ka serve` + `ka attach`, or resume once the process exits), and the live marker's turn/cost counters reset when a session switches strands (`/session`, `/fork`, `/transfer`) instead of carrying the previous strand's totals.
+- **`ka export`** (`claude`, `codex`, `pi`, and the new `opencode` format) writes the strand's active logical view: rewound turns, digest-collapsed history, dropped messages and pre-edit originals no longer leak, and the digest summary in effect leads the export. `ka import-session` records its provenance as an `x.ka.import_meta` record instead of a synthetic `[imported session]` user message, so the session title, `ka receipt` and `ka audit` read the conversation.
+- **Telemetry**: OTLP exports retry twice on 429/5xx/network errors, saturated delivery keeps spans buffered instead of dropping them (bounded, warned past the cap), the local `file` sink writes from its own thread so it never blocks the turn loop, the TUI builds its exporter quiet so a warning never reaches a raw-mode terminal, compactions (`DigestStarted`/`DigestFinished`) and asks emit `ka.digest`/`ka.ask` spans, and a W3C `TRACEPARENT` environment value parents every session span under the inbound trace.
+
 ## 0.14.1 — 2026-12-13
 
 ### Fixed

@@ -2889,7 +2889,7 @@ async fn run_headless(
         prompt
     };
     let mut otel =
-        otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), opts.offline);
+        otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), opts.offline, false);
     let mut handle = match (&opts.play_cassette, &opts.record_cassette) {
         (Some(_), Some(_)) => {
             return Err("--play-cassette and --record-cassette are mutually exclusive".to_string());
@@ -3979,7 +3979,10 @@ async fn run_tui(cli: Cli) -> Result<ExitCode, String> {
                 .await;
         }
     });
-    let otel = otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), cli.offline);
+    // the TUI owns a raw-mode terminal: a telemetry warning must never
+    // land on stderr while the screen is up
+    let otel =
+        otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), cli.offline, true);
     let handle = ka_engine::spawn_full(cfg, catalog, choice);
     let ka_engine::EngineHandle { commands, events } = handle;
     // Board presence marker: bootstraps as `pid-<pid>` and migrates to the
@@ -5311,7 +5314,9 @@ async fn run_rewind(turns: u32) -> Result<ExitCode, String> {
 }
 
 /// Export the latest (or waypoint) strand as markdown, HTML, JSONL, or a
-/// foreign session format (`claude`, `codex`, `pi`).
+/// foreign session format (`claude`, `codex`, `pi`, `opencode`). Every
+/// foreign format writes the strand's active logical view — rewound,
+/// collapsed and pre-edit content stays in the file, never in the export.
 fn run_export(
     out: Option<PathBuf>,
     session: Option<String>,
@@ -5334,10 +5339,10 @@ fn run_export(
     };
     if !matches!(
         fmt,
-        "markdown" | "md" | "html" | "jsonl" | "claude" | "codex" | "pi"
+        "markdown" | "md" | "html" | "jsonl" | "claude" | "codex" | "pi" | "opencode"
     ) {
         return Err(format!(
-            "unknown export format {fmt:?}; supported formats: markdown, html, jsonl, claude, codex, pi"
+            "unknown export format {fmt:?}; supported formats: markdown, html, jsonl, claude, codex, pi, opencode"
         ));
     }
     let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
@@ -5357,7 +5362,7 @@ fn run_export(
         },
     };
     let records = ka_strand::read(&target).map_err(|e| format!("{}: {e}", target.display()))?;
-    if matches!(fmt, "jsonl" | "claude" | "codex" | "pi") {
+    if matches!(fmt, "jsonl" | "claude" | "codex" | "pi" | "opencode") {
         let text = match fmt {
             "jsonl" => {
                 ka_strand::render_jsonl(&records).map_err(|e| format!("render jsonl: {e}"))?
@@ -5365,6 +5370,7 @@ fn run_export(
             "claude" => session_import::export_claude(&records),
             "codex" => session_import::export_codex(&records),
             "pi" => session_import::export_pi(&records),
+            "opencode" => session_import::export_opencode(&records),
             _ => unreachable!("matched above"),
         };
         return match out {

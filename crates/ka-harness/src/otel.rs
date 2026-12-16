@@ -8,6 +8,15 @@
 //! `KA_TELEMETRY__*` env vars, or `OTEL_EXPORTER_OTLP[_TRACES]_ENDPOINT`.
 //! Privacy-first: prompts, assistant replies, and tool arguments/outputs are
 //! stripped unless `include_content = true`.
+//!
+//! Delivery never stalls the turn loop. The local JSONL sink is a dedicated
+//! writer thread behind a bounded queue (an append is a `try_send`), OTLP
+//! posts retry up to [`MAX_OTLP_RETRIES`] times on 429/5xx/network errors,
+//! and a saturated OTLP pipeline keeps its spans buffered for the next flush
+//! instead of dropping them. A W3C `TRACEPARENT` in the environment makes
+//! every session span a child of that inbound context. Surfaces that own a
+//! raw-mode terminal (the TUI) build the exporter with `quiet_stderr = true`
+//! so a first-once warning never corrupts the screen.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -26,9 +35,20 @@ use sha2::{Digest, Sha256};
 const SCOPE_NAME: &str = "ka.otel";
 const KA_VERSION: &str = env!("KA_VERSION");
 const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Attempts after the first failed OTLP export.
+const MAX_OTLP_RETRIES: usize = 2;
+/// Fixed backoff before each retry — deliberately short: a post must not
+/// hold its in-flight slot (or delay `finish`) for long.
+const OTLP_RETRY_BACKOFF: [Duration; MAX_OTLP_RETRIES] =
+    [Duration::from_millis(200), Duration::from_millis(500)];
 const MAX_CONTENT_BYTES: usize = 32 * 1024;
 const MAX_TOOL_CONTENT_BYTES: usize = 16 * 1024;
 const MAX_IN_FLIGHT: usize = 16;
+/// Spans kept while OTLP delivery is saturated. Past it the newest span is
+/// dropped with one warning — bounded memory, never a silent loss.
+const MAX_BUFFERED_SPANS: usize = 4096;
+/// Batches the JSONL writer thread may have queued ahead of it.
+const FILE_QUEUE_CAPACITY: usize = 64;
 
 const SPAN_KIND_INTERNAL: u8 = 1;
 const SPAN_KIND_CLIENT: u8 = 3;
@@ -45,6 +65,16 @@ struct ResolvedTelemetry {
     file: Option<PathBuf>,
     service_name: String,
     include_content: bool,
+    /// Inbound W3C context from a valid `TRACEPARENT` environment value.
+    parent_context: Option<RemoteParent>,
+}
+
+/// Remote parent parsed from a W3C `traceparent`
+/// (`00-<trace_id>-<parent_id>-<flags>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteParent {
+    trace_id: String,
+    span_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +134,31 @@ struct ActiveTurn {
     last_error_message: Option<String>,
 }
 
+/// A compaction in flight: `Event::DigestStarted` until
+/// `Event::DigestFinished` (or the first event proving it ended).
+#[derive(Debug, Clone)]
+struct ActiveDigest {
+    span_id: String,
+    parent_span_id: String,
+    start_ns: u128,
+    model: Option<ModelIdentity>,
+    events: Vec<SpanEvent>,
+    has_error: bool,
+}
+
+/// A pending `Event::Ask`: the time the engine spent blocked on the user.
+#[derive(Debug, Clone)]
+struct ActiveAsk {
+    span_id: String,
+    parent_span_id: String,
+    start_ns: u128,
+    ask_id: String,
+    questions: usize,
+    options: usize,
+    /// First question text — `include_content` only, redacted.
+    question: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveSession {
     trace_id: String,
@@ -120,6 +175,32 @@ struct ActiveSession {
     events: Vec<SpanEvent>,
 }
 
+/// Where a first-once telemetry warning goes.
+#[derive(Clone, Debug)]
+enum WarnSink {
+    /// `ka: telemetry: …` on stderr.
+    Stderr,
+    /// Swallowed: a raw-mode terminal must never see stray bytes.
+    Quiet,
+    /// Kept in memory so tests can read warnings back.
+    #[cfg(test)]
+    Captured(Arc<std::sync::Mutex<Vec<String>>>),
+}
+
+impl WarnSink {
+    fn emit(&self, msg: String) {
+        match self {
+            Self::Stderr => eprintln!("ka: telemetry: {msg}"),
+            Self::Quiet => {}
+            #[cfg(test)]
+            Self::Captured(captured) => captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(msg),
+        }
+    }
+}
+
 /// Shared HTTP delivery target (cheaply cloned into background flush tasks).
 #[derive(Clone)]
 struct HttpSink {
@@ -127,15 +208,112 @@ struct HttpSink {
     endpoint: String,
     headers: reqwest::header::HeaderMap,
     warned: Arc<AtomicBool>,
+    warn: WarnSink,
+}
+
+/// Local OTLP JSONL sink: one writer thread behind a bounded queue, so an
+/// append is a `try_send` that never blocks the single-threaded runtime
+/// and batches land in flush order.
+struct FileSink {
+    /// Dropped to end the writer's loop (after it drains the queue).
+    tx: Option<std::sync::mpsc::SyncSender<String>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    warned: Arc<AtomicBool>,
+    warn: WarnSink,
+}
+
+impl FileSink {
+    /// Start the writer thread for `path`. `None` when the thread cannot
+    /// be spawned (warned once): the sink then counts as disabled.
+    fn spawn(path: PathBuf, warn: WarnSink) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(FILE_QUEUE_CAPACITY);
+        let warned = Arc::new(AtomicBool::new(false));
+        let shown = path.display().to_string();
+        let writer = std::thread::Builder::new()
+            .name("ka-otel-file".to_string())
+            .spawn({
+                let warned = Arc::clone(&warned);
+                let warn = warn.clone();
+                move || {
+                    for line in rx {
+                        append_line(&path, &line, &warned, &warn);
+                    }
+                }
+            });
+        let thread = match writer {
+            Ok(thread) => thread,
+            Err(e) => {
+                warn_once(
+                    &warned,
+                    &warn,
+                    format!("telemetry file writer {shown}: {e}"),
+                );
+                return None;
+            }
+        };
+        Some(Self {
+            tx: Some(tx),
+            thread: Some(thread),
+            warned,
+            warn,
+        })
+    }
+
+    /// Queue one export request as a JSONL line. A full queue (the disk
+    /// stalled) drops the batch with a single warning rather than block
+    /// the caller.
+    fn append(&self, payload: &Value) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let line = match serde_json::to_string(payload) {
+            Ok(line) => line,
+            Err(e) => {
+                warn_once(
+                    &self.warned,
+                    &self.warn,
+                    format!("telemetry JSON encode failed: {e}"),
+                );
+                return;
+            }
+        };
+        let dropped = match tx.try_send(line) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                "telemetry file writer backlog full; dropping a batch"
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                "telemetry file writer stopped; dropping a batch"
+            }
+        };
+        warn_once(&self.warned, &self.warn, dropped.to_string());
+    }
+
+    /// Stop the writer once every queued batch is on disk. Idempotent.
+    fn close(&mut self) {
+        self.tx = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for FileSink {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 /// Zero-SDK OpenTelemetry `gen_ai` trace exporter.
 pub struct OtelExporter {
     service_name: String,
     include_content: bool,
-    file: Option<PathBuf>,
+    file: Option<FileSink>,
     http: Option<HttpSink>,
-    warned_file: Arc<AtomicBool>,
+    /// Inbound W3C context (`TRACEPARENT`): every session span is its child.
+    parent_context: Option<RemoteParent>,
+    warn: WarnSink,
+    warned_buffer: Arc<AtomicBool>,
     seed: [u8; 32],
     span_seq: u64,
     model: Option<ModelIdentity>,
@@ -143,6 +321,8 @@ pub struct OtelExporter {
     session: ActiveSession,
     active_turn: Option<ActiveTurn>,
     active_tools: HashMap<String, ActiveTool>,
+    active_digest: Option<ActiveDigest>,
+    active_ask: Option<ActiveAsk>,
     finished_spans: Vec<Value>,
     in_flight: Vec<tokio::task::JoinHandle<()>>,
     session_closed: bool,
@@ -152,27 +332,46 @@ impl OtelExporter {
     /// Construct an exporter if any sink (`otlp_endpoint`, `file`, or
     /// `OTEL_EXPORTER_OTLP[_TRACES]_ENDPOINT`) is active; otherwise returns
     /// `None` with zero allocations, zero spawned tasks, and zero network I/O.
+    ///
+    /// `quiet_stderr` swallows the first-once warnings: surfaces that own a
+    /// raw-mode terminal (the TUI) must never have stderr bytes land on the
+    /// screen.
     pub fn from_config(
         cfg: &TelemetryConfig,
         initial_model: Option<&str>,
         offline: bool,
+        quiet_stderr: bool,
     ) -> Option<Self> {
         let resolved = resolve_config(cfg, offline, |k| std::env::var(k).ok())?;
-        Some(Self::from_resolved(resolved, initial_model))
+        let warn = if quiet_stderr {
+            WarnSink::Quiet
+        } else {
+            WarnSink::Stderr
+        };
+        Some(Self::from_resolved(resolved, initial_model, warn))
     }
 
-    fn from_resolved(resolved: ResolvedTelemetry, initial_model: Option<&str>) -> Self {
+    fn from_resolved(
+        resolved: ResolvedTelemetry,
+        initial_model: Option<&str>,
+        warn: WarnSink,
+    ) -> Self {
         let seed = random_seed_32();
-        let warned_http = Arc::new(AtomicBool::new(false));
         let http = resolved
             .otlp_endpoint
-            .and_then(|endpoint| build_http_sink(endpoint, &resolved.otlp_headers, &warned_http));
+            .and_then(|endpoint| build_http_sink(endpoint, &resolved.otlp_headers, &warn));
+        let file = resolved
+            .file
+            .and_then(|path| FileSink::spawn(path, warn.clone()));
+        let parent_context = resolved.parent_context.clone();
         let mut exporter = Self {
             service_name: resolved.service_name,
             include_content: resolved.include_content,
-            file: resolved.file,
+            file,
             http,
-            warned_file: Arc::new(AtomicBool::new(false)),
+            parent_context,
+            warn,
+            warned_buffer: Arc::new(AtomicBool::new(false)),
             seed,
             span_seq: 0,
             model: initial_model.and_then(ModelIdentity::from_selector),
@@ -193,11 +392,17 @@ impl OtelExporter {
             },
             active_turn: None,
             active_tools: HashMap::new(),
+            active_digest: None,
+            active_ask: None,
             finished_spans: Vec::new(),
             in_flight: Vec::new(),
             session_closed: false,
         };
-        exporter.session.trace_id = exporter.next_trace_id();
+        let inbound_trace = exporter
+            .parent_context
+            .as_ref()
+            .map(|parent| parent.trace_id.clone());
+        exporter.session.trace_id = inbound_trace.unwrap_or_else(|| exporter.next_trace_id());
         exporter.session.span_id = exporter.next_span_id();
         exporter
     }
@@ -214,6 +419,7 @@ impl OtelExporter {
 
     /// Feed one engine [`Event`] into the trace state machine.
     pub fn on_event(&mut self, event: &Event) {
+        self.settle_pending(event);
         match event {
             Event::SessionInfo { id } => self.on_session_info(id),
             Event::ModelChanged { selector } => {
@@ -231,27 +437,25 @@ impl OtelExporter {
                 }
             }
             Event::Delta { kind } => {
-                if self.include_content {
-                    if let DeltaKind::Text(chunk) = kind {
-                        if let Some(turn) = &mut self.active_turn {
-                            // Accumulate the raw chunk: a secret split
-                            // across chunks defeats per-chunk redaction,
-                            // so the assembled response is redacted when
-                            // the turn span is built.
-                            push_capped(&mut turn.response, chunk, MAX_CONTENT_BYTES);
-                        }
-                    }
+                if self.include_content
+                    && let DeltaKind::Text(chunk) = kind
+                    && let Some(turn) = &mut self.active_turn
+                {
+                    // Accumulate the raw chunk: a secret split across
+                    // chunks defeats per-chunk redaction, so the assembled
+                    // response is redacted when the turn span is built.
+                    push_capped(&mut turn.response, chunk, MAX_CONTENT_BYTES);
                 }
             }
             Event::CallStarted { tool, id, detail } => self.on_call_started(tool, id, detail),
             Event::CallOutput { id, excerpt, .. } => {
-                if self.include_content {
-                    if let Some(call) = self.active_tools.get_mut(id) {
-                        // Tool output is not secret-redacted upstream.
-                        let redacted = secrets::redact(excerpt);
-                        let clipped = truncate_utf8(&redacted, MAX_TOOL_CONTENT_BYTES).to_string();
-                        call.output = Some(clipped);
-                    }
+                if self.include_content
+                    && let Some(call) = self.active_tools.get_mut(id)
+                {
+                    // Tool output is not secret-redacted upstream.
+                    let redacted = secrets::redact(excerpt);
+                    let clipped = truncate_utf8(&redacted, MAX_TOOL_CONTENT_BYTES).to_string();
+                    call.output = Some(clipped);
                 }
             }
             Event::CallFinished { tool, id, ok } => self.on_call_finished(tool, id, *ok),
@@ -264,6 +468,8 @@ impl OtelExporter {
                 self.on_turn_finished(*stop, *usage);
                 self.flush_nonblocking();
             }
+            Event::DigestStarted => self.on_digest_started(),
+            Event::Ask { id, questions } => self.on_ask(id, questions),
             _ => {}
         }
     }
@@ -277,18 +483,18 @@ impl OtelExporter {
             || !self.active_tools.is_empty()
             || !self.finished_spans.is_empty();
         if !has_activity {
-            // Bootstrap announcement before the first turn: adopt deterministic
-            // traceId derived from the strand id without splitting the trace.
+            // Bootstrap announcement before the first turn: adopt the
+            // strand's trace without splitting it.
             self.session.strand_id = Some(strand_id.to_string());
-            self.session.trace_id = trace_id_from_strand(strand_id);
+            self.session.trace_id = self.trace_id_for(strand_id);
             return;
         }
         // Session switch mid-process (e.g. TUI `/session`): finalize the old
-        // session span and open a fresh trace for the new strand.
+        // session span and open a fresh one for the new strand.
         self.close_dangling_and_session();
         self.flush_nonblocking();
         self.session = ActiveSession {
-            trace_id: trace_id_from_strand(strand_id),
+            trace_id: self.trace_id_for(strand_id),
             span_id: self.next_span_id(),
             strand_id: Some(strand_id.to_string()),
             start_ns: now_unix_nanos(),
@@ -302,6 +508,64 @@ impl OtelExporter {
             events: Vec::new(),
         };
         self.session_closed = false;
+    }
+
+    /// Trace id for a strand: the inbound trace when `TRACEPARENT` continues
+    /// one, else the deterministic id derived from the strand id.
+    fn trace_id_for(&self, strand_id: &str) -> String {
+        self.parent_context
+            .as_ref()
+            .map(|parent| parent.trace_id.clone())
+            .unwrap_or_else(|| trace_id_from_strand(strand_id))
+    }
+
+    /// Parent for a span opened outside a tool call: the active turn's
+    /// span, else the session span.
+    fn current_parent_span_id(&self) -> String {
+        self.active_turn
+            .as_ref()
+            .map(|t| t.span_id.clone())
+            .unwrap_or_else(|| self.session.span_id.clone())
+    }
+
+    /// Close a pending digest/ask span on the first event proving the
+    /// engine moved past it. A digest only emits `Note`s (and meter or
+    /// replay traffic) while it runs, so anything else ends it —
+    /// `DigestFinished` additionally carries the kept anchor. An ask ends
+    /// when its turn shows activity again; the `Note`s the engine sends
+    /// while it is pending ("command ignored…") must not.
+    fn settle_pending(&mut self, event: &Event) {
+        if self.active_digest.is_some()
+            && !matches!(
+                event,
+                Event::Note { .. }
+                    | Event::ContextMeter { .. }
+                    | Event::Replay { .. }
+                    | Event::Error { .. }
+            )
+        {
+            let kept_from = match event {
+                Event::DigestFinished { kept } => Some(kept.0.clone()),
+                _ => None,
+            };
+            self.close_digest(kept_from);
+        }
+        if self.active_ask.is_some()
+            && matches!(
+                event,
+                Event::Ask { .. }
+                    | Event::DigestStarted
+                    | Event::TurnStarted { .. }
+                    | Event::TurnFinished { .. }
+                    | Event::CallStarted { .. }
+                    | Event::CallOutput { .. }
+                    | Event::CallFinished { .. }
+                    | Event::Delta { .. }
+                    | Event::Idle
+            )
+        {
+            self.close_ask();
+        }
     }
 
     fn on_turn_started(&mut self, context: ContextMeter) {
@@ -329,11 +593,7 @@ impl OtelExporter {
     }
 
     fn on_call_started(&mut self, tool: &str, id: &str, detail: &str) {
-        let parent_span_id = self
-            .active_turn
-            .as_ref()
-            .map(|t| t.span_id.clone())
-            .unwrap_or_else(|| self.session.span_id.clone());
+        let parent_span_id = self.current_parent_span_id();
         let span_id = self.next_span_id();
         let arguments = if self.include_content && !detail.is_empty() {
             let redacted = secrets::redact(detail);
@@ -359,11 +619,7 @@ impl OtelExporter {
     fn on_call_finished(&mut self, tool: &str, id: &str, ok: bool) {
         let end_ns = now_unix_nanos();
         let call = self.active_tools.remove(id).unwrap_or_else(|| {
-            let parent_span_id = self
-                .active_turn
-                .as_ref()
-                .map(|t| t.span_id.clone())
-                .unwrap_or_else(|| self.session.span_id.clone());
+            let parent_span_id = self.current_parent_span_id();
             ActiveTool {
                 span_id: self.next_span_id(),
                 parent_span_id,
@@ -376,7 +632,7 @@ impl OtelExporter {
             }
         });
         let span = self.build_tool_span(call, ok, end_ns);
-        self.finished_spans.push(span);
+        self.buffer_span(span);
     }
 
     fn on_error(&mut self, class: ErrorClass, retryable: bool, message: &str) {
@@ -405,6 +661,9 @@ impl OtelExporter {
                     Some(truncate_utf8(&redacted, MAX_TOOL_CONTENT_BYTES).to_string());
             }
             turn.events.push(evt);
+        } else if let Some(digest) = &mut self.active_digest {
+            digest.has_error = true;
+            digest.events.push(evt);
         } else {
             self.session.has_error = true;
             self.session.events.push(evt);
@@ -429,7 +688,7 @@ impl OtelExporter {
             for id in dangling_ids {
                 if let Some(call) = self.active_tools.remove(&id) {
                     let span = self.build_tool_span(call, false, end_ns);
-                    self.finished_spans.push(span);
+                    self.buffer_span(span);
                 }
             }
         }
@@ -464,6 +723,70 @@ impl OtelExporter {
         }
 
         let span = self.build_turn_span(turn, stop, usage, end_ns);
+        self.buffer_span(span);
+    }
+
+    fn on_digest_started(&mut self) {
+        self.active_digest = Some(ActiveDigest {
+            span_id: self.next_span_id(),
+            parent_span_id: self.current_parent_span_id(),
+            start_ns: now_unix_nanos(),
+            model: self.model.clone(),
+            events: Vec::new(),
+            has_error: false,
+        });
+    }
+
+    /// `kept_from` is the anchor `DigestFinished` announces; `None` when
+    /// the digest ended without one.
+    fn close_digest(&mut self, kept_from: Option<String>) {
+        let Some(digest) = self.active_digest.take() else {
+            return;
+        };
+        let end_ns = now_unix_nanos();
+        let span = self.build_digest_span(digest, kept_from.as_deref(), end_ns);
+        self.buffer_span(span);
+    }
+
+    fn on_ask(&mut self, id: &ka_protocol::AskId, questions: &[ka_protocol::AskQuestion]) {
+        let question = questions.first().filter(|q| !q.text.is_empty()).map(|q| {
+            let redacted = secrets::redact(&q.text);
+            truncate_utf8(&redacted, MAX_TOOL_CONTENT_BYTES).to_string()
+        });
+        self.active_ask = Some(ActiveAsk {
+            span_id: self.next_span_id(),
+            parent_span_id: self.current_parent_span_id(),
+            start_ns: now_unix_nanos(),
+            ask_id: id.0.clone(),
+            questions: questions.len(),
+            options: questions.iter().map(|q| q.options.len()).sum(),
+            question: question.filter(|_| self.include_content),
+        });
+    }
+
+    fn close_ask(&mut self) {
+        let Some(ask) = self.active_ask.take() else {
+            return;
+        };
+        let end_ns = now_unix_nanos();
+        let span = self.build_ask_span(ask, end_ns);
+        self.buffer_span(span);
+    }
+
+    /// Queue a finished span for the next flush. Past [`MAX_BUFFERED_SPANS`]
+    /// (OTLP delivery saturated for a long stretch) the newest span is
+    /// dropped — once per process, loudly.
+    fn buffer_span(&mut self, span: Value) {
+        if self.finished_spans.len() >= MAX_BUFFERED_SPANS {
+            warn_once(
+                &self.warned_buffer,
+                &self.warn,
+                format!(
+                    "span buffer full ({MAX_BUFFERED_SPANS}); dropping newer spans until exports resume"
+                ),
+            );
+            return;
+        }
         self.finished_spans.push(span);
     }
 
@@ -472,19 +795,22 @@ impl OtelExporter {
             return;
         }
         self.session_closed = true;
+        // Anything still pending ends with the session.
+        self.close_ask();
+        self.close_digest(None);
         let end_ns = now_unix_nanos();
         // Close any still-open tool spans.
         let dangling: Vec<ActiveTool> = self.active_tools.drain().map(|(_, v)| v).collect();
         for call in dangling {
             let span = self.build_tool_span(call, false, end_ns);
-            self.finished_spans.push(span);
+            self.buffer_span(span);
         }
         // Close any still-open turn span.
         if self.active_turn.is_some() {
             self.finish_active_turn(Stop::Aborted, Usage::default());
         }
         let session_span = self.build_session_span(end_ns);
-        self.finished_spans.push(session_span);
+        self.buffer_span(session_span);
     }
 
     fn build_tool_span(&self, call: ActiveTool, ok: bool, end_ns: u128) -> Value {
@@ -597,6 +923,74 @@ impl OtelExporter {
         )
     }
 
+    /// One compaction (`DigestStarted` → `DigestFinished`): internal span
+    /// under the turn it interrupted, else under the session.
+    fn build_digest_span(
+        &self,
+        digest: ActiveDigest,
+        kept_from: Option<&str>,
+        end_ns: u128,
+    ) -> Value {
+        let end_ns = end_ns.max(digest.start_ns);
+        let mut attrs = Vec::with_capacity(6);
+        attrs.push(attr_str("ka.operation.name", "digest"));
+        if let Some(strand) = &self.session.strand_id {
+            attrs.push(attr_str("ka.strand.id", strand));
+        }
+        if let Some(m) = digest.model.as_ref().or(self.model.as_ref()) {
+            push_model_attrs(&mut attrs, m);
+        }
+        if let Some(kept) = kept_from {
+            attrs.push(attr_str("ka.digest.kept_from", kept));
+        }
+        let status = if digest.has_error {
+            json!({ "code": STATUS_ERROR, "message": "digest failed" })
+        } else {
+            json!({ "code": STATUS_OK })
+        };
+        build_span_object(
+            &self.session.trace_id,
+            &digest.span_id,
+            Some(&digest.parent_span_id),
+            "ka.digest",
+            SPAN_KIND_INTERNAL,
+            digest.start_ns,
+            end_ns,
+            attrs,
+            &digest.events,
+            status,
+        )
+    }
+
+    /// One pending ask: the time the engine spent blocked on the user,
+    /// under the turn that raised it, else under the session.
+    fn build_ask_span(&self, ask: ActiveAsk, end_ns: u128) -> Value {
+        let end_ns = end_ns.max(ask.start_ns);
+        let mut attrs = Vec::with_capacity(6);
+        attrs.push(attr_str("ka.operation.name", "ask"));
+        attrs.push(attr_str("ka.ask.id", &ask.ask_id));
+        attrs.push(attr_int("ka.ask.questions", ask.questions as u64));
+        attrs.push(attr_int("ka.ask.options", ask.options as u64));
+        if let Some(strand) = &self.session.strand_id {
+            attrs.push(attr_str("ka.strand.id", strand));
+        }
+        if let Some(question) = &ask.question {
+            attrs.push(attr_str("ka.ask.question", question));
+        }
+        build_span_object(
+            &self.session.trace_id,
+            &ask.span_id,
+            Some(&ask.parent_span_id),
+            "ka.ask",
+            SPAN_KIND_INTERNAL,
+            ask.start_ns,
+            end_ns,
+            attrs,
+            &[],
+            json!({ "code": STATUS_OK }),
+        )
+    }
+
     fn build_session_span(&self, end_ns: u128) -> Value {
         let end_ns = end_ns.max(self.session.start_ns);
         let mut attrs = Vec::with_capacity(11);
@@ -634,7 +1028,9 @@ impl OtelExporter {
         build_span_object(
             &self.session.trace_id,
             &self.session.span_id,
-            None,
+            // an inbound TRACEPARENT parents every session span this
+            // process opens, strand switches included
+            self.parent_context.as_ref().map(|p| p.span_id.as_str()),
             "ka.session",
             SPAN_KIND_INTERNAL,
             self.session.start_ns,
@@ -656,40 +1052,57 @@ impl OtelExporter {
     }
 
     /// Best-effort non-blocking flush triggered on `TurnFinished`.
-    /// Writes to the local JSONL file synchronously (fast local append) and
-    /// spawns HTTP delivery onto the Tokio runtime without blocking the turn.
+    /// Hands the batch to the JSONL writer queue and spawns HTTP delivery
+    /// onto the Tokio runtime without blocking the turn.
+    ///
+    /// HTTP backpressure is decided BEFORE draining: with every
+    /// [`MAX_IN_FLIGHT`] slot busy (or off-runtime) the spans stay buffered
+    /// for the next flush — for both sinks, so the file never gets a batch
+    /// OTLP would then miss — instead of being dropped.
     fn flush_nonblocking(&mut self) {
         if self.file.is_none() && self.http.is_none() {
             return;
         }
+        if self.finished_spans.is_empty() {
+            return;
+        }
+        let runtime = match &self.http {
+            Some(_) => {
+                self.in_flight.retain(|h| !h.is_finished());
+                if self.in_flight.len() >= MAX_IN_FLIGHT {
+                    return;
+                }
+                let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                    return;
+                };
+                Some(runtime)
+            }
+            None => None,
+        };
         let Some(payload) = self.take_payload() else {
             return;
         };
-        if let Some(path) = &self.file {
-            append_jsonl(path, &payload, &self.warned_file);
+        if let Some(file) = &self.file {
+            file.append(&payload);
         }
-        if let Some(http) = self.http.clone() {
-            self.in_flight.retain(|h| !h.is_finished());
-            if self.in_flight.len() < MAX_IN_FLIGHT {
-                if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    let handle = rt.spawn(async move {
-                        post_otlp(&http, &payload).await;
-                    });
-                    self.in_flight.push(handle);
-                }
-            }
+        if let (Some(sink), Some(runtime)) = (self.http.clone(), runtime) {
+            let handle = runtime.spawn(async move {
+                post_otlp(&sink, &payload).await;
+            });
+            self.in_flight.push(handle);
         }
     }
 
     /// Flush all buffered spans and await HTTP delivery (bounded by
-    /// `HTTP_TIMEOUT`). Best-effort: never panics or returns an error.
+    /// `HTTP_TIMEOUT` per attempt). Best-effort: never panics or returns an
+    /// error.
     pub async fn flush(&mut self) {
         if self.file.is_none() && self.http.is_none() {
             return;
         }
         if let Some(payload) = self.take_payload() {
-            if let Some(path) = &self.file {
-                append_jsonl(path, &payload, &self.warned_file);
+            if let Some(file) = &self.file {
+                file.append(&payload);
             }
             if let Some(http) = &self.http {
                 post_otlp(http, &payload).await;
@@ -697,8 +1110,9 @@ impl OtelExporter {
         }
     }
 
-    /// Finalize the session span, flush remaining spans, and await any
-    /// in-flight background HTTP exports up to `HTTP_TIMEOUT`.
+    /// Finalize the session span, flush remaining spans, await any
+    /// in-flight background HTTP exports up to `HTTP_TIMEOUT`, and drain
+    /// the JSONL writer so every queued batch is on disk.
     pub async fn finish(&mut self) {
         self.close_dangling_and_session();
         self.flush().await;
@@ -710,6 +1124,9 @@ impl OtelExporter {
                 }
             })
             .await;
+        }
+        if let Some(mut file) = self.file.take() {
+            file.close();
         }
     }
 
@@ -813,12 +1230,17 @@ fn resolve_config(
         }
     }
 
+    // An invalid traceparent is ignored (W3C trace-context rule), like an
+    // absent one.
+    let parent_context = env_get("TRACEPARENT").and_then(|raw| parse_traceparent(&raw));
+
     Some(ResolvedTelemetry {
         otlp_endpoint: endpoint,
         otlp_headers: headers,
         file,
         service_name,
         include_content: cfg.effective_include_content(),
+        parent_context,
     })
 }
 
@@ -902,22 +1324,68 @@ fn resolve_header_value(raw: &str, env_get: &impl Fn(&str) -> Option<String>) ->
     Some(out)
 }
 
+/// Parse a W3C trace-context `traceparent`
+/// (`version-trace_id-parent_id-flags`): 2/32/16/2 hex digits. Rejected:
+/// version `ff`, an all-zero trace or parent id, a wrong-length field, and
+/// — for version `00` — anything after the flags. Hex is accepted in
+/// either case and normalized to lower case.
+fn parse_traceparent(raw: &str) -> Option<RemoteParent> {
+    let mut fields = raw.trim().split('-');
+    // version, trace id, parent id, flags: 1, 16, 8 and 1 bytes
+    let version = parse_hex_field(fields.next()?, 1)?;
+    if version == [0xff] {
+        return None;
+    }
+    let trace_id = parse_hex_field(fields.next()?, 16)?;
+    let span_id = parse_hex_field(fields.next()?, 8)?;
+    let _flags = parse_hex_field(fields.next()?, 1)?;
+    if trace_id.iter().all(|&b| b == 0) || span_id.iter().all(|&b| b == 0) {
+        return None;
+    }
+    // version 00 admits no further fields; later versions may append some
+    if version == [0] && fields.next().is_some() {
+        return None;
+    }
+    Some(RemoteParent {
+        trace_id: encode_hex(&trace_id),
+        span_id: encode_hex(&span_id),
+    })
+}
+
+/// One `traceparent` field of `len` bytes, written as `len * 2` hex digits.
+fn parse_hex_field(field: &str, len: usize) -> Option<Vec<u8>> {
+    if field.len() != len * 2 {
+        return None;
+    }
+    field
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let hi = (pair[0] as char).to_digit(16)?;
+            let lo = (pair[1] as char).to_digit(16)?;
+            Some((hi * 16 + lo) as u8)
+        })
+        .collect()
+}
+
 fn build_http_sink(
     endpoint: String,
     headers: &[(String, String)],
-    warned: &Arc<AtomicBool>,
+    warn: &WarnSink,
 ) -> Option<HttpSink> {
+    let warned = Arc::new(AtomicBool::new(false));
     if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
         warn_once(
-            warned,
-            &format!("invalid OTLP endpoint {endpoint:?} (expected http:// or https://)"),
+            &warned,
+            warn,
+            format!("invalid OTLP endpoint {endpoint:?} (expected http:// or https://)"),
         );
         return None;
     }
     let client = match reqwest::Client::builder().timeout(HTTP_TIMEOUT).build() {
         Ok(c) => c,
         Err(e) => {
-            warn_once(warned, &format!("OTLP HTTP client init failed: {e}"));
+            warn_once(&warned, warn, format!("OTLP HTTP client init failed: {e}"));
             return None;
         }
     };
@@ -935,27 +1403,23 @@ fn build_http_sink(
         client,
         endpoint,
         headers: header_map,
-        warned: Arc::clone(warned),
+        warned,
+        warn: warn.clone(),
     })
 }
 
-fn append_jsonl(path: &Path, payload: &Value, warned: &Arc<AtomicBool>) {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            warn_once(
-                warned,
-                &format!("telemetry file mkdir {}: {e}", parent.display()),
-            );
-            return;
-        }
+/// One JSONL line onto the local sink (writer thread only).
+fn append_line(path: &Path, line: &str, warned: &AtomicBool, warn: &WarnSink) {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        warn_once(
+            warned,
+            warn,
+            format!("telemetry file mkdir {}: {e}", parent.display()),
+        );
+        return;
     }
-    let line = match serde_json::to_string(payload) {
-        Ok(s) => s,
-        Err(e) => {
-            warn_once(warned, &format!("telemetry JSON encode failed: {e}"));
-            return;
-        }
-    };
     let mut open = std::fs::OpenOptions::new();
     open.create(true).append(true);
     #[cfg(unix)]
@@ -968,59 +1432,83 @@ fn append_jsonl(path: &Path, payload: &Value, warned: &Arc<AtomicBool>) {
     let mut file = match open.open(path) {
         Ok(f) => f,
         Err(e) => {
-            warn_once(warned, &format!("telemetry file {}: {e}", path.display()));
+            warn_once(
+                warned,
+                warn,
+                format!("telemetry file {}: {e}", path.display()),
+            );
             return;
         }
     };
     if let Err(e) = writeln!(file, "{line}") {
         warn_once(
             warned,
-            &format!("telemetry file write {}: {e}", path.display()),
+            warn,
+            format!("telemetry file write {}: {e}", path.display()),
         );
     }
 }
 
+/// One OTLP export: up to [`MAX_OTLP_RETRIES`] more attempts on 429, 5xx,
+/// or a transport error, each after a short backoff. Any other status is
+/// final. Best-effort: the outcome only shows up as a first-once warning.
 async fn post_otlp(sink: &HttpSink, payload: &Value) {
     let body = match serde_json::to_vec(payload) {
         Ok(b) => b,
         Err(e) => {
-            warn_once(&sink.warned, &format!("OTLP JSON encode failed: {e}"));
+            warn_once(
+                &sink.warned,
+                &sink.warn,
+                format!("OTLP JSON encode failed: {e}"),
+            );
             return;
         }
     };
-    let resp = sink
-        .client
-        .post(&sink.endpoint)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header(reqwest::header::USER_AGENT, format!("ka/{KA_VERSION}"))
-        .headers(sink.headers.clone())
-        .body(body)
-        .send()
-        .await;
-    match resp {
-        Ok(r) if r.status().is_success() => {}
-        Ok(r) => {
-            warn_once(
-                &sink.warned,
-                &format!(
-                    "OTLP export to {} returned HTTP {}",
-                    sink.endpoint,
-                    r.status()
-                ),
-            );
+    let mut attempt = 0usize;
+    loop {
+        attempt += 1;
+        let result = sink
+            .client
+            .post(&sink.endpoint)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::USER_AGENT, format!("ka/{KA_VERSION}"))
+            .headers(sink.headers.clone())
+            .body(body.clone())
+            .send()
+            .await;
+        let retry = match &result {
+            Ok(response) if response.status().is_success() => return,
+            Ok(response) => otlp_status_retryable(response.status()),
+            Err(_) => true,
+        };
+        if retry && attempt <= MAX_OTLP_RETRIES {
+            tokio::time::sleep(OTLP_RETRY_BACKOFF[attempt - 1]).await;
+            continue;
         }
-        Err(e) => {
-            warn_once(
-                &sink.warned,
-                &format!("OTLP export to {} failed: {e}", sink.endpoint),
-            );
-        }
+        let failure = match result {
+            Ok(response) => format!(
+                "OTLP export to {} returned HTTP {}",
+                sink.endpoint,
+                response.status()
+            ),
+            Err(e) => format!("OTLP export to {} failed: {e}", sink.endpoint),
+        };
+        warn_once(&sink.warned, &sink.warn, failure);
+        return;
     }
 }
 
-fn warn_once(flag: &AtomicBool, msg: &str) {
+/// 429 and 5xx answers are worth another attempt; any other status is final.
+fn otlp_status_retryable(status: reqwest::StatusCode) -> bool {
+    status.as_u16() == 429 || status.is_server_error()
+}
+
+/// Fire `msg` the first time `flag` is seen; later messages on the same
+/// flag are swallowed. Where it goes is the sink's business — a quiet sink
+/// (raw-mode TUI) drops it without touching the terminal.
+fn warn_once(flag: &AtomicBool, sink: &WarnSink, msg: String) {
     if !flag.swap(true, Ordering::Relaxed) {
-        eprintln!("ka: telemetry: {msg}");
+        sink.emit(msg);
     }
 }
 
@@ -1214,7 +1702,146 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use ka_protocol::{AskId, AskQuestion, RecordId};
+    use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Read one request (headers + body) off `stream`.
+    async fn read_one(stream: &mut tokio::net::TcpStream) -> Option<(String, Value)> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = stream.read(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none()
+                && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let head = String::from_utf8_lossy(&raw[..pos]);
+                for line in head.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(start) = header_end
+                && raw.len() >= start + content_len
+            {
+                break;
+            }
+        }
+        let start = header_end?;
+        let head = String::from_utf8_lossy(&raw[..start - 4]).to_string();
+        let body = serde_json::from_slice(&raw[start..start + content_len]).ok()?;
+        Some((head, body))
+    }
+
+    /// Answer with `status` and an empty JSON body, then close.
+    async fn respond(stream: &mut tokio::net::TcpStream, status: u16) {
+        let reason = reqwest::StatusCode::from_u16(status)
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let _ = stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 {reason}\r\nContent-Type: application/json\r\n\
+                     Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .as_bytes(),
+            )
+            .await;
+        let _ = stream.shutdown().await;
+    }
+
+    /// An exporter posting to `addr`, with every warning captured.
+    fn http_exporter(
+        addr: std::net::SocketAddr,
+    ) -> (OtelExporter, Arc<std::sync::Mutex<Vec<String>>>) {
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let resolved = ResolvedTelemetry {
+            otlp_endpoint: Some(format!("http://{addr}/v1/traces")),
+            otlp_headers: Vec::new(),
+            file: None,
+            service_name: "ka-loopback".to_string(),
+            include_content: false,
+            parent_context: None,
+        };
+        (
+            OtelExporter::from_resolved(resolved, None, WarnSink::Captured(Arc::clone(&captured))),
+            captured,
+        )
+    }
+
+    /// Every span of one export request, by name.
+    fn spans_named<'a>(payload: &'a Value, name: &str) -> Vec<&'a Value> {
+        payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["name"] == name)
+            .collect()
+    }
+
+    fn attr_of<'a>(span: &'a Value, key: &str) -> Option<&'a Value> {
+        span["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|kv| kv["key"] == key)
+            .map(|kv| &kv["value"])
+    }
+
+    /// A loopback OTLP endpoint answering each request with the next
+    /// scripted status (the last one repeats); `0` closes the connection
+    /// without a response — a transport error for the client. Returns the
+    /// address and the request counter.
+    async fn scripted_otlp_server(script: Vec<u16>) -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let script = Arc::new(std::sync::Mutex::new(script));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (script_srv, hits_srv) = (Arc::clone(&script), Arc::clone(&hits));
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let script = Arc::clone(&script_srv);
+                let hits = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    if read_one(&mut stream).await.is_none() {
+                        return;
+                    }
+                    let nth = hits.fetch_add(1, Ordering::Relaxed);
+                    let status = {
+                        let script = script.lock().unwrap_or_else(|p| p.into_inner());
+                        script[nth.min(script.len() - 1)]
+                    };
+                    if status != 0 {
+                        respond(&mut stream, status).await;
+                    } else {
+                        let _ = stream.shutdown().await;
+                    }
+                });
+            }
+        });
+        (addr, hits)
+    }
+
+    /// One complete turn (no tools) on `exp`.
+    fn finish_turn(exp: &mut OtelExporter) {
+        exp.on_event(&Event::TurnStarted {
+            context: ContextMeter::default(),
+        });
+        exp.on_event(&Event::TurnFinished {
+            stop: Stop::Done,
+            usage: Usage::default(),
+        });
+    }
 
     fn temp_path(tag: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -1234,8 +1861,10 @@ mod tests {
                 file: None,
                 service_name: service_name.to_string(),
                 include_content,
+                parent_context: None,
             },
             model,
+            WarnSink::Stderr,
         )
     }
 
@@ -1550,7 +2179,7 @@ mod tests {
             ..TelemetryConfig::default()
         };
         let resolved = resolve_config(&cfg, true, |_| None).unwrap();
-        let mut exp = OtelExporter::from_resolved(resolved, None);
+        let mut exp = OtelExporter::from_resolved(resolved, None, WarnSink::Stderr);
         exp.on_event(&Event::TurnStarted {
             context: ContextMeter::default(),
         });
@@ -1576,7 +2205,11 @@ mod tests {
         };
         let resolved = resolve_config(&cfg, true, |_| None).unwrap();
         assert_eq!(resolved.otlp_endpoint, None);
-        let mut exp = OtelExporter::from_resolved(resolved, Some("anthropic/claude-sonnet-5"));
+        let mut exp = OtelExporter::from_resolved(
+            resolved,
+            Some("anthropic/claude-sonnet-5"),
+            WarnSink::Stderr,
+        );
         exp.on_event(&Event::SessionInfo {
             id: "strand-local".into(),
         });
@@ -1626,46 +2259,12 @@ mod tests {
                     break;
                 };
                 let (mut stream, _) = accepted.unwrap();
-                let mut raw = Vec::new();
-                let mut buf = [0u8; 4096];
-                let mut header_end = None;
-                let mut content_len = 0usize;
-                loop {
-                    let n = stream.read(&mut buf).await.unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    raw.extend_from_slice(&buf[..n]);
-                    if header_end.is_none() {
-                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                            header_end = Some(pos + 4);
-                            let head = String::from_utf8_lossy(&raw[..pos]);
-                            for line in head.lines() {
-                                if let Some((k, v)) = line.split_once(':') {
-                                    if k.eq_ignore_ascii_case("content-length") {
-                                        content_len = v.trim().parse().unwrap_or(0);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if let Some(start) = header_end {
-                        if raw.len() >= start + content_len {
-                            break;
-                        }
-                    }
-                }
-                let start = header_end.unwrap();
-                let head = String::from_utf8_lossy(&raw[..start - 4]).to_string();
+                let Some((head, body)) = read_one(&mut stream).await else {
+                    continue;
+                };
                 let req_line = head.lines().next().unwrap().to_string();
-                let body: Value = serde_json::from_slice(&raw[start..start + content_len]).unwrap();
                 received_srv.lock().await.push((req_line, head, body));
-                let _ = stream
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-                    )
-                    .await;
-                let _ = stream.shutdown().await;
+                respond(&mut stream, 200).await;
             }
         });
 
@@ -1683,7 +2282,8 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        let mut exp = OtelExporter::from_resolved(resolved, Some("openai/gpt-5.2"));
+        let mut exp =
+            OtelExporter::from_resolved(resolved, Some("openai/gpt-5.2"), WarnSink::Stderr);
         exp.on_event(&Event::SessionInfo {
             id: "strand-http".into(),
         });
@@ -1757,7 +2357,7 @@ mod tests {
             ..TelemetryConfig::default()
         };
         let resolved = resolve_config(&cfg, false, |_| None).unwrap();
-        let mut exp = OtelExporter::from_resolved(resolved, None);
+        let mut exp = OtelExporter::from_resolved(resolved, None, WarnSink::Stderr);
         exp.on_event(&Event::TurnStarted {
             context: ContextMeter::default(),
         });
@@ -1838,5 +2438,494 @@ mod tests {
             resolved.otlp_headers,
             vec![("X-Keep".to_string(), "ok".to_string())]
         );
+    }
+
+    /// Every OTLP slot busy: the turn that finishes meanwhile keeps its
+    /// span buffered — both sinks see it on the next flush — instead of
+    /// vanishing.
+    #[tokio::test]
+    async fn saturated_otlp_pipeline_retains_spans_instead_of_dropping_them() {
+        // responses are held until the test releases them, so every post
+        // stays in flight for as long as the backlog needs to build up
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let (hits_srv, release_srv) = (Arc::clone(&hits), Arc::clone(&release));
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let (hits, release) = (Arc::clone(&hits_srv), Arc::clone(&release_srv));
+                tokio::spawn(async move {
+                    if read_one(&mut stream).await.is_none() {
+                        return;
+                    }
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    while !release.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    respond(&mut stream, 200).await;
+                });
+            }
+        });
+        let (mut exp, warnings) = http_exporter(addr);
+        for _ in 0..MAX_IN_FLIGHT {
+            finish_turn(&mut exp);
+        }
+        assert_eq!(exp.in_flight.len(), MAX_IN_FLIGHT);
+        assert!(exp.finished_spans.is_empty());
+        finish_turn(&mut exp);
+        assert_eq!(
+            exp.in_flight.len(),
+            MAX_IN_FLIGHT,
+            "no slot frees up while the endpoint holds its responses"
+        );
+        assert_eq!(
+            exp.finished_spans.len(),
+            1,
+            "the span finished while every slot was busy stays buffered"
+        );
+
+        release.store(true, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !exp.in_flight.iter().all(|h| h.is_finished()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // the next flush ships the backlog together with its own span
+        finish_turn(&mut exp);
+        assert!(exp.finished_spans.is_empty());
+        exp.finish().await;
+        server.abort();
+        assert_eq!(hits.load(Ordering::Relaxed), MAX_IN_FLIGHT + 2);
+        assert!(warnings.lock().unwrap().is_empty(), "nothing was dropped");
+    }
+
+    /// 429/5xx and transport errors get up to two more attempts (short
+    /// backoff between them); any other status is final.
+    #[tokio::test]
+    async fn otlp_export_retries_transient_failures_at_most_twice() {
+        // 503, 503, then 200: one background export lands on its 3rd attempt
+        let (addr, hits) = scripted_otlp_server(vec![503, 503, 200]).await;
+        let (mut exp, warnings) = http_exporter(addr);
+        finish_turn(&mut exp);
+        exp.finish().await;
+        // background export (3 attempts) + the session flush (200 at once)
+        assert_eq!(hits.load(Ordering::Relaxed), 4);
+        assert!(warnings.lock().unwrap().is_empty(), "{warnings:?}");
+
+        // a dropped connection is a transport error: retried, still bounded
+        {
+            let (addr, hits) = scripted_otlp_server(vec![0]).await;
+            let (mut exp, warnings) = http_exporter(addr);
+            finish_turn(&mut exp);
+            exp.finish().await;
+            // the background export tries 3 times and warns once; the
+            // session flush posted from `finish` tries its own 3
+            assert_eq!(hits.load(Ordering::Relaxed), 6);
+            let warnings = warnings.lock().unwrap();
+            assert_eq!(
+                warnings.len(),
+                1,
+                "one warning per failure class: {warnings:?}"
+            );
+            assert!(warnings[0].contains("failed"), "{}", warnings[0]);
+        }
+
+        // 400 is final: no retry, one warning
+        {
+            let (addr, hits) = scripted_otlp_server(vec![400]).await;
+            let (mut exp, warnings) = http_exporter(addr);
+            finish_turn(&mut exp);
+            exp.finish().await;
+            assert_eq!(hits.load(Ordering::Relaxed), 2);
+            let warnings = warnings.lock().unwrap();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains("HTTP 400"), "{}", warnings[0]);
+        }
+    }
+
+    /// The JSONL sink writes from its own thread: flushes hand off in
+    /// order and never wait on the disk, and `finish` drains the queue.
+    #[tokio::test]
+    async fn file_sink_writer_keeps_flush_order_and_finish_drains_the_queue() {
+        let path = temp_path("writer-order");
+        let _ = std::fs::remove_file(&path);
+        let resolved = ResolvedTelemetry {
+            otlp_endpoint: None,
+            otlp_headers: Vec::new(),
+            file: Some(path.clone()),
+            service_name: "ka-file".to_string(),
+            include_content: false,
+            parent_context: None,
+        };
+        let mut exp = OtelExporter::from_resolved(resolved, None, WarnSink::Quiet);
+        for _ in 0..40 {
+            finish_turn(&mut exp);
+        }
+        exp.finish().await;
+        assert!(exp.file.is_none(), "finish closes the sink");
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let mut starts = Vec::new();
+        let mut names = Vec::new();
+        for line in content.lines() {
+            let v: Value = serde_json::from_str(line).unwrap();
+            let spans = v["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .unwrap();
+            assert_eq!(spans.len(), 1, "one span per flush: {line}");
+            starts.push(spans[0]["startTimeUnixNano"].as_str().unwrap().to_string());
+            names.push(spans[0]["name"].as_str().unwrap().to_string());
+        }
+        assert_eq!(names.len(), 41, "40 turn flushes + the session flush");
+        assert_eq!(names.last().unwrap(), "ka.session");
+        assert!(names[..40].iter().all(|n| n == "chat"));
+        // the turn batches landed in flush order: their start times never
+        // go backwards (the session span starts before all of them)
+        assert!(
+            starts[..40].windows(2).all(|pair| pair[0] <= pair[1]),
+            "{starts:?}"
+        );
+    }
+
+    /// The writer queue is bounded and an append is a `try_send`: with the
+    /// writer stalled, the queue fills and every further batch is refused
+    /// at once with a single warning — never a blocking send.
+    #[test]
+    fn file_sink_queue_is_bounded_and_append_never_blocks() {
+        let (tx, _stalled_writer) = std::sync::mpsc::sync_channel::<String>(FILE_QUEUE_CAPACITY);
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut sink = FileSink {
+            tx: Some(tx),
+            thread: None,
+            warned: Arc::new(AtomicBool::new(false)),
+            warn: WarnSink::Captured(Arc::clone(&captured)),
+        };
+        for _ in 0..FILE_QUEUE_CAPACITY + 5 {
+            sink.append(&json!({ "resourceSpans": [] }));
+        }
+        let captured = captured.lock().unwrap();
+        assert_eq!(captured.len(), 1, "one warning for the whole backlog");
+        assert!(captured[0].contains("backlog full"), "{}", captured[0]);
+        drop(captured);
+        // closing is idempotent and drops the sender
+        sink.close();
+        sink.close();
+        assert!(sink.tx.is_none() && sink.thread.is_none());
+    }
+
+    /// The TUI builds its exporter quiet (a raw-mode terminal must never
+    /// see stderr bytes); headless surfaces keep the stderr warning.
+    /// Warnings fire once per flag wherever they go.
+    #[test]
+    fn quiet_stderr_swallows_warnings_and_each_flag_fires_once() {
+        let cfg = TelemetryConfig {
+            file: Some(temp_path("quiet")),
+            ..TelemetryConfig::default()
+        };
+        let quiet = OtelExporter::from_config(&cfg, None, true, true).unwrap();
+        assert!(matches!(quiet.warn, WarnSink::Quiet));
+        assert!(
+            quiet
+                .file
+                .as_ref()
+                .is_some_and(|sink| matches!(sink.warn, WarnSink::Quiet)),
+            "the file writer inherits the quiet sink"
+        );
+        drop(quiet);
+        let loud = OtelExporter::from_config(&cfg, None, true, false).unwrap();
+        assert!(matches!(loud.warn, WarnSink::Stderr));
+        drop(loud);
+        let _ = std::fs::remove_file(temp_path("quiet"));
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = WarnSink::Captured(Arc::clone(&captured));
+        let flag = AtomicBool::new(false);
+        warn_once(&flag, &sink, "first".to_string());
+        warn_once(&flag, &sink, "swallowed".to_string());
+        assert_eq!(*captured.lock().unwrap(), vec!["first".to_string()]);
+        // a quiet sink still latches the flag, so the warning counts as fired
+        let quiet_flag = AtomicBool::new(false);
+        warn_once(&quiet_flag, &WarnSink::Quiet, "gone".to_string());
+        assert!(quiet_flag.load(Ordering::Relaxed));
+        assert_eq!(captured.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn traceparent_parses_w3c_context_and_rejects_invalid_values() {
+        let ok =
+            parse_traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01").unwrap();
+        assert_eq!(
+            ok,
+            RemoteParent {
+                trace_id: "0af7651916cd43dd8448eb211c80319c".to_string(),
+                span_id: "b7ad6b7169203331".to_string(),
+            }
+        );
+        // tolerant: whitespace and upper-case hex normalize
+        assert_eq!(
+            parse_traceparent("  00-0AF7651916CD43DD8448EB211C80319C-B7AD6B7169203331-00  ")
+                .unwrap(),
+            ok
+        );
+        // a later version may append fields
+        assert!(
+            parse_traceparent("01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra")
+                .is_some()
+        );
+        for bad in [
+            "",
+            "00",
+            "0-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-1",
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra",
+            "ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            "00-00000000000000000000000000000000-b7ad6b7169203331-01",
+            "00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01",
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-zz",
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331",
+            "00-0af7651916cd43dd8448eb211c80319z-b7ad6b7169203331-01",
+        ] {
+            assert!(parse_traceparent(bad).is_none(), "{bad:?} must be rejected");
+        }
+    }
+
+    /// A valid `TRACEPARENT` continues the inbound trace: every span
+    /// carries its trace id and each session span (strand switches
+    /// included) names its parent span.
+    #[test]
+    fn traceparent_makes_session_spans_children_of_the_inbound_context() {
+        let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let cfg = TelemetryConfig {
+            file: Some(temp_path("unused")),
+            ..TelemetryConfig::default()
+        };
+        let resolved = resolve_config(&cfg, true, |k| {
+            (k == "TRACEPARENT").then(|| traceparent.to_string())
+        })
+        .unwrap();
+        assert_eq!(
+            resolved.parent_context,
+            Some(RemoteParent {
+                trace_id: "0af7651916cd43dd8448eb211c80319c".to_string(),
+                span_id: "b7ad6b7169203331".to_string(),
+            })
+        );
+        // an invalid value is ignored, like an absent one
+        let ignored = resolve_config(&cfg, true, |k| {
+            (k == "TRACEPARENT")
+                .then(|| "00-00000000000000000000000000000000-b7ad6b7169203331-01".to_string())
+        })
+        .unwrap();
+        assert_eq!(ignored.parent_context, None);
+
+        // an in-memory exporter (no sink drains it) carrying the context
+        let mut exp = OtelExporter::from_resolved(
+            ResolvedTelemetry {
+                otlp_endpoint: None,
+                otlp_headers: Vec::new(),
+                file: None,
+                service_name: "ka-traceparent".to_string(),
+                include_content: false,
+                parent_context: resolved.parent_context.clone(),
+            },
+            None,
+            WarnSink::Quiet,
+        );
+        for strand in ["strand-a", "strand-b"] {
+            exp.on_event(&Event::SessionInfo {
+                id: strand.to_string(),
+            });
+            exp.on_event(&Event::TurnStarted {
+                context: ContextMeter::default(),
+            });
+            exp.on_event(&Event::CallStarted {
+                tool: "read".into(),
+                id: "c1".into(),
+                detail: "x".into(),
+            });
+            exp.on_event(&Event::CallFinished {
+                tool: "read".into(),
+                id: "c1".into(),
+                ok: true,
+            });
+            exp.on_event(&Event::TurnFinished {
+                stop: Stop::Done,
+                usage: Usage::default(),
+            });
+        }
+        exp.close_dangling_and_session();
+        let payload = exp.take_payload().unwrap();
+        let spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+            .as_array()
+            .unwrap();
+        assert_eq!(spans.len(), 6, "2 × (tool + turn) + 2 sessions");
+        for span in spans {
+            assert_eq!(
+                span["traceId"], "0af7651916cd43dd8448eb211c80319c",
+                "{span}"
+            );
+        }
+        let sessions = spans_named(&payload, "ka.session");
+        assert_eq!(sessions.len(), 2);
+        for session in &sessions {
+            assert_eq!(session["parentSpanId"], "b7ad6b7169203331", "{session}");
+        }
+        // children still hang off their own session span
+        for turn in spans_named(&payload, "chat") {
+            assert!(
+                sessions.iter().any(|s| s["spanId"] == turn["parentSpanId"]),
+                "{turn}"
+            );
+        }
+    }
+
+    /// `DigestStarted`/`DigestFinished` and `Ask` emit their own spans
+    /// under the turn they interrupt (else the session), and a pending one
+    /// ends on the first event that proves the engine moved past it.
+    #[test]
+    fn digest_and_ask_events_emit_spans_under_the_active_turn() {
+        let mut exp = in_memory_exporter("ka-digest-ask", true, Some("openai/gpt-5.2"));
+        exp.on_event(&Event::SessionInfo {
+            id: "strand-da".into(),
+        });
+        exp.on_event(&Event::TurnStarted {
+            context: ContextMeter::default(),
+        });
+        let turn_span_id = exp.active_turn.as_ref().unwrap().span_id.clone();
+
+        // the ask stays open across the notes the engine sends while it
+        // is pending; the turn resuming closes it
+        exp.on_event(&Event::Ask {
+            id: AskId("q1".into()),
+            questions: vec![AskQuestion {
+                text: "Deploy with AKIAIOSFODNN7EXAMPLE?".into(),
+                options: vec!["yes".into(), "no".into()],
+                detail: None,
+            }],
+        });
+        exp.on_event(&Event::Note {
+            message: "command ignored while an ask is pending".into(),
+        });
+        assert!(exp.active_ask.is_some());
+        exp.on_event(&Event::CallStarted {
+            tool: "bash".into(),
+            id: "c1".into(),
+            detail: "deploy".into(),
+        });
+        assert!(exp.active_ask.is_none());
+        exp.on_event(&Event::CallFinished {
+            tool: "bash".into(),
+            id: "c1".into(),
+            ok: true,
+        });
+
+        // a mid-turn compaction: notes during the digest do not end it,
+        // DigestFinished does and carries the kept anchor
+        exp.on_event(&Event::DigestStarted);
+        exp.on_event(&Event::Note {
+            message: "context digested".into(),
+        });
+        assert!(exp.active_digest.is_some());
+        exp.on_event(&Event::DigestFinished {
+            kept: RecordId("r9".into()),
+        });
+        assert!(exp.active_digest.is_none());
+        exp.on_event(&Event::TurnFinished {
+            stop: Stop::Done,
+            usage: Usage::default(),
+        });
+
+        // a standalone compaction the engine never finishes explicitly ends
+        // on the next real event (Idle), without a kept anchor
+        exp.on_event(&Event::DigestStarted);
+        exp.on_event(&Event::Note {
+            message: "context digested".into(),
+        });
+        exp.on_event(&Event::Idle);
+        assert!(exp.active_digest.is_none());
+        // an ask the surface never answered ends with the session
+        exp.on_event(&Event::Ask {
+            id: AskId("q2".into()),
+            questions: vec![AskQuestion {
+                text: "Still there?".into(),
+                options: Vec::new(),
+                detail: None,
+            }],
+        });
+        exp.close_dangling_and_session();
+
+        let payload = exp.take_payload().unwrap();
+        let asks = spans_named(&payload, "ka.ask");
+        assert_eq!(asks.len(), 2, "{payload}");
+        let ask = &asks[0];
+        assert_eq!(ask["parentSpanId"], turn_span_id.as_str());
+        assert_eq!(ask["kind"], SPAN_KIND_INTERNAL);
+        assert_eq!(ask["status"]["code"], STATUS_OK);
+        assert_eq!(attr_of(ask, "ka.ask.id").unwrap()["stringValue"], "q1");
+        assert_eq!(attr_of(ask, "ka.ask.questions").unwrap()["intValue"], "1");
+        assert_eq!(attr_of(ask, "ka.ask.options").unwrap()["intValue"], "2");
+        // include_content opted in: the question rides, redacted
+        let question = attr_of(ask, "ka.ask.question").unwrap()["stringValue"]
+            .as_str()
+            .unwrap();
+        assert!(!question.contains("AKIAIOSFODNN7EXAMPLE"), "{question}");
+        assert!(question.contains("[redacted:aws-key]"), "{question}");
+        // the unanswered ask hangs off the session (no turn was active)
+        assert_eq!(
+            asks[1]["parentSpanId"],
+            spans_named(&payload, "ka.session")[0]["spanId"]
+        );
+
+        let digests = spans_named(&payload, "ka.digest");
+        assert_eq!(digests.len(), 2, "{payload}");
+        assert_eq!(digests[0]["parentSpanId"], turn_span_id.as_str());
+        assert_eq!(
+            attr_of(digests[0], "ka.digest.kept_from").unwrap()["stringValue"],
+            "r9"
+        );
+        assert_eq!(
+            attr_of(digests[0], "gen_ai.request.model").unwrap()["stringValue"],
+            "gpt-5.2"
+        );
+        assert_eq!(digests[0]["status"]["code"], STATUS_OK);
+        assert_eq!(digests[0]["kind"], SPAN_KIND_INTERNAL);
+        assert_eq!(
+            digests[1]["parentSpanId"],
+            spans_named(&payload, "ka.session")[0]["spanId"]
+        );
+        assert!(
+            attr_of(digests[1], "ka.digest.kept_from").is_none(),
+            "an implicitly ended digest carries no anchor"
+        );
+    }
+
+    /// Privacy default: an ask never exports its question text.
+    #[test]
+    fn ask_span_strips_question_text_unless_content_is_included() {
+        let mut exp = in_memory_exporter("ka-ask-private", false, None);
+        exp.on_event(&Event::TurnStarted {
+            context: ContextMeter::default(),
+        });
+        exp.on_event(&Event::Ask {
+            id: AskId("q1".into()),
+            questions: vec![AskQuestion {
+                text: "SECRET_QUESTION_4242".into(),
+                options: vec!["yes".into()],
+                detail: None,
+            }],
+        });
+        exp.on_event(&Event::TurnFinished {
+            stop: Stop::Done,
+            usage: Usage::default(),
+        });
+        exp.close_dangling_and_session();
+        let payload = exp.take_payload().unwrap();
+        let ask = &spans_named(&payload, "ka.ask")[0];
+        assert!(attr_of(ask, "ka.ask.question").is_none(), "{ask}");
+        assert!(!payload.to_string().contains("SECRET_QUESTION_4242"));
     }
 }

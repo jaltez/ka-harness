@@ -4,6 +4,10 @@
 //! (written atomically by active `ka` sessions) and renders either a
 //! structured snapshot (`--json` / `--once`) or an interactive ratatui
 //! dashboard with one-keystroke jump/resume or attach.
+//!
+//! Enter resumes finished sessions and attaches read-only to served ones;
+//! a live session without a `serve_url` is refused — its process owns the
+//! strand's only writer (see [`open_refusal`]).
 
 use std::collections::HashSet;
 use std::io::IsTerminal;
@@ -12,8 +16,8 @@ use std::process::{Command, ExitCode};
 
 use ka_protocol::Event;
 use ka_strand::presence::{
-    LivePresence, LiveSession, LiveState, live_dir, marker_path, now_ms, prune_stale_entries,
-    remove_live_session, sort_sessions,
+    LivePresence, LiveSession, LiveState, is_session_alive, live_dir, marker_path, now_ms,
+    prune_stale_entries, remove_live_session, sort_sessions,
 };
 use ka_term::board::{BoardAction, run_board_tui};
 
@@ -32,7 +36,7 @@ pub fn run(json: bool, once: bool, all_recent: bool) -> Result<ExitCode, String>
         return Ok(ExitCode::SUCCESS);
     }
 
-    match run_board_tui(&dir, all_recent, recent_sessions_for_cwd) {
+    match run_board_tui(&dir, all_recent, recent_sessions_for_cwd, &open_refusal) {
         Ok(BoardAction::Quit) => Ok(ExitCode::SUCCESS),
         Ok(BoardAction::Open(session)) => open_session(&session),
         Err(err) => Err(format!("board tui: {err}")),
@@ -156,9 +160,32 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// Why `Enter` may not open `session`. A live session with no `serve_url`
+/// owns its strand's only writer — strands are single-writer with no
+/// cross-process lock, so a second `ka --session` would interleave two
+/// writers on one JSONL file. Read-only `ka attach` (needs `ka serve`) and
+/// resuming a session whose process is gone are fine: `Ok(())`.
+fn open_refusal(session: &LiveSession) -> Result<(), String> {
+    if session.serve_url.is_some() || !is_session_alive(session) {
+        return Ok(());
+    }
+    Err(format!(
+        "session {} is live in another ka process (pid {}, {}) with no serve URL: a strand is \
+         single-writer with no cross-process lock, so opening a second `ka --session {}` here \
+         would interleave two writers on the same JSONL. Observe it read-only via `ka serve` + \
+         `ka attach`, or resume it once that process exits.",
+        session.strand_id,
+        session.pid,
+        session.state.label(),
+        session.strand_id
+    ))
+}
+
 /// Launch `ka --session <id>` (or `ka attach <id> --addr <url>` if `serve_url`
-/// is present) in the selected session's `cwd`.
+/// is present) in the selected session's `cwd`. Refuses a live session
+/// without a `serve_url` ([`open_refusal`]) before anything is spawned.
 fn open_session(session: &LiveSession) -> Result<ExitCode, String> {
+    open_refusal(session)?;
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let mut cmd = Command::new(exe);
     if !session.cwd.is_empty() && Path::new(&session.cwd).is_dir() {
@@ -256,7 +283,15 @@ impl PresenceTracker {
                 if id.is_empty() || *id == placeholder {
                     return;
                 }
-                self.guard.update(|s| s.strand_id = id.clone());
+                // A different id is a different strand: `/session`, `/fork`
+                // and `/transfer` all re-announce through `SessionInfo`. The
+                // counters describe the strand being left, never the one
+                // being entered, so they start over.
+                self.guard.update(|s| {
+                    s.strand_id = id.clone();
+                    s.turns = 0;
+                    s.cost_usd = 0.0;
+                });
                 // Two distinct ids can sanitize to the same marker file
                 // name; removing the placeholder then would delete the
                 // marker we just rewrote for the real id.
@@ -490,6 +525,109 @@ mod tests {
         assert!(!marker_path(&dir, &placeholder).exists());
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    /// `/session`, `/fork` and `/transfer` switch strands under one
+    /// process: the marker follows the engine to the new strand id and
+    /// the turn/cost counters start over instead of carrying the strand
+    /// being left.
+    #[test]
+    fn session_info_switch_resets_turns_and_cost_to_the_new_strand()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ka_protocol::{ContextMeter, Stop, Usage};
+
+        let dir = temp_live_dir("switch")?;
+        let mut tracker = PresenceTracker::start_in(
+            dir.clone(),
+            "strand-a".to_string(),
+            Path::new("/repo"),
+            "interactive".to_string(),
+            "zai/glm-5.4".to_string(),
+            None,
+        );
+        let cost = Usage {
+            input: 10,
+            output: 5,
+            cache_read: 0,
+            cache_write: 0,
+            cost: 0.25,
+        };
+        for _ in 0..3 {
+            tracker.on_event(&Event::TurnStarted {
+                context: ContextMeter {
+                    used: 1,
+                    window: 100,
+                },
+            });
+            tracker.on_event(&Event::TurnFinished {
+                stop: Stop::Done,
+                usage: cost,
+            });
+        }
+        let before = read_live_session(&marker_path(&dir, "strand-a"))?;
+        assert_eq!((before.turns, before.cost_usd), (3, 0.75));
+
+        tracker.on_event(&Event::SessionInfo {
+            id: "strand-b".to_string(),
+        });
+        let switched = read_live_session(&marker_path(&dir, "strand-b"))?;
+        assert_eq!(
+            (switched.turns, switched.cost_usd),
+            (0, 0.0),
+            "the new strand does not inherit the previous strand's counters"
+        );
+        assert!(!marker_path(&dir, "strand-a").exists());
+
+        // counting resumes on the new strand; an echo of its id is a no-op
+        tracker.on_event(&Event::SessionInfo {
+            id: "strand-b".to_string(),
+        });
+        tracker.on_event(&Event::TurnFinished {
+            stop: Stop::Done,
+            usage: Usage {
+                cost: 0.1,
+                ..Usage::default()
+            },
+        });
+        let after = read_live_session(&marker_path(&dir, "strand-b"))?;
+        assert_eq!((after.turns, after.cost_usd), (1, 0.1));
+
+        drop(tracker);
+        assert!(!marker_path(&dir, "strand-b").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// Enter on a live session without a `serve_url` must not spawn a
+    /// second writer on the same strand; served (read-only attach) and
+    /// finished sessions open as before.
+    #[test]
+    fn opening_a_live_local_session_without_serve_url_is_refused() {
+        let live = sample_session("s-live", std::process::id(), LiveState::Idle, 100);
+        let err = match open_session(&live) {
+            Err(err) => err,
+            Ok(_) => panic!("a live local session must not be opened"),
+        };
+        assert!(err.contains("s-live"), "{err}");
+        assert!(err.contains("single-writer"), "{err}");
+        assert!(err.contains("ka attach"), "{err}");
+        assert!(
+            err.contains(&format!("pid {}", std::process::id())),
+            "{err}"
+        );
+
+        // read-only attach over a serve URL never races the writer
+        let served = LiveSession {
+            serve_url: Some("http://127.0.0.1:8417".to_string()),
+            ..live.clone()
+        };
+        assert!(open_refusal(&served).is_ok());
+        // a marker whose process is gone is stale: resuming races nobody
+        let dead = sample_session("s-dead", 999_999_999, LiveState::Working, 0);
+        assert!(open_refusal(&dead).is_ok());
+        // recent (finished) rows carry no pid at all
+        let done = sample_session("s-done", 0, LiveState::Done, 0);
+        assert!(open_refusal(&done).is_ok());
     }
 
     #[test]

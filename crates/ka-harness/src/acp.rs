@@ -762,7 +762,8 @@ fn spawn_session(
         cfg.model.clone().unwrap_or_default(),
         None,
     );
-    let otel = crate::otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), false);
+    let otel =
+        crate::otel::OtelExporter::from_config(&cfg.telemetry, cfg.model.as_deref(), false, false);
     let handle = spawn_full(cfg.clone(), catalog.clone(), choice);
     SessionHandle {
         commands: handle.commands.clone(),

@@ -1,7 +1,9 @@
 //! Interactive ratatui dashboard for `ka board`.
 //!
 //! Pure local readdir polling (500ms) over `<KA_DATA_DIR>/live/` — zero
-//! daemons, zero network, zero extra dependencies.
+//! daemons, zero network, zero extra dependencies. Enter only leaves the
+//! dashboard once the caller's `can_open` check clears the selected row;
+//! a refusal is shown in the footer and the board stays up.
 
 use std::collections::HashSet;
 use std::io::{self, Stdout};
@@ -19,7 +21,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -111,13 +113,16 @@ fn render_board(
     frame: &mut ratatui::Frame<'_>,
     sessions: &[LiveSession],
     table_state: &mut TableState,
+    notice: Option<&str>,
 ) {
+    // a refusal has a sentence to wrap; the idle footer is a single line
+    let footer_height = if notice.is_some() { 6 } else { 3 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(5),
-            Constraint::Length(3),
+            Constraint::Length(footer_height),
         ])
         .split(frame.area());
 
@@ -228,15 +233,26 @@ fn render_board(
         })
         .unwrap_or_else(|| Line::from("Select a session and press Enter to open."));
 
-    let footer = Paragraph::new(detail).block(Block::default().borders(Borders::ALL));
+    let footer = match notice {
+        Some(reason) => Paragraph::new(reason)
+            .wrap(Wrap { trim: false })
+            .style(Style::default().fg(Color::Yellow))
+            .block(Block::default().borders(Borders::ALL).title(" Not opened ")),
+        None => Paragraph::new(detail).block(Block::default().borders(Borders::ALL)),
+    };
     frame.render_widget(footer, chunks[2]);
 }
 
 /// Run the interactive `ka board` ratatui dashboard.
+///
+/// `can_open` vets the selected row before the dashboard yields it: an
+/// `Err` reason is shown in the footer and the board stays up instead of
+/// opening the session.
 pub fn run_board_tui(
     live_dir: &Path,
     all_recent: bool,
     recent_fn: impl Fn() -> Vec<LiveSession>,
+    can_open: &dyn Fn(&LiveSession) -> Result<(), String>,
 ) -> io::Result<BoardAction> {
     let _guard = ScreenGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
@@ -247,10 +263,12 @@ pub fn run_board_tui(
     if !sessions.is_empty() {
         table_state.select(Some(0));
     }
+    let mut notice: Option<String> = None;
     let mut last_poll = Instant::now();
 
     loop {
-        terminal.draw(|frame| render_board(frame, &sessions, &mut table_state))?;
+        terminal
+            .draw(|frame| render_board(frame, &sessions, &mut table_state, notice.as_deref()))?;
 
         let timeout = POLL_INTERVAL.saturating_sub(last_poll.elapsed());
         if event::poll(timeout)? {
@@ -264,6 +282,7 @@ pub fn run_board_tui(
                         return Ok(BoardAction::Quit);
                     }
                     KeyCode::Char('j') | KeyCode::Down => {
+                        notice = None;
                         if !sessions.is_empty() {
                             let next = table_state
                                 .selected()
@@ -273,6 +292,7 @@ pub fn run_board_tui(
                         }
                     }
                     KeyCode::Char('k') | KeyCode::Up => {
+                        notice = None;
                         if !sessions.is_empty() {
                             let prev = table_state
                                 .selected()
@@ -282,6 +302,7 @@ pub fn run_board_tui(
                         }
                     }
                     KeyCode::Char('r') => {
+                        notice = None;
                         sessions = load_sessions(live_dir, all_recent, &recent_fn);
                         clamp_selection(&mut table_state, sessions.len());
                         last_poll = Instant::now();
@@ -289,7 +310,10 @@ pub fn run_board_tui(
                     KeyCode::Enter => {
                         if let Some(selected) = table_state.selected().and_then(|i| sessions.get(i))
                         {
-                            return Ok(BoardAction::Open(selected.clone()));
+                            match can_open(selected) {
+                                Ok(()) => return Ok(BoardAction::Open(selected.clone())),
+                                Err(reason) => notice = Some(reason),
+                            }
                         }
                     }
                     _ => {}
