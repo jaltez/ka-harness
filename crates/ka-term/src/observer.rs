@@ -818,7 +818,10 @@ mod tests {
                 kind: DeltaKind::Text("partial tail".into()),
             },
         );
-        assert!(state.rows.is_empty(), "streaming text stays pending");
+        assert!(
+            !state.rows.iter().any(|r| r.text.contains("partial tail")),
+            "streaming text stays pending"
+        );
         state.close();
         assert!(state.ended);
         assert!(

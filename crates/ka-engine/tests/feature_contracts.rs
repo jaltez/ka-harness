@@ -352,6 +352,7 @@ fn conditional_hands_contract() {
             api_key_env: Some("K".into()),
             base_url: None,
             sites: Vec::new(),
+            local_base_ok: false,
         }],
         false,
     );

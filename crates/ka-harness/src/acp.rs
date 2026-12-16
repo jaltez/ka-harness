@@ -1798,7 +1798,12 @@ mod tests {
     async fn acp_loop_serves_prompt_over_pipe() {
         let dir = temp_dir("pipe");
         ka_strand::set_data_dir_override(Some(dir.join("data")));
-        let mut pipe = Pipe::open(Vec::new(), Vec::new()).await;
+        let fake = crate::fake_model::start(&[crate::fake_model::text("hello from pipe")]).await;
+        let overlay = dir.join("dialects.toml");
+        std::fs::write(&overlay, &fake.overlay).unwrap();
+        let cfg = dir.join("ka.toml");
+        std::fs::write(&cfg, "model = \"test/m\"\n").unwrap();
+        let mut pipe = Pipe::open(vec![cfg], vec![overlay]).await;
         pipe.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
             .await;
         let (init, _) = pipe.response(1, |_| None).await;
