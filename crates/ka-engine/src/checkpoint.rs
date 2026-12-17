@@ -83,11 +83,21 @@ pub fn short(id: &str) -> &str {
 }
 
 fn temp_index_path() -> std::path::PathBuf {
-    let nanos = std::time::SystemTime::now()
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // unique within the process by count alone: two snapshots taken in
+    // the same clock tick (parallel sessions; a coarse clock on macOS
+    // and Windows) must never share an index — git locks it
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    // the clock keeps a reused pid from meeting a dead process' leftovers
+    let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64 ^ d.as_secs())
+        .map(|d| d.as_secs() ^ u64::from(d.subsec_nanos()))
         .unwrap_or(0);
-    std::env::temp_dir().join(format!("ka-checkpoint-{}-{nanos}", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "ka-checkpoint-{stamp}-{}-{seq}",
+        std::process::id()
+    ))
 }
 
 /// Run one git command; `Err` carries git's own last stderr line (the
@@ -230,6 +240,38 @@ mod tests {
         );
         restore(&dir, &id).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_index_paths_never_repeat_within_a_process() {
+        // two snapshots taken in the same clock tick must not share an
+        // index: git locks it, so the second one fails — or worse,
+        // commits the first one's tree
+        const THREADS: usize = 8;
+        const CALLS: usize = 512;
+        let paths = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    s.spawn(|| {
+                        (0..CALLS)
+                            .map(|_| temp_index_path())
+                            .collect::<Vec<PathBuf>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().unwrap())
+                .collect::<Vec<PathBuf>>()
+        });
+        let distinct = paths.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            distinct.len(),
+            paths.len(),
+            "{} paths, {} distinct",
+            paths.len(),
+            distinct.len()
+        );
     }
 
     #[test]
