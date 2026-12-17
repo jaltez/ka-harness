@@ -751,8 +751,12 @@ mod tests {
         assert!(exited.content.contains("merge hint"), "{}", exited.content);
         assert!(wt.is_dir(), "dirty worktree must stay");
         assert_eq!(
-            tables.worktree.lock().effective_cwd(),
-            Some(repo.clone()),
+            tables
+                .worktree
+                .lock()
+                .effective_cwd()
+                .and_then(|p| crate::canonicalize(&p).ok()),
+            crate::canonicalize(&repo).ok(),
             "exit returns cwd to repo root"
         );
         let marker = tables.worktree.lock().take_marker().unwrap();
