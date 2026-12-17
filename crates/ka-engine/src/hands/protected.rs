@@ -186,11 +186,23 @@ fn env_dir(name: &str) -> Option<PathBuf> {
         .map(|v| canonicalize_deepest(&PathBuf::from(v)))
 }
 
+/// `$HOME`, then `USERPROFILE` on Windows (PowerShell and cmd set no
+/// `HOME`): the home every `~` and user-path rule resolves against.
+fn home_var() -> Result<String, std::env::VarError> {
+    std::env::var("HOME").or_else(|_| {
+        if cfg!(windows) {
+            std::env::var("USERPROFILE")
+        } else {
+            Err(std::env::VarError::NotPresent)
+        }
+    })
+}
+
 /// Why a write to `raw` (as passed to edit/write, resolved against
 /// `cwd`) is protected. `None` = ordinary path.
 pub fn reason(cwd: &Path, raw: &str) -> Option<&'static str> {
     let expanded = if let Some(rest) = raw.strip_prefix("~/") {
-        std::env::var("HOME")
+        home_var()
             .map(|h| Path::new(&h).join(rest))
             .unwrap_or_else(|_| PathBuf::from(raw))
     } else {
@@ -203,7 +215,7 @@ pub fn reason(cwd: &Path, raw: &str) -> Option<&'static str> {
     };
     let path = canonicalize_deepest(&abs);
     let canon_cwd = canonicalize_deepest(cwd);
-    let home = std::env::var("HOME")
+    let home = home_var()
         .ok()
         .filter(|h| !h.is_empty())
         .map(|h| canonicalize_deepest(&PathBuf::from(h)))
@@ -470,11 +482,11 @@ fn is_dotenv_path(path: &Path) -> bool {
 /// `None` = ordinary path.
 pub fn read_reason(cwd: &Path, raw: &str) -> Option<&'static str> {
     let expanded = if let Some(rest) = raw.strip_prefix("~/") {
-        std::env::var("HOME")
+        home_var()
             .map(|h| Path::new(&h).join(rest))
             .unwrap_or_else(|_| PathBuf::from(raw))
     } else if raw == "~" {
-        std::env::var("HOME")
+        home_var()
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(raw))
     } else {
@@ -494,7 +506,7 @@ pub fn read_reason(cwd: &Path, raw: &str) -> Option<&'static str> {
         return Some("Linux process environment/memory (/proc)");
     }
 
-    let home = std::env::var("HOME")
+    let home = home_var()
         .ok()
         .filter(|h| !h.is_empty())
         .map(|h| canonicalize_deepest(&PathBuf::from(h)))
@@ -636,7 +648,7 @@ pub fn redirect_protected(token: &str) -> bool {
         &token.to_ascii_lowercase().replace('\\', "/"),
     )];
     if let Some(rest) = token.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Ok(home) = home_var() {
             candidates.push(collapse_dots(
                 &format!("{home}/{rest}")
                     .to_ascii_lowercase()
@@ -694,7 +706,7 @@ mod tests {
     use super::*;
 
     fn home() -> PathBuf {
-        std::env::var("HOME").map(PathBuf::from).unwrap()
+        home_var().map(PathBuf::from).unwrap()
     }
 
     #[test]
@@ -941,6 +953,8 @@ mod tests {
         }
     }
 
+    /// Unix-only: bare `/proc` and its `self` link are a Linux surface
+    #[cfg(unix)]
     #[test]
     fn read_reason_covers_credential_parent_directories_and_bare_proc() {
         let cwd = Path::new("/w/proj");

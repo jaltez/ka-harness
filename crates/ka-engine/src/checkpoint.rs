@@ -92,7 +92,11 @@ fn temp_index_path() -> std::path::PathBuf {
 
 fn git(cwd: &Path, args: &[&str], env: &[(&str, String)]) -> Option<String> {
     let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(cwd);
+    // byte fidelity: a checkpoint restores exactly what was snapshotted,
+    // whatever a user's `core.autocrlf` would convert on checkout
+    cmd.args(["-c", "core.autocrlf=false"])
+        .args(args)
+        .current_dir(cwd);
     for (key, value) in env {
         cmd.env(key, value);
     }

@@ -1100,6 +1100,9 @@ for line in sys.stdin:
 
     /// A hanging external ACP agent is terminated promptly at `timeout_secs`
     /// and its process group (including child sleepers) is killed.
+    /// Unix-only: detached jobs and the process-group sweep that kills
+    /// a job and its children have no Windows equivalent.
+    #[cfg(unix)]
     #[tokio::test]
     async fn mock_acp_agent_timeout_kills_child_process() {
         if !python3_available() {
@@ -1321,10 +1324,6 @@ for line in sys.stdin:
             (json!({"title": "Edit .ka/ka.toml"}), "ka configuration"),
             (json!({"title": "Read ~/.ssh/id_rsa"}), "SSH"),
             (
-                json!({"title": "Read file", "locations": [{"path": "/proc/self/environ"}]}),
-                "/proc",
-            ),
-            (
                 json!({"title": "Run `cat ~/.aws/credentials`"}),
                 "AWS credentials",
             ),
@@ -1336,6 +1335,13 @@ for line in sys.stdin:
             let why = risk(call.clone()).unwrap_or_else(|| panic!("must be flagged: {call}"));
             assert!(why.contains(expected), "{call}: {why}");
         }
+        // `/proc` is a Linux surface
+        #[cfg(unix)]
+        assert!(
+            risk(json!({"title": "Read file", "locations": [{"path": "/proc/self/environ"}]}))
+                .is_some_and(|why| why.contains("/proc")),
+            "/proc/self/environ must be flagged"
+        );
         // a legacy `request` carries the command the same way
         let legacy = json!({"request": {"method": "execute", "params": {"command": "rm -rf /"}}});
         assert!(
@@ -1426,7 +1432,7 @@ for line in sys.stdin:
         std::fs::create_dir_all(base.join(".git")).unwrap();
         std::fs::create_dir_all(base.join("sub/deep")).unwrap();
         std::os::unix::fs::symlink("/tmp", base.join("escape")).unwrap();
-        let canon = std::fs::canonicalize(&base).unwrap();
+        let canon = crate::canonicalize(&base).unwrap();
         assert_eq!(resolve_agent_cwd(None, &canon).unwrap(), canon);
         assert_eq!(resolve_agent_cwd(Some("  "), &canon).unwrap(), canon);
         assert_eq!(resolve_agent_cwd(Some("."), &canon).unwrap(), canon);
@@ -1461,7 +1467,7 @@ for line in sys.stdin:
         let plain = std::env::temp_dir().join(format!("ka-ext-cwd-plain-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&plain);
         std::fs::create_dir_all(plain.join("child")).unwrap();
-        let canon_plain = std::fs::canonicalize(&plain).unwrap();
+        let canon_plain = crate::canonicalize(&plain).unwrap();
         assert_eq!(
             resolve_agent_cwd(Some("child"), &canon_plain).unwrap(),
             canon_plain.join("child")

@@ -9593,10 +9593,13 @@ mod tests {
     }
 
     /// Drain events until the next Idle, collecting what came before.
+    /// The bound is a hang guard: Windows takes a couple of seconds to
+    /// report a closed loopback port, so a failing fast call lands later.
     async fn drain_to_idle(handle: &mut EngineHandle) -> Vec<Event> {
         let mut seen = Vec::new();
+        let guard = Duration::from_millis(if cfg!(windows) { 15_000 } else { 2_000 });
         loop {
-            let evt = tokio::time::timeout(Duration::from_millis(2_000), handle.events.recv())
+            let evt = tokio::time::timeout(guard, handle.events.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -14035,7 +14038,7 @@ timeout_ms = 2000
         let speaker = std::sync::Arc::new(CalibratedEngineSpeaker {
             calls: parking_lot::Mutex::new(std::collections::VecDeque::from([(
                 "bash",
-                serde_json::json!({"command": format!("touch {}", marker.display())}),
+                serde_json::json!({"command": format!("touch {}", crate::sh_path(&marker))}),
             )])),
             verdict_json: r#"{"risk": 0.15, "label": "safe", "reason": "harmless touch"}"#,
         });

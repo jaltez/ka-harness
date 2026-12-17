@@ -299,8 +299,11 @@ impl Snapshots {
     }
 }
 
+/// The store directory naming `cwd`: every path separator and the Windows
+/// drive colon become `-` (a directory name cannot carry `\` or `:`
+/// there).
 fn encode(cwd: &Path) -> String {
-    format!("-{}", cwd.to_string_lossy().replace('/', "-"))
+    format!("-{}", cwd.to_string_lossy().replace(['/', '\\', ':'], "-"))
 }
 
 fn now_stamp() -> String {

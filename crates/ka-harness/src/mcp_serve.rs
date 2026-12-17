@@ -115,14 +115,14 @@ fn confine_path(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
         ));
     }
     let canon_cwd =
-        std::fs::canonicalize(cwd).map_err(|e| format!("workspace root unavailable: {e}"))?;
+        ka_engine::canonicalize(cwd).map_err(|e| format!("workspace root unavailable: {e}"))?;
     let candidate = if Path::new(raw).is_absolute() {
         PathBuf::from(raw)
     } else {
         cwd.join(raw)
     };
     let resolved = if candidate.exists() {
-        std::fs::canonicalize(&candidate)
+        ka_engine::canonicalize(&candidate)
             .map_err(|e| format!("cannot resolve path {}: {e}", candidate.display()))?
     } else {
         let mut tail = Vec::new();
@@ -137,7 +137,7 @@ fn confine_path(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
             };
             cur = parent;
         }
-        let mut base = std::fs::canonicalize(cur)
+        let mut base = ka_engine::canonicalize(cur)
             .map_err(|e| format!("cannot resolve path {}: {e}", cur.display()))?;
         for seg in tail.into_iter().rev() {
             if seg == ".." {
@@ -880,7 +880,7 @@ mod tests {
         let ok = super::confine_path(&dir, "note.txt").expect("relative path allowed");
         assert_eq!(
             ok,
-            std::fs::canonicalize(&dir).unwrap().join("note.txt"),
+            ka_engine::canonicalize(&dir).unwrap().join("note.txt"),
             "returned path is the verified one, not the raw string"
         );
         // `~` is expanded by the hands AFTER the check: refuse it here

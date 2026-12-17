@@ -404,7 +404,7 @@ impl Ledger {
         if let Some(stamp) = self.stamps.get(path) {
             return Some(*stamp);
         }
-        let canon = std::fs::canonicalize(path).ok()?;
+        let canon = crate::canonicalize(path).ok()?;
         self.stamps.get(&canon).copied()
     }
 

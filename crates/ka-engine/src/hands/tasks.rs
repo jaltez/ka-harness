@@ -769,6 +769,9 @@ mod tests {
                 .unwrap()
         };
         assert!(git(&["init"]).status.success());
+        // bytes in, bytes out: a global `core.autocrlf` must not rewrite
+        // the merged working tree
+        assert!(git(&["config", "core.autocrlf", "false"]).status.success());
         std::fs::write(dir.join("f.txt"), "base\n").unwrap();
         assert!(git(&["add", "."]).status.success());
         assert!(

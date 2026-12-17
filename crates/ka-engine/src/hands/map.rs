@@ -630,7 +630,7 @@ async fn render_symbol_blast_radius(
     let mut path_to_idx: HashMap<PathBuf, usize> = HashMap::with_capacity(ws.files.len() * 2);
     for (idx, f) in ws.files.iter().enumerate() {
         path_to_idx.insert(f.abs_path.clone(), idx);
-        if let Ok(canon) = std::fs::canonicalize(&f.abs_path) {
+        if let Ok(canon) = crate::canonicalize(&f.abs_path) {
             path_to_idx.insert(canon, idx);
         }
     }
@@ -662,7 +662,7 @@ async fn render_symbol_blast_radius(
                     }
                     let (enclosing, snippet) = if let Some(&fidx) =
                         path_to_idx.get(&loc_path).or_else(|| {
-                            std::fs::canonicalize(&loc_path)
+                            crate::canonicalize(&loc_path)
                                 .ok()
                                 .and_then(|c| path_to_idx.get(&c))
                         }) {

@@ -690,6 +690,8 @@ mod tests {
             "env_set injects: {}",
             r.text
         );
+        // MSYS `sh` derives HOME from USERPROFILE on Windows
+        #[cfg(unix)]
         assert!(
             r.text.contains("home=[]"),
             "none strips the parent env: {}",
@@ -697,6 +699,9 @@ mod tests {
         );
     }
 
+    /// Unix-only: detached jobs and the process-group sweep that kills
+    /// a job and its children have no Windows equivalent.
+    #[cfg(unix)]
     #[tokio::test]
     async fn kill_stops_the_process() {
         let table = Arc::new(MonitorTable::new());

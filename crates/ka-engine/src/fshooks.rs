@@ -207,7 +207,7 @@ pub async fn run_trusted(
 /// must fail closed, never stop enforcing behind the user's back.
 fn locate(event: HookPoint, cwd: &Path) -> Result<Option<PathBuf>, String> {
     let base = crate::project_root(cwd).join(".ka").join("hooks");
-    let Ok(canon_base) = std::fs::canonicalize(&base) else {
+    let Ok(canon_base) = crate::canonicalize(&base) else {
         return Ok(None); // no hooks directory
     };
     for name in [format!("{}.sh", event.name()), event.name().to_string()] {
@@ -215,7 +215,7 @@ fn locate(event: HookPoint, cwd: &Path) -> Result<Option<PathBuf>, String> {
         if !path.is_file() {
             continue;
         }
-        let Some(canon) = std::fs::canonicalize(&path).ok() else {
+        let Some(canon) = crate::canonicalize(&path).ok() else {
             return Err(format!(
                 "{} hook: cannot resolve {}",
                 event.name(),

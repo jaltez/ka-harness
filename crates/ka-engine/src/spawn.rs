@@ -252,6 +252,8 @@ mod tests {
             None,
             "the parent environment must not leak into a config-named child"
         );
+        // MSYS `sh` rewrites PATH into its POSIX spelling on Windows
+        #[cfg(not(windows))]
         assert_eq!(
             env_of(&all, "PATH").await,
             std::env::var("PATH").ok(),
@@ -281,6 +283,7 @@ mod tests {
 
         // `none` drops the floor too (`sh` hands its children a default
         // PATH, so HOME is the probe)
+        #[cfg(unix)]
         let none = ChildLaunch::new(
             ka_sandbox::Policy::Off,
             ShellEnvPolicy {
@@ -288,6 +291,8 @@ mod tests {
                 ..Default::default()
             },
         );
+        // MSYS `sh` derives HOME from USERPROFILE on Windows
+        #[cfg(unix)]
         assert_eq!(
             env_of(&none, "HOME").await,
             None,

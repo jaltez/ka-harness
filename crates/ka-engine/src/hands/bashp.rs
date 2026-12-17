@@ -741,7 +741,7 @@ fn strip_elevation(seg: &[String]) -> &[String] {
 /// matching for hardstops.
 pub fn resolve_program(name: &str) -> Option<String> {
     if name.contains('/') {
-        let canonical = std::fs::canonicalize(name).ok()?;
+        let canonical = crate::canonicalize(name).ok()?;
         return canonical.to_str().map(str::to_string);
     }
     let path = std::env::var("PATH").ok()?;
@@ -752,7 +752,7 @@ pub fn resolve_program(name: &str) -> Option<String> {
         let candidate = PathBuf::from(dir).join(name);
         if let Ok(meta) = std::fs::metadata(&candidate) {
             if meta.is_file() {
-                let canonical = std::fs::canonicalize(&candidate).ok()?;
+                let canonical = crate::canonicalize(&candidate).ok()?;
                 return canonical.to_str().map(str::to_string);
             }
         }

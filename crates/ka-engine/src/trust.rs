@@ -253,7 +253,7 @@ pub fn trusted_in(cwd: &Path, dirs: &[PathBuf]) -> bool {
     if dirs.is_empty() {
         return false;
     }
-    let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let canonical = crate::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     dirs.contains(&canonical)
 }
 
@@ -328,7 +328,7 @@ pub fn project_trusted_at(file: &Path, cwd: &Path) -> bool {
 }
 
 fn trust_status_in(root: &Path, entries: &[Entry]) -> TrustStatus {
-    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canonical = crate::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let Some(entry) = entries.iter().find(|e| e.path == canonical) else {
         return TrustStatus::Untrusted;
     };
@@ -393,7 +393,7 @@ pub fn approve_at(file: &Path, cwd: &Path) {
 }
 
 fn approve_into(entries: &mut Vec<Entry>, root: &Path) {
-    let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canonical = crate::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let pin = config_pin(root);
     let fresh = Entry {
         path: canonical.clone(),
@@ -559,7 +559,7 @@ mod tests {
         std::fs::create_dir_all(&launch).unwrap();
         std::fs::create_dir_all(nested.join(".git")).unwrap();
         let file = dir.join("state/ka/trust.json");
-        let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap();
+        let canon = |p: &std::path::Path| crate::canonicalize(p).unwrap();
         // pre-root-era entries: the old launch dir + a nested repo
         save_trust_at(&file, &[canon(&launch), canon(&nested)]);
         approve_at(&file, &root);
@@ -653,7 +653,7 @@ mod tests {
             let entry = &raw.as_array().unwrap()[0];
             assert_eq!(
                 entry["path"],
-                serde_json::json!(std::fs::canonicalize(&proj).unwrap().to_string_lossy()),
+                serde_json::json!(crate::canonicalize(&proj).unwrap().to_string_lossy()),
                 "new approvals are written as objects, not bare paths"
             );
             let hash = entry["config_hash"].as_str().unwrap();
@@ -935,7 +935,7 @@ mod tests {
         with_trust_file(|file| {
             let proj = uniq("shapes");
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            let path = serde_json::json!(std::fs::canonicalize(&proj).unwrap().to_string_lossy());
+            let path = serde_json::json!(crate::canonicalize(&proj).unwrap().to_string_lossy());
             for store in [
                 serde_json::json!([{ "dir": path }]),
                 serde_json::json!([{ "path": path, "config_hash": 42 }]),

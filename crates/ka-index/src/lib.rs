@@ -460,7 +460,8 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let header = format!(
             "{{\"record\":\"header\",\"id\":\"s-test-1\",\"ts\":\"2026-09-07T00:00:00Z\",\"cwd\":\"{}\",\"version\":1,\"repo\":null,\"parent\":null}}",
-            dir.display()
+            // a Windows path carries backslashes: JSON-escape the cwd
+            dir.display().to_string().replace('\\', "\\\\")
         );
         let m1 = r#"{"record":"message","id":"m1","role":"user","content":"Where is the QUANTUM_TUNNEL constant defined?"}"#;
         let m2 = r#"{"record":"message","id":"m2","role":"assistant","content":"It lives in src/tunnel.rs near the parser."}"#;
@@ -515,7 +516,8 @@ mod tests {
         let header = |id: &str| {
             format!(
                 "{{\"record\":\"header\",\"id\":\"{id}\",\"ts\":\"2026-09-07T00:00:00Z\",\"cwd\":\"{}\",\"version\":1,\"repo\":null,\"parent\":null}}",
-                dir.display()
+                // a Windows path carries backslashes: JSON-escape the cwd
+                dir.display().to_string().replace('\\', "\\\\")
             )
         };
         let p1 = dir.join("strands").join("keep.jsonl");
@@ -580,7 +582,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("strands")).unwrap();
         let header = format!(
             "{{\"record\":\"header\",\"id\":\"s-rewind\",\"ts\":\"2026-09-07T00:00:00Z\",\"cwd\":\"{}\",\"version\":1,\"repo\":null,\"parent\":null}}",
-            dir.display()
+            // a Windows path carries backslashes: JSON-escape the cwd
+            dir.display().to_string().replace('\\', "\\\\")
         );
         let a = r#"{"record":"message","id":"ma","role":"user","content":"alpha GAMMA question"}"#;
         let b =
@@ -624,11 +627,13 @@ mod tests {
 
         let h1 = format!(
             "{{\"record\":\"header\",\"id\":\"s-one\",\"ts\":\"2026-09-07T00:00:00Z\",\"cwd\":\"{}\",\"version\":1,\"repo\":null,\"parent\":null}}",
-            dir.display()
+            // a Windows path carries backslashes: JSON-escape the cwd
+            dir.display().to_string().replace('\\', "\\\\")
         );
         let h2 = format!(
             "{{\"record\":\"header\",\"id\":\"s-two\",\"ts\":\"2026-09-07T00:00:01Z\",\"cwd\":\"{}\",\"version\":1,\"repo\":null,\"parent\":null}}",
-            dir.display()
+            // a Windows path carries backslashes: JSON-escape the cwd
+            dir.display().to_string().replace('\\', "\\\\")
         );
         let m = r#"{"record":"message","id":"m1","role":"user","content":"SECRET_TOKEN_XYZ"}"#;
         assert!(std::fs::write(strands.join("one.jsonl"), format!("{h1}\n{m}\n")).is_ok());
@@ -674,7 +679,8 @@ mod tests {
 
         let header = format!(
             "{{\"record\":\"header\",\"id\":\"s-ce\",\"ts\":\"2026-09-07T00:00:00Z\",\"cwd\":\"{}\",\"version\":1,\"repo\":null,\"parent\":null}}",
-            dir.display()
+            // a Windows path carries backslashes: JSON-escape the cwd
+            dir.display().to_string().replace('\\', "\\\\")
         );
         let m1 = r#"{"record":"message","id":"m1","role":"user","content":"OLD_WORD_ALPHA"}"#;
         let m2 =

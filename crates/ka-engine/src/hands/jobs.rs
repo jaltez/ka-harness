@@ -596,6 +596,9 @@ mod tests {
         pred()
     }
 
+    /// Unix-only: detached jobs and the process-group sweep that kills
+    /// a job and its children have no Windows equivalent.
+    #[cfg(unix)]
     #[test]
     fn list_reports_state_and_tail() {
         let table = Arc::new(JobTable::new());
@@ -646,6 +649,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Unix-only: the process-group sweep that kills a job and its
+    /// children has no Windows equivalent.
+    #[cfg(unix)]
     #[tokio::test]
     async fn kill_terminates_detached_job() {
         let table = Arc::new(JobTable::new());
@@ -691,6 +697,9 @@ mod tests {
         assert!(out.is_error, "{}", out.content);
     }
 
+    /// Unix-only: the process-group sweep that kills a job and its
+    /// children has no Windows equivalent.
+    #[cfg(unix)]
     #[test]
     fn persistence_adopts_survivors_and_compacts_dead() {
         let dir = std::env::temp_dir().join(format!("ka-jobs-persist-{}", std::process::id()));
@@ -782,6 +791,9 @@ mod tests {
         );
     }
 
+    /// Unix-only: the process-group sweep that kills a job and its
+    /// children has no Windows equivalent.
+    #[cfg(unix)]
     #[tokio::test]
     async fn wait_action_polls_until_exit_and_reports_spill_pointer() {
         let table = Arc::new(JobTable::new());

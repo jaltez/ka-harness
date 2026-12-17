@@ -477,7 +477,13 @@ mod tests {
         let dead = 999_999_999u32;
         let me = std::process::id();
         write_live_session(&dir, &session("alive", me, now_ms())).unwrap();
-        write_live_session(&dir, &session("dead", dead, now_ms())).unwrap();
+        // a crashed session's heartbeat stopped too: Windows trusts a
+        // fresh heartbeat over the pid (pids are reused there)
+        write_live_session(
+            &dir,
+            &session("dead", dead, now_ms() - STALE_HEARTBEAT_MS - 1),
+        )
+        .unwrap();
         fs::write(dir.join("corrupt.json"), "{not json").unwrap();
         fs::write(dir.join(format!(".dead.{dead}.tmp")), b"{}").unwrap();
         fs::write(dir.join(format!(".alive.{me}.tmp")), b"{}").unwrap();

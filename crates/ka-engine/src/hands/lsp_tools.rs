@@ -685,8 +685,10 @@ mod tests {
 
     #[test]
     fn uri_round_trip_and_decode() {
-        let p = "/tmp/s p/q.rs";
-        assert_eq!(path_of_uri(&lsp::uri_for(Path::new(p))).as_deref(), Some(p));
+        // a real absolute path: `/tmp/…` is not one on Windows
+        let p = std::env::temp_dir().join("s p").join("q.rs");
+        let decoded = path_of_uri(&lsp::uri_for(&p)).unwrap();
+        assert_eq!(Path::new(&decoded), p.as_path(), "{decoded}");
         assert_eq!(path_of_uri("file:///a%2Fb").as_deref(), Some("/a/b"));
         assert_eq!(path_of_uri("https://x/y"), None);
     }

@@ -1557,12 +1557,12 @@ impl Voice {
             return;
         }
         let resolved = crate::hands::read::resolve(&self.hand_ctx, raw_path);
-        let canon = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        let canon = crate::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
         let discovered = crate::conventions::discover_skills(&self.hand_ctx.cwd);
         let matched_name = discovered
             .iter()
             .find(|sk| {
-                let sk_canon = std::fs::canonicalize(&sk.path).unwrap_or_else(|_| sk.path.clone());
+                let sk_canon = crate::canonicalize(&sk.path).unwrap_or_else(|_| sk.path.clone());
                 sk_canon == canon || sk.path == resolved
             })
             .map(|sk| sk.name.clone())
@@ -11842,7 +11842,7 @@ mod tests {
         voice.set_hooks(vec![crate::config::Hook {
             event: crate::config::HookEvent::Stop,
             tool: None,
-            command: format!("cat >> {}", marker.display()),
+            command: format!("cat >> {}", crate::sh_path(&marker)),
             timeout_secs: None,
             async_: None,
             url: None,
@@ -13800,7 +13800,7 @@ mod tests {
                     .ok();
                     return;
                 }
-                let log = self.log.display().to_string();
+                let log = crate::sh_path(&self.log);
                 for (i, name) in [(1, "ALPHA"), (2, "BETA"), (3, "GAMMA")] {
                     out.send(StreamEvent::Call(ToolCall {
                         id: format!("c{i}"),
@@ -13998,7 +13998,7 @@ mod tests {
                     tool: "bash".into(),
                     arguments: serde_json::json!({"command": format!(
                         "sleep 30 & echo $! > {}; wait",
-                        self.pidfile.display()
+                        crate::sh_path(&self.pidfile)
                     )}),
                 }))
                 .await
@@ -14013,6 +14013,9 @@ mod tests {
         }
     }
 
+    /// Unix-only: detached jobs and the process-group sweep that kills
+    /// a job and its children have no Windows equivalent.
+    #[cfg(unix)]
     #[tokio::test]
     async fn abort_mid_step_cancels_in_flight_and_kills_children() {
         let dir = std::env::temp_dir().join(format!("ka-voice-abort-{}", std::process::id()));
@@ -14137,6 +14140,9 @@ mod tests {
             })
         }
     }
+    /// Unix-only: the process-group sweep that kills a job and its
+    /// children has no Windows equivalent.
+    #[cfg(unix)]
     #[tokio::test]
     async fn background_threshold_promotes_and_jobs_hand_polls_and_kills() {
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("ka-voice-bg-spills"));
@@ -15243,7 +15249,10 @@ mod tests {
             test: None,
             lints: vec![LintRule {
                 pattern: "*.rs".to_string(),
-                command: "echo LINT-FAIL >&2; exit 3 {file}".to_string(),
+                // `{file}` goes where a linter takes its target: bash's
+                // `exit` refuses a second argument, `exit 3 {file}` does not
+                // port
+                command: "echo LINT-FAIL {file} >&2; exit 3".to_string(),
             }],
             ..Default::default()
         };
@@ -15264,7 +15273,7 @@ mod tests {
         assert!(
             output
                 .content
-                .contains("echo LINT-FAIL >&2; exit 3 'src/a.rs'"),
+                .contains("echo LINT-FAIL 'src/a.rs' >&2; exit 3"),
             "substituted command shown (path shell-quoted): {}",
             output.content
         );
@@ -17029,7 +17038,7 @@ tool_dialect = "codex_patch"
         let speaker = std::sync::Arc::new(ClassifierTestSpeaker::new(
             vec![(
                 "bash",
-                serde_json::json!({"command": format!("touch {}", allow_marker.display())}),
+                serde_json::json!({"command": format!("touch {}", crate::sh_path(&allow_marker))}),
             )],
             r#"{"risk": 0.12, "label": "safe", "reason": "benign temp file touch"}"#,
         ));
@@ -17061,7 +17070,7 @@ tool_dialect = "codex_patch"
         let speaker = std::sync::Arc::new(ClassifierTestSpeaker::new(
             vec![(
                 "bash",
-                serde_json::json!({"command": format!("touch {}", soft_marker.display())}),
+                serde_json::json!({"command": format!("touch {}", crate::sh_path(&soft_marker))}),
             )],
             r#"{"risk": 0.62, "label": "caution", "reason": "writes workspace file"}"#,
         ));
@@ -17521,10 +17530,8 @@ tool_dialect = "codex_patch"
 
         // Sensitive parent directories protect code_map reads like plain
         // reads (fail-closed egress for anything under them).
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
         assert!(
-            crate::hands::protected::read_reason(&cwd, &format!("{home}/.ssh/id_ed25519"))
-                .is_some(),
+            crate::hands::protected::read_reason(&cwd, "~/.ssh/id_ed25519").is_some(),
             "code_map target under ~/.ssh must be protected"
         );
 
@@ -18033,7 +18040,7 @@ tool_dialect = "codex_patch"
         let marker = dir.join("hook-env.txt");
         let command = format!(
             "printf 'pkg=[%s] set=[%s]' \"$CARGO_PKG_NAME\" \"$KA_PROBE_SET\" > {}",
-            marker.display()
+            crate::sh_path(&marker)
         );
         let pkg = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
         for (keep, sees_pkg) in [
@@ -18108,7 +18115,8 @@ tool_dialect = "codex_patch"
         crate::trust::approve_at(&trust_file, &dir);
         let pkg = std::env::var("CARGO_PKG_NAME").unwrap_or_default();
         // `pwd` prints the physical directory
-        let physical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        #[cfg(unix)]
+        let physical = crate::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
 
         let probe = |keep: Vec<String>| {
             let speaker = std::sync::Arc::new(ClassifierTestSpeaker::new(Vec::new(), ""));
@@ -18136,6 +18144,8 @@ tool_dialect = "codex_patch"
             "the skill command ran on the core floor: {}",
             systems[0]
         );
+        // the shell's `pwd` spells an MSYS path on Windows
+        #[cfg(unix)]
         assert!(
             systems[0].contains(&format!("!`pwd`\n{}\n", physical.display())),
             "cwd is the session cwd: {}",
@@ -18155,7 +18165,7 @@ tool_dialect = "codex_patch"
 
         // safe mode: the command never runs, whatever the skill body says
         let marker = dir.join("ran.txt");
-        let body = format!("intro\n!`touch {}`\noutro\n", marker.display());
+        let body = format!("intro\n!`touch {}`\noutro\n", crate::sh_path(&marker));
         let launch = ChildLaunch::new(
             ka_sandbox::Policy::Off,
             crate::config::ShellEnvPolicy::default(),
@@ -18165,7 +18175,7 @@ tool_dialect = "codex_patch"
             safe,
             format!(
                 "intro\n!`touch {}`\n[skill command not run: safe mode]\noutro\n",
-                marker.display()
+                crate::sh_path(&marker)
             )
         );
         assert!(!marker.exists());

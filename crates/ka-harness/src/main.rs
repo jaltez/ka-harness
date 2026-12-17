@@ -2707,7 +2707,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+    match (ka_engine::canonicalize(a), ka_engine::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
     }
@@ -5950,7 +5950,7 @@ fn trust_approved(cwd: &std::path::Path) -> bool {
 /// trusting loads.
 fn trust_prompt(cwd: &std::path::Path, status: &ka_engine::trust::TrustStatus) -> String {
     let root = ka_engine::project_root(cwd);
-    let canonical = std::fs::canonicalize(&root).unwrap_or(root);
+    let canonical = ka_engine::canonicalize(&root).unwrap_or(root);
     let why = match status {
         ka_engine::trust::TrustStatus::Drift { .. } => format!(
             "was trusted before, but {}",
@@ -6208,7 +6208,7 @@ mod trust_gate_tests {
             format!(
                 "ka: this project (root: {}) has project content ka loads only for trusted \
                  projects: .env.\n   {ASK}",
-                std::fs::canonicalize(&proj).unwrap().display()
+                ka_engine::canonicalize(&proj).unwrap().display()
             )
         );
         let drift = trust_prompt(
@@ -6222,7 +6222,7 @@ mod trust_gate_tests {
             format!(
                 "ka: this project (root: {}) was trusted before, but its .ka/ content changed \
                  since it was trusted: .ka/ka.toml.\n   {ASK}",
-                std::fs::canonicalize(&proj).unwrap().display()
+                ka_engine::canonicalize(&proj).unwrap().display()
             )
         );
         std::fs::remove_dir_all(&proj).unwrap();

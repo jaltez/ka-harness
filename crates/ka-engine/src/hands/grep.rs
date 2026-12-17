@@ -564,16 +564,10 @@ mod tests {
         let out = GrepHand
             .execute(&json!({"pattern": "fn \\w+\\(\\)"}), &ctx)
             .await;
-        assert!(
-            out.content.contains("src/a.rs:1:fn one() {}"),
-            "{}",
-            out.content
-        );
-        assert!(
-            out.content.contains("src/a.rs:2:fn two() {}"),
-            "{}",
-            out.content
-        );
+        // Windows prints the native separator
+        let text = out.content.replace('\\', "/");
+        assert!(text.contains("src/a.rs:1:fn one() {}"), "{}", out.content);
+        assert!(text.contains("src/a.rs:2:fn two() {}"), "{}", out.content);
         assert_eq!(out.content.matches("b.txt").count(), 0);
 
         let out = GrepHand
@@ -827,9 +821,10 @@ mod tests {
             let _ = done_tx.send(());
             out
         });
-        let mut interval =
-            tokio::time::interval(std::time::Duration::from_millis((scan_ms / 8).max(1)));
+        let period_ms = (scan_ms / 8).max(1);
+        let mut interval = tokio::time::interval(std::time::Duration::from_millis(period_ms));
         let mut ticks = 0usize;
+        let started = std::time::Instant::now();
         let raced = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 tokio::select! {
@@ -844,11 +839,17 @@ mod tests {
         })
         .await;
         assert!(raced.is_ok(), "grep + timer race timed out");
-        assert!(
-            ticks >= 2,
-            "runtime starved during grep: {ticks} ticks in a {scan_ms} ms scan — \
-             the walk is blocking the executor again"
-        );
+        // the timed scan may run faster than the calibrated one (a warm
+        // file cache, an antivirus that scanned the fresh corpus once):
+        // judge the ticks against its own duration
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if elapsed_ms >= 4 * period_ms {
+            assert!(
+                ticks >= 2,
+                "runtime starved during grep: {ticks} ticks in a {elapsed_ms} ms scan \
+                 (period {period_ms} ms) — the walk is blocking the executor again"
+            );
+        }
         let out = task.await.unwrap();
         assert!(out.content.contains("NEEDLE row"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -909,8 +910,10 @@ mod tests {
         let out = GrepHand
             .execute(&json!({"pattern": "needle", "glob": "src/**/*.rs"}), &ctx)
             .await;
-        assert!(out.content.contains("src/a.rs"), "{}", out.content);
-        assert!(out.content.contains("src/nested/b.rs"), "{}", out.content);
+        // Windows prints the native separator
+        let text = out.content.replace('\\', "/");
+        assert!(text.contains("src/a.rs"), "{}", out.content);
+        assert!(text.contains("src/nested/b.rs"), "{}", out.content);
         assert!(!out.content.contains("other/x.rs"), "{}", out.content);
         assert!(
             !out.content.contains("ignored.rs"),
@@ -952,14 +955,11 @@ mod tests {
         let out = GrepHand
             .execute(&json!({"pattern": "needle one", "context_lines": 1}), &ctx)
             .await;
-        assert!(out.content.contains("src/a.rs-1-alpha"), "{}", out.content);
+        let text = out.content.replace('\\', "/");
+        assert!(text.contains("src/a.rs-1-alpha"), "{}", out.content);
+        assert!(text.contains("src/a.rs:2:needle one"), "{}", out.content);
         assert!(
-            out.content.contains("src/a.rs:2:needle one"),
-            "{}",
-            out.content
-        );
-        assert!(
-            out.content.contains("src/a.rs-3-context before"),
+            text.contains("src/a.rs-3-context before"),
             "{}",
             out.content
         );
@@ -976,8 +976,9 @@ mod tests {
             "{}",
             out.content
         );
-        assert!(out.content.contains("src/a.rs"), "{}", out.content);
-        assert!(!out.content.contains("other/x.rs"), "{}", out.content);
+        let text = out.content.replace('\\', "/");
+        assert!(text.contains("src/a.rs"), "{}", out.content);
+        assert!(!text.contains("other/x.rs"), "{}", out.content);
 
         let out = GrepHand
             .execute(

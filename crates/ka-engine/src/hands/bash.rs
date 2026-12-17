@@ -172,9 +172,14 @@ fn capture_shell_state(ctx: &HandContext, pwd_marker: &Path, env_marker: &Path) 
         }
     }
     if let Some(env) = env {
+        // Windows spells a variable name either way (`Path`/`PATH`)
         let unset: BTreeSet<String> = baseline
             .iter()
-            .filter(|k| !env.contains_key(*k))
+            .filter(|k| {
+                !env.keys().any(|seen| {
+                    seen.as_str() == k.as_str() || cfg!(windows) && seen.eq_ignore_ascii_case(k)
+                })
+            })
             .cloned()
             .collect();
         state.unset = unset;
@@ -399,8 +404,11 @@ impl BashHand {
                 String::new()
             };
             let inner = if persistent {
+                // `pwd -W` is the MSYS spelling of a native path (Git `sh`
+                // reports `/c/…`, `/tmp` otherwise); POSIX shells reject
+                // the flag and fall back
                 format!(
-                    "trap '_ka_rc=$?; pwd > \"$KA_STATE_PWD\" 2>/dev/null; env > \"$KA_STATE_ENV\" 2>/dev/null; exit \"$_ka_rc\"' EXIT; {command}"
+                    "trap '_ka_rc=$?; pwd -W > \"$KA_STATE_PWD\" 2>/dev/null || pwd > \"$KA_STATE_PWD\"; env > \"$KA_STATE_ENV\" 2>/dev/null; exit \"$_ka_rc\"' EXIT; {command}"
                 )
             } else {
                 command.to_string()
@@ -1343,11 +1351,13 @@ mod tests {
     }
 
     /// Is `pid` alive? (zombie-aware via the jobs helper)
+    #[cfg(unix)]
     fn pid_alive(pid: u32) -> bool {
         crate::hands::jobs::pid_alive(Some(pid))
     }
 
     /// Poll until `pred` holds (or `secs` elapse).
+    #[cfg(unix)]
     async fn wait_for(pred: impl Fn() -> bool, secs: u64) -> bool {
         let deadline = std::time::Instant::now() + Duration::from_secs(secs);
         while std::time::Instant::now() < deadline {
@@ -1359,6 +1369,9 @@ mod tests {
         pred()
     }
 
+    /// Unix-only: detached jobs and the process-group sweep that kills
+    /// a job and its children have no Windows equivalent.
+    #[cfg(unix)]
     #[tokio::test]
     async fn drop_guard_kills_child_when_future_dropped() {
         let dir = std::env::temp_dir().join(format!("ka-bash-drop-{}", std::process::id()));
@@ -1391,6 +1404,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Unix-only: the process-group sweep that kills a job and its
+    /// children has no Windows equivalent.
+    #[cfg(unix)]
     #[tokio::test]
     async fn background_promotes_running_command_into_a_job() {
         let dir = std::env::temp_dir().join(format!("ka-bash-bg-{}", std::process::id()));
@@ -1659,6 +1675,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Unix-only: the process-group sweep that kills a job and its
+    /// children has no Windows equivalent.
+    #[cfg(unix)]
     #[tokio::test]
     async fn explicit_background_true_registers_job_immediately() {
         let dir = std::env::temp_dir().join(format!("ka-bash-bgflag-{}", std::process::id()));
@@ -1729,6 +1748,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Whether some output line is a `pwd` naming `expected` (`pwd -W`
+    /// spells a native path with `/`, POSIX shells print it as it is).
+    fn pwd_names(content: &str, expected: &Path) -> bool {
+        let want = crate::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+        content
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .any(|line| crate::canonicalize(line).is_ok_and(|p| p == want))
+    }
+
     #[tokio::test]
     async fn persistent_shell_preserves_cwd_and_env_bounded_to_workspace() {
         let dir = std::env::temp_dir().join(format!("ka-bash-persist-{}", std::process::id()));
@@ -1746,11 +1776,14 @@ mod tests {
         assert!(!out.is_error, "{}", out.content);
 
         let out = BashHand::default()
-            .execute(&json!({"command": "pwd; echo $KA_PERSIST_PROBE"}), &ctx)
+            .execute(
+                &json!({"command": "pwd -W 2>/dev/null || pwd; echo $KA_PERSIST_PROBE"}),
+                &ctx,
+            )
             .await;
         assert!(!out.is_error, "{}", out.content);
         assert!(
-            out.content.contains(&dir.join("sub").display().to_string()),
+            pwd_names(&out.content, &dir.join("sub")),
             "cwd must persist: {}",
             out.content
         );
@@ -1766,10 +1799,10 @@ mod tests {
             .await;
         assert!(!out.is_error, "{}", out.content);
         let out = BashHand::default()
-            .execute(&json!({"command": "pwd"}), &ctx)
+            .execute(&json!({"command": "pwd -W 2>/dev/null || pwd"}), &ctx)
             .await;
         assert!(
-            out.content.contains(&dir.join("sub").display().to_string()),
+            pwd_names(&out.content, &dir.join("sub")),
             "outside-workspace cd must be ignored: {}",
             out.content
         );

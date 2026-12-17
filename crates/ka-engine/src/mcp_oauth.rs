@@ -1682,7 +1682,7 @@ mod tests {
         /// `sh -c` exports its own bookkeeping to the commands it runs.
         const SHELL_OWNED: [&str; 4] = ["PWD", "SHLVL", "_", "OLDPWD"];
         let hs = run_headers_helper(
-            "printf '{\"names\": \"%s\"}' \"$(env | cut -d= -f1 | sort | tr '\\n' ' ')\"",
+            "printf '{\"names\": \"%s\"}' \"$(env | cut -d= -f1 | sort | tr -d '\\r' | tr '\\n' ' ')\"",
         )
         .unwrap();
         let names = hs
@@ -1698,9 +1698,14 @@ mod tests {
         fn is_core(name: &str) -> bool {
             crate::config::CORE_ENV_VARS.contains(&name)
         }
+        // MSYS `sh` re-exports the system variables a Windows process
+        // needs to start anything
+        const WINDOWS_SYSTEM: [&str; 2] = ["SYSTEMROOT", "WINDIR"];
         for name in &names {
             assert!(
-                is_core(name) || SHELL_OWNED.contains(name),
+                is_core(name)
+                    || SHELL_OWNED.contains(name)
+                    || cfg!(windows) && WINDOWS_SYSTEM.contains(name),
                 "the helper saw {name:?}: {names:?}"
             );
         }
@@ -1730,7 +1735,10 @@ mod tests {
             env.keys()
                 .all(|k| crate::config::CORE_ENV_VARS.contains(&k.as_str()))
         );
-        assert_eq!(env.contains_key("PATH"), parent.iter().any(|p| p == "PATH"));
+        assert_eq!(
+            env.contains_key("PATH"),
+            parent.iter().any(|p| p.eq_ignore_ascii_case("PATH"))
+        );
     }
 
     // -------------------------------------------------- SSRF scoping
@@ -2450,9 +2458,12 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let state = std::sync::Arc::new(parking_lot::Mutex::new(FixtureState::default()));
         tokio::spawn(serve_oauth_fixture(listener, state.clone()));
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/katest".into());
+        // cargo sets this one for every test target, on every platform
+        let (bearer_name, bearer_value) = std::env::var("CARGO_PKG_NAME")
+            .map(|v| ("CARGO_PKG_NAME".to_string(), v))
+            .unwrap();
         let mut cfg = oauth_cfg(&format!("http://{addr}/mcp"));
-        cfg.bearer_token_env = Some("HOME".into());
+        cfg.bearer_token_env = Some(bearer_name);
         assert!(
             !cfg.oauth_enabled(),
             "bearer_token_env must switch OAuth off"
@@ -2474,7 +2485,7 @@ mod tests {
         assert!(
             st.bearer_seen
                 .iter()
-                .all(|b| b.as_deref() == Some(&format!("Bearer {home}"))),
+                .all(|b| b.as_deref() == Some(&format!("Bearer {bearer_value}"))),
             "env bearer rides: {:?}",
             st.bearer_seen
         );

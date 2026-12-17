@@ -445,9 +445,12 @@ impl WorktreeHand {
             let active_mark = active_path
                 .as_ref()
                 .is_some_and(|p| same_path(p, &entry.path));
+            // git prints forward slashes on every platform: report the
+            // native spelling, like every other path ka shows
+            let shown = crate::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
             out.push_str(&format!(
                 "{}\t{branch}\t{head}{}\n",
-                entry.path.display(),
+                shown.display(),
                 if active_mark { "\t*active" } else { "" }
             ));
         }
@@ -486,8 +489,8 @@ fn parse_porcelain(text: &str) -> Vec<Entry> {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
-    let ca = std::fs::canonicalize(a).ok();
-    let cb = std::fs::canonicalize(b).ok();
+    let ca = crate::canonicalize(a).ok();
+    let cb = crate::canonicalize(b).ok();
     match (ca, cb) {
         (Some(x), Some(y)) => x == y,
         _ => a == b,
@@ -500,7 +503,9 @@ fn repo_root_from(cwd: &Path) -> Result<PathBuf, String> {
     if root.is_empty() {
         return Err(format!("not inside a git repository ({})", cwd.display()));
     }
-    Ok(PathBuf::from(root))
+    // git prints forward slashes on every platform: resolve to the native
+    // spelling so the paths ka reports and compares are consistent
+    Ok(crate::canonicalize(root).unwrap_or_else(|_| PathBuf::from(root)))
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
@@ -708,16 +713,25 @@ mod tests {
             "{}",
             status.content
         );
+        // the reported path resolves to the worktree (separator-agnostic)
+        let wt_canon = crate::canonicalize(&wt).unwrap_or_else(|_| wt.clone());
         assert!(
-            status.content.contains(&wt.display().to_string()),
+            status.content.lines().any(|line| {
+                let shown = line.trim().trim_start_matches("path:").trim();
+                crate::canonicalize(shown).is_ok_and(|p| p == wt_canon)
+            }),
             "{}",
             status.content
         );
 
         let list = hand.execute(&json!({"action": "list"}), &ctx).await;
         assert!(!list.is_error, "{}", list.content);
+        // the listed path resolves to the worktree (separator-agnostic)
         assert!(
-            list.content.contains(&wt.display().to_string()),
+            list.content.lines().any(|line| {
+                let shown = line.split('\t').next().unwrap_or_default();
+                crate::canonicalize(shown).is_ok_and(|p| p == wt_canon)
+            }),
             "{}",
             list.content
         );

@@ -4421,7 +4421,8 @@ for line in sys.stdin:
         let mut names: Vec<String> = crate::config::CORE_ENV_VARS
             .iter()
             .copied()
-            .filter(|name| parent.iter().any(|p| p == name))
+            // Windows spells a variable name either way (`Path`/`PATH`)
+            .filter(|name| parent.iter().any(|p| p.eq_ignore_ascii_case(name)))
             .map(str::to_string)
             .collect();
         names.sort();
@@ -4458,7 +4459,7 @@ for line in sys.stdin:
         let Some(reported) = reported.as_str() else {
             return false;
         };
-        match (std::fs::canonicalize(dir), std::fs::canonicalize(reported)) {
+        match (crate::canonicalize(dir), crate::canonicalize(reported)) {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
         }
@@ -4503,7 +4504,7 @@ for line in sys.stdin:
         for core in crate::config::CORE_ENV_VARS {
             assert_eq!(
                 env.contains_key(*core),
-                parent.iter().any(|p| p == core),
+                parent.iter().any(|p| p.eq_ignore_ascii_case(core)),
                 "{core}"
             );
         }
@@ -4574,7 +4575,12 @@ for line in sys.stdin:
             &SpawnContext::default(),
         )
         .await;
-        let mut names = reported_names(&report);
+        // MSYS `sh` exports its own bookkeeping to the server it execs
+        const SHELL_OWNED: [&str; 4] = ["PWD", "SHLVL", "_", "OLDPWD"];
+        let mut names: Vec<String> = reported_names(&report)
+            .into_iter()
+            .filter(|name| !SHELL_OWNED.contains(&name.as_str()))
+            .collect();
         names.sort();
         let mut expected = core_env_present();
         expected.push("KA_TEST_CFG_VAR".to_string());

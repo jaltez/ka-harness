@@ -188,22 +188,41 @@ pub fn language_for(path: &Path) -> Option<&'static str> {
 }
 
 /// `file://` URI with minimal percent-encoding (everything outside the
-/// unreserved set except `/`).
+/// unreserved set except `/`). A Windows drive path becomes
+/// `file:///C:/…`: the drive letter keeps its colon and `\` reads as `/`.
 pub fn uri_for(path: &Path) -> String {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
-    let mut out = String::from("file://");
-    for &b in abs.as_os_str().as_encoded_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
-                out.push(b as char);
+    fn encode(out: &mut String, bytes: &[u8]) {
+        for &b in bytes {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                    out.push(b as char);
+                }
+                _ => out.push_str(&format!("%{b:02X}")),
             }
-            _ => out.push_str(&format!("%{b:02X}")),
         }
     }
+    let mut out = String::from("file://");
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = abs.components().next() {
+            if let Prefix::Disk(disk) | Prefix::VerbatimDisk(disk) = prefix.kind() {
+                out.push('/');
+                out.push(disk as char);
+                out.push(':');
+                let text = abs.as_os_str().to_string_lossy();
+                let drive_len = prefix.as_os_str().as_encoded_bytes().len();
+                encode(&mut out, text[drive_len..].replace('\\', "/").as_bytes());
+                return out;
+            }
+        }
+    }
+    encode(&mut out, abs.as_os_str().as_encoded_bytes());
     out
 }
 
@@ -274,6 +293,14 @@ pub fn path_of_uri(uri: &str) -> Option<String> {
         // a non-empty foreign authority is not a local file
         let slash = rest.find('/')?;
         rest[slash..].to_string()
+    };
+    // `file:///C:/…` names a Windows drive path, not `/C:/…`
+    #[cfg(windows)]
+    let path = match path.strip_prefix('/') {
+        Some(drive) if matches!(drive.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', ..]) => {
+            drive.to_string()
+        }
+        _ => path,
     };
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1924,6 +1951,20 @@ mod tests {
         assert_eq!(language_for(Path::new("a.toml")), Some("toml"));
         assert_eq!(language_for(Path::new("a.vue")), Some("vue"));
         assert_eq!(language_for(Path::new("a.svelte")), Some("svelte"));
+        // a real absolute path round-trips on every platform; the
+        // drive-less spelling is a POSIX path
+        let spaced = std::env::temp_dir().join("s p").join("q.rs");
+        let uri = uri_for(&spaced);
+        assert!(
+            uri.starts_with("file:///") && uri.contains("s%20p/q.rs"),
+            "{uri}"
+        );
+        assert!(
+            !uri.contains("%5C") && !uri.contains("%3A"),
+            "a Windows drive path reads `file:///C:/…`: {uri}"
+        );
+        assert_eq!(Path::new(&path_of_uri(&uri).unwrap()), spaced.as_path());
+        #[cfg(unix)]
         assert_eq!(
             uri_for(Path::new("/tmp/s p/q.rs")),
             "file:///tmp/s%20p/q.rs"
@@ -1976,8 +2017,10 @@ mod tests {
 
     #[test]
     fn workspace_edits_parse_both_shapes_and_refuse_file_ops() {
-        let a = uri_for(Path::new("/w/a.rs"));
-        let b = uri_for(Path::new("/w/b.rs"));
+        // real absolute paths: `/w/…` is not one on Windows
+        let root = std::env::temp_dir().join(format!("ka-lsp-ws-{}", std::process::id()));
+        let a = uri_for(&root.join("a.rs"));
+        let b = uri_for(&root.join("b.rs"));
         let edit = |nt: &str| {
             serde_json::json!({
                 "range": {
@@ -1992,7 +2035,7 @@ mod tests {
         });
         let files = parse_workspace_edit(&changes).unwrap();
         assert_eq!(files.len(), 2);
-        assert_eq!(files[0].0, PathBuf::from("/w/a.rs"));
+        assert_eq!(files[0].0, root.join("a.rs"));
         assert_eq!(files[0].1[0].new_text, "x");
 
         let doc_changes = serde_json::json!({

@@ -46,6 +46,60 @@ pub use engine::spawn_with_team_speakers;
 
 use std::path::{Path, PathBuf};
 
+/// `std::fs::canonicalize`, minus Windows' verbatim (`\\?\`) prefix. A
+/// verbatim path cannot be a shell word (MSYS `sh` drops its
+/// backslashes), rejects `/` and `.` components with "os error 123", and
+/// never equals the plain spelling of the same path — so every canonical
+/// path ka keeps is simplified to `C:\…`.
+pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
+    let resolved = std::fs::canonicalize(path)?;
+    Ok(simplify(&resolved))
+}
+
+/// Drop a Windows verbatim prefix (`\\?\C:\…` → `C:\…`,
+/// `\\?\UNC\server\share\…` → `\\server\share\…`); any other path is
+/// returned as it is.
+fn simplify(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut components = path.components();
+        match components.next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::VerbatimDisk(disk) | Prefix::Disk(disk) => {
+                    let mut out = PathBuf::from(format!("{}:\\", disk as char));
+                    for component in components {
+                        out.push(component);
+                    }
+                    out
+                }
+                Prefix::VerbatimUNC(server, share) | Prefix::UNC(server, share) => {
+                    let mut out = PathBuf::from(r"\\");
+                    out.push(server);
+                    out.push(share);
+                    for component in components {
+                        out.push(component);
+                    }
+                    out
+                }
+                _ => path.to_path_buf(),
+            },
+            _ => path.to_path_buf(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Test helper: a path as one single-quoted shell word. A Windows path
+/// carries backslashes and spaces that an unquoted word loses.
+#[cfg(test)]
+pub(crate) fn sh_path(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
+}
+
 /// The project root for ka's project-scope `.ka/` layer and everything
 /// ka generates into it: the nearest ancestor of `cwd` (cwd included)
 /// carrying a `.git` marker — a directory in a normal clone, a file in a
@@ -63,9 +117,9 @@ fn project_root_in(cwd: &Path, is_repo: impl Fn(&Path) -> bool, home: Option<&Pa
     // If `cwd` itself is already canonical (`canonicalize(cwd) == cwd`),
     // then every ancestor of `cwd` is also canonical — avoiding O(depth)
     // `canonicalize` syscalls during the walk.
-    let canon_home = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    let canon_home = home.map(|h| crate::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
     let cwd_is_canonical =
-        home.is_some() && std::fs::canonicalize(cwd).ok().is_some_and(|c| c == cwd);
+        home.is_some() && crate::canonicalize(cwd).ok().is_some_and(|c| c == cwd);
     let mut cur = cwd.to_path_buf();
     loop {
         if is_repo(&cur) {
@@ -80,7 +134,7 @@ fn project_root_in(cwd: &Path, is_repo: impl Fn(&Path) -> bool, home: Option<&Pa
                 cur == h
                     || cur == ch
                     || (!cwd_is_canonical
-                        && std::fs::canonicalize(&cur).ok().is_some_and(|c| c == ch))
+                        && crate::canonicalize(&cur).ok().is_some_and(|c| c == ch))
             }
             _ => false,
         };

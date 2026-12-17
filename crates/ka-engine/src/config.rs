@@ -2940,7 +2940,7 @@ impl Config {
             } else {
                 cwd.join(expanded)
             };
-            let resolved = std::fs::canonicalize(&abs)
+            let resolved = crate::canonicalize(&abs)
                 .unwrap_or_else(|_| crate::hands::protected::normalize(&abs));
             if !out.contains(&resolved) {
                 out.push(resolved);
