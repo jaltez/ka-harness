@@ -1036,8 +1036,14 @@ mod tests {
             "got: {}",
             err.message
         );
-        // the first retry backoff lasts seconds; fail-fast returns at once
+        // the first retry backoff lasts seconds; fail-fast returns at
+        // once. Windows' TCP stack retransmits the SYN to a closed
+        // loopback port for a couple of seconds before reporting the
+        // refusal (the OS, not a retry), so only the loose bound holds there.
+        #[cfg(not(windows))]
         assert!(started.elapsed() < Duration::from_secs(1));
+        #[cfg(windows)]
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

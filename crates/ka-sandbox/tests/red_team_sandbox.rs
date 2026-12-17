@@ -965,6 +965,11 @@ mod containment {
         // with the stand-in installed the subcommand word disappears
         if let Some(helper) = install_bridge_helper() {
             let argv = bwrap_argv(&restricted_policy(vec![ws.clone()]), "true", &ws).unwrap();
+            // the layout is one element shorter now: re-find the separator
+            let sep = argv
+                .iter()
+                .rposition(|a| a == "--")
+                .expect("the bridge's `--` separator");
             assert_eq!(PathBuf::from(&argv[sep - 2]), helper, "{argv:?}");
             assert!(!argv.contains(&PROXY_BRIDGE_ARG.to_string()), "{argv:?}");
         }
