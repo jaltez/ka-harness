@@ -183,8 +183,12 @@ fn capture_shell_state(ctx: &HandContext, pwd_marker: &Path, env_marker: &Path) 
 }
 
 /// Write the persistent shell state source file sourced before the next
-/// user command (exported env + baseline `unset`s).
-fn write_state_source(state: &ShellState, path: &Path) -> std::io::Result<()> {
+/// user command (exported env + baseline `unset`s). `strip_secrets` drops
+/// credential-bearing names from the replay: under the fs sandbox a state
+/// captured under another policy must not re-inject what an env-clearing
+/// backend just stripped (with the sandbox off the child inherits the
+/// parent environment anyway, so in-session exports replay as they are).
+fn write_state_source(state: &ShellState, path: &Path, strip_secrets: bool) -> std::io::Result<()> {
     let mut out = String::new();
     for key in &state.unset {
         if valid_env_key(key) && !noise_env_key(key) {
@@ -192,7 +196,10 @@ fn write_state_source(state: &ShellState, path: &Path) -> std::io::Result<()> {
         }
     }
     for (key, value) in &state.env {
-        if valid_env_key(key) && !noise_env_key(key) {
+        if valid_env_key(key)
+            && !noise_env_key(key)
+            && !(strip_secrets && ka_sandbox::is_secret_env_name(key))
+        {
             out.push_str(&format!("export {key}={}\n", sh_quote(value)));
         }
     }
@@ -376,7 +383,8 @@ impl BashHand {
             let state_import = if persistent {
                 let state = ctx.spill.shell_state.lock();
                 if !state.env.is_empty() || !state.unset.is_empty() {
-                    if write_state_source(&state, &state_source).is_ok() {
+                    let strip_secrets = matches!(ctx.sandbox, ka_sandbox::Policy::Fs { .. });
+                    if write_state_source(&state, &state_source, strip_secrets).is_ok() {
                         format!(
                             ". {} 2>/dev/null || true; ",
                             sh_quote(&state_source.to_string_lossy())
@@ -949,6 +957,39 @@ mod tests {
             assert!(!p.contains('\x1b'), "ansi stripped: {p:?}");
             assert!(p.contains("line-"), "output content: {p:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Under the fs sandbox the persistent-shell replay never re-exports
+    /// a secret-bearing name: a state captured under another policy must
+    /// not inject credentials into a shell started after the environment
+    /// was cleared. With the sandbox off the replay is unchanged.
+    #[test]
+    fn state_source_strips_secret_env_only_under_the_fs_sandbox() {
+        let dir = std::env::temp_dir().join(format!("ka-bash-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.sh");
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("OPENAI_API_KEY".to_string(), "sk-secret".to_string());
+        env.insert("MY_VAR".to_string(), "kept".to_string());
+        let state = ShellState {
+            cwd: None,
+            env,
+            unset: std::collections::BTreeSet::new(),
+        };
+        write_state_source(&state, &path, true).unwrap();
+        let source = std::fs::read_to_string(&path).unwrap();
+        assert!(source.contains("MY_VAR"), "ordinary export kept: {source}");
+        assert!(
+            !source.contains("OPENAI_API_KEY"),
+            "secret-bearing name must not be replayed: {source}"
+        );
+        write_state_source(&state, &path, false).unwrap();
+        let source = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            source.contains("OPENAI_API_KEY"),
+            "sandbox off: in-session exports replay unchanged: {source}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

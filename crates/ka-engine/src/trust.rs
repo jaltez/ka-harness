@@ -19,8 +19,10 @@
 //! ]
 //! ```
 //!
-//! A bare path is the historical format: a path-only approval, still
-//! trusted. An object additionally pins the content of the project's
+//! A bare path is the historical format: a path-only approval, trusted
+//! only while the project still has nothing to pin — pinnable artifacts
+//! that appear afterwards read as drift (they were never seen by the
+//! approval). An object additionally pins the content of the project's
 //! executable `.ka/` artifacts at approval time (`config_pin`) — a
 //! `git pull` that rewrites `.ka/ka.toml`, a hook, a skill, an agent or
 //! a rule file afterwards reads as [`TrustStatus::Drift`], the project
@@ -331,7 +333,17 @@ fn trust_status_in(root: &Path, entries: &[Entry]) -> TrustStatus {
         return TrustStatus::Untrusted;
     };
     let Some(stored) = entry.config_hash.as_deref() else {
-        return TrustStatus::Trusted;
+        // a path-only approval (nothing to pin at approval time) stays
+        // trusted only while that is still true: pinnable artifacts that
+        // appear afterwards — a `git pull` adding `.ka/ka.toml` or a hook
+        // — were never seen by the approval, so they read as drift and
+        // need a fresh approval that pins them
+        return match config_pin(root) {
+            None => TrustStatus::Trusted,
+            Some(pin) => TrustStatus::Drift {
+                changed: pin.files.keys().cloned().collect(),
+            },
+        };
     };
     let current = config_pin(root);
     if current.as_ref().is_some_and(|pin| pin.hash == stored) {
@@ -686,8 +698,18 @@ mod tests {
             assert!(entry.get("config_hash").is_none(), "{entry}");
             assert!(entry.get("files").is_none(), "{entry}");
             assert_eq!(trust_status_at(file, &proj), TrustStatus::Trusted);
-            // path-only entries stay trusted whatever is added later
+            // artifacts added after a hashless approval were never seen
+            // by the approval: they read as drift naming themselves until
+            // a fresh approval pins them
             std::fs::write(proj.join(".ka/ka.toml"), "mode = \"allow\"\n").unwrap();
+            assert_eq!(
+                trust_status_at(file, &proj),
+                TrustStatus::Drift {
+                    changed: vec![".ka/ka.toml".to_string()]
+                }
+            );
+            assert!(!project_trusted_at(file, &proj));
+            approve_at(file, &proj);
             assert!(project_trusted_at(file, &proj));
         });
     }

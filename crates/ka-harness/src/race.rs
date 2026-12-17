@@ -375,12 +375,14 @@ pub async fn run(opts: RaceOpts) -> Result<ExitCode, String> {
                         usage: Usage { cost, .. },
                         ..
                     } => cost_usd += cost,
-                    Event::Ask { id, .. } => {
+                    Event::Ask { id, questions, .. } => {
+                        // nobody is there to answer: deny — the last option
+                        // by convention, never a positional guess
                         let _ = handle
                             .commands
                             .send(Command::Answer {
                                 question: id,
-                                choice: 2,
+                                choice: crate::deny_choice(&questions),
                             })
                             .await;
                     }

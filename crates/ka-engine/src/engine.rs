@@ -3212,7 +3212,7 @@ async fn handle_command(
             // Settling: drain the queue as follow-on turns (scoped turns
             // do not carry their restriction into queued follow-ups),
             // then auto-poke while the model's own todo list still has
-            // pending items ([pokes] max, default 3). Most agent
+            // pending or in-progress items ([pokes] max, default 3). Most agent
             // failures are early exits, not wrong answers: the harness
             // continues the work itself, bounded. Pokes stop on a
             // non-Done stop (aborts and errors — wire-level retries
@@ -3253,7 +3253,12 @@ async fn handle_command(
                     .todo_slot()
                     .lock()
                     .iter()
-                    .filter(|i| i.state == ka_protocol::TodoState::Pending)
+                    .filter(|i| {
+                        matches!(
+                            i.state,
+                            ka_protocol::TodoState::Pending | ka_protocol::TodoState::InProgress
+                        )
+                    })
                     .map(|i| i.text.clone())
                     .collect();
                 if pending.is_empty() || ctx.state.poke_pending.as_ref() == Some(&pending) {
@@ -3267,7 +3272,7 @@ async fn handle_command(
                     .collect::<Vec<_>>()
                     .join("\n");
                 let mut poke = format!(
-                    "(ka auto-poke {}/{}) Your todo list still has {} pending item(s):\n{list}\n\
+                    "(ka auto-poke {}/{}) Your todo list still has {} open item(s):\n{list}\n\
                      Continue the work: finish the remaining items, re-verify anything you \
                      marked done without evidence (a confidence jump is a claim, not a \
                      measurement), keep the todo list current, and stop with a short summary \
@@ -3288,7 +3293,7 @@ async fn handle_command(
                 ctx.events
                     .send(Event::Note {
                         message: format!(
-                            "auto-poke {}/{}: {} todo item(s) still pending — continuing",
+                            "auto-poke {}/{}: {} todo item(s) still open — continuing",
                             ctx.state.pokes_used,
                             ctx.state.poke_max,
                             pending.len()
@@ -7601,12 +7606,14 @@ async fn run_tui_race(ctx: &mut Ctx, prompt: String, models: Vec<String>, verify
             while let Some(ev) = handle.events.recv().await {
                 match ev {
                     Event::TurnFinished { usage, .. } => cost += usage.cost,
-                    Event::Ask { id, .. } => {
+                    Event::Ask { id, questions, .. } => {
+                        // deny, read off the option labels (never a
+                        // positional guess)
                         let _ = handle
                             .commands
                             .send(Command::Answer {
                                 question: id,
-                                choice: 2,
+                                choice: crate::hands::teams::deny_choice(&questions),
                             })
                             .await;
                     }
@@ -9799,10 +9806,6 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".ka/agents")).unwrap();
-        // project-scope skills are gated on the trust store: redirect the
-        // store to a fresh file and trust the injected project dir
-        let _trust = crate::trust::test_support::trust_guard();
-        crate::trust::approve(&root);
         std::fs::write(
             root.join(".ka/agents/reviewer.md"),
             "---\nname: reviewer\ndescription: reviews code\n---\nBe harsh.\n",
@@ -9816,6 +9819,13 @@ mod tests {
             )
             .unwrap();
         }
+        // project-scope skills are gated on the trust store: redirect the
+        // store to a fresh file and trust the injected project dir —
+        // after the artifacts exist, since an approval pins what it saw
+        // (approving an empty project would leave the later content
+        // unvouched and the gate closed)
+        let _trust = crate::trust::test_support::trust_guard();
+        crate::trust::approve(&root);
         let cfg = Config {
             cwd: Some(root.to_string_lossy().into_owned()),
             mcp: vec![crate::mcp::McpServerConfig {

@@ -516,10 +516,6 @@ async fn pathfinder_child_inherits_rules_and_hooks() {
 async fn delegate_agent_inherits_rules_and_hooks() {
     let fx = Fixture::new("delegate");
     let _data = DataGuard::new("delegate");
-    // project-scoped agents are trust-gated: approve this temp project
-    // against a redirected trust store
-    let (_trust_file, _trust) = ka_engine::trust::test_support::trust_guard();
-    ka_engine::trust::approve(&fx.project);
     let agents = fx.project.join(".ka/agents");
     std::fs::create_dir_all(&agents).unwrap();
     std::fs::write(
@@ -527,6 +523,12 @@ async fn delegate_agent_inherits_rules_and_hooks() {
         "---\nname: scout\ndescription: looks around\n---\nYou scout. Answer in one line.\n",
     )
     .unwrap();
+    // project-scoped agents are trust-gated: approve this temp project
+    // against a redirected trust store — after the agent file exists,
+    // since an approval pins what it saw (approving first would leave
+    // the later .ka/agents content unvouched and the gate closed)
+    let (_trust_file, _trust) = ka_engine::trust::test_support::trust_guard();
+    ka_engine::trust::approve(&fx.project);
     for policy in POLICIES {
         let mock = MockModel::start(fx.secret.clone()).await;
         let parent = Parent::speaker(vec![(

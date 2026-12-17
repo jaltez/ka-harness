@@ -252,9 +252,11 @@ fn pinned_ka_drift_closes_the_gate_until_reapproved() {
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
 }
 
-/// Store shapes: the historical bare-path entries still trust (and stay
-/// path-only), approval upgrades an entry to the pinned object, and any
-/// shape ka does not know fails closed.
+/// Store shapes: a path-only entry (historical bare path or a fresh
+/// approval with nothing to pin) trusts only while the project still has
+/// nothing to pin — content it never vouched for is drift — approval
+/// upgrades an entry to the pinned object, and any shape ka does not
+/// know fails closed.
 #[test]
 fn store_shapes_legacy_trusts_and_unknown_fails_closed() {
     let (root, deep) = hostile_repo();
@@ -266,14 +268,24 @@ fn store_shapes_legacy_trusts_and_unknown_fails_closed() {
         let canonical = std::fs::canonicalize(&root).unwrap();
         trust::save_trust_at(file, std::slice::from_ref(&canonical));
         assert_eq!(trust::load_trust_at(file), vec![canonical.clone()]);
-        assert!(trust::project_trusted(&deep));
-        std::fs::write(&config, "mode = \"ask\"\n").unwrap();
+        // the repo already carries pinnable artifacts the path-only
+        // entry never vouched for: drift until a fresh approval pins them
         assert_eq!(
             trust::trust_status_at(file, &deep),
-            TrustStatus::Trusted,
-            "legacy entries carry no pin"
+            TrustStatus::Drift {
+                changed: vec![
+                    ".ka/agents/reviewer.md".to_string(),
+                    ".ka/hooks/pre-commit.sh".to_string(),
+                    ".ka/ka.toml".to_string(),
+                    ".ka/rules/style.md".to_string(),
+                    ".ka/skills/ship/SKILL.md".to_string(),
+                ]
+            },
+            "path-only entries over pinnable content are drift"
         );
+        assert!(!trust::project_trusted(&deep));
 
+        std::fs::write(&config, "mode = \"ask\"\n").unwrap();
         trust::approve_at(file, &root);
         let raw: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
@@ -315,7 +327,20 @@ fn store_shapes_legacy_trusts_and_unknown_fails_closed() {
         )
         .unwrap();
         assert_eq!(trust::load_trust_at(file), vec![canonical]);
-        assert_eq!(trust::trust_status_at(file, &deep), TrustStatus::Trusted);
+        // the surviving path-only entry still reads as drift over
+        // pinnable content — a valid shape, just not a vouching one
+        assert_eq!(
+            trust::trust_status_at(file, &deep),
+            TrustStatus::Drift {
+                changed: vec![
+                    ".ka/agents/reviewer.md".to_string(),
+                    ".ka/hooks/pre-commit.sh".to_string(),
+                    ".ka/ka.toml".to_string(),
+                    ".ka/rules/style.md".to_string(),
+                    ".ka/skills/ship/SKILL.md".to_string(),
+                ]
+            }
+        );
     });
     let _ = std::fs::remove_dir_all(root.parent().unwrap());
 }

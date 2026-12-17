@@ -649,13 +649,18 @@ impl Drop for TeamInner {
 
 /// Pick the deny/decline option index from an Ask prompt's questions,
 /// falling back to the last option (never assuming index 2 blindly).
-pub(super) fn deny_choice(questions: &[ka_protocol::AskQuestion]) -> usize {
+/// `no` matches as a whole word: a server-authored enum value such as
+/// `notify` in an MCP elicitation must not read as a refusal.
+pub(crate) fn deny_choice(questions: &[ka_protocol::AskQuestion]) -> usize {
     let Some(q) = questions.first() else {
         return 2;
     };
     if let Some(idx) = q.options.iter().position(|o| {
         let l = o.to_ascii_lowercase();
-        l.contains("deny") || l.contains("decline") || l.contains("no") || l.contains("cancel")
+        l.split_whitespace().any(|w| w == "no")
+            || l.contains("deny")
+            || l.contains("decline")
+            || l.contains("cancel")
     }) {
         return idx;
     }
@@ -1019,6 +1024,38 @@ mod tests {
             engine: engine.abort_handle(),
         });
         (table, cmds_rx, note_rx)
+    }
+
+    /// The deny option is read off the labels — `no` as a whole word, so
+    /// a server-authored enum value (`notify`) in an MCP elicitation is
+    /// never mistaken for a refusal — and the last option stands in when
+    /// no label matches.
+    #[test]
+    fn deny_choice_reads_labels_and_falls_back_to_the_last_option() {
+        use ka_protocol::AskQuestion;
+        let ask = |options: &[&str]| -> Vec<AskQuestion> {
+            vec![AskQuestion {
+                text: String::new(),
+                options: options.iter().map(|o| o.to_string()).collect(),
+                detail: None,
+            }]
+        };
+        assert_eq!(
+            deny_choice(&[]),
+            2,
+            "no questions: out of range reads as deny"
+        );
+        assert_eq!(deny_choice(&ask(&["allow", "deny"])), 1);
+        assert_eq!(
+            deny_choice(&ask(&["allow", "always", "session", "deny"])),
+            3
+        );
+        assert_eq!(deny_choice(&ask(&["notify", "skip", "decline"])), 2);
+        assert_eq!(
+            deny_choice(&ask(&["apply", "ignore"])),
+            1,
+            "fallback: the last option"
+        );
     }
 
     /// The watcher auto-denies every ask (choice 2 = the deny option)

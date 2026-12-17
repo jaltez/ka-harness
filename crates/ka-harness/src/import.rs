@@ -114,14 +114,19 @@ pub fn run(
         Some(l) => l,
         None => prompt_layer()?,
     };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let target = match layer {
-        Layer::Project => {
-            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            ka_engine::project_root(&cwd).join(".ka/ka.toml")
-        }
+        Layer::Project => ka_engine::project_root(&cwd).join(".ka/ka.toml"),
         Layer::User => ka_engine::config::user_config_path(),
     };
+    // `.ka/ka.toml` is a pinned trust artifact: a project that is trusted
+    // now is re-pinned after ka itself writes the layer, so the import
+    // never reads as drift (and never approves an untrusted project)
+    let repin = matches!(layer, Layer::Project) && ka_engine::trust::project_trusted(&cwd);
     write_rules(&target, &conversion, source)?;
+    if repin {
+        ka_engine::trust::approve(&cwd);
+    }
     println!(
         "\nwrote {} rule(s) → the {} layer ({})",
         conversion.rules.len(),

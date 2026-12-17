@@ -538,7 +538,10 @@ fn parse_object_stream(data: &[u8], dict: &str, out: &mut Vec<PdfObj>) {
     }
     let header = String::from_utf8_lossy(&data[..first]);
     let mut toks = header.split_whitespace();
-    let mut entries: Vec<(u32, usize)> = Vec::with_capacity(n);
+    // `/N` is attacker-controlled and unbounded: never size an allocation
+    // from it. Growth follows the header tokens, which are bounded by the
+    // (capped) stream itself.
+    let mut entries: Vec<(u32, usize)> = Vec::new();
     for _ in 0..n {
         let Some(num) = toks.next().and_then(|s| s.parse::<u32>().ok()) else {
             break;
@@ -2292,6 +2295,34 @@ mod tests {
         pdf.extend_from_slice(b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
         let text = pdf_text(&pdf).unwrap();
         assert!(text.contains("hello objstm"), "{text}");
+    }
+
+    /// `/N` of an `/ObjStm` is attacker-controlled: a crafted PDF read
+    /// through the read-tier `read` hand (no permission ask) must never
+    /// size an allocation from it — `Vec::with_capacity` panicked with
+    /// `capacity overflow`, which aborts the whole process under the
+    /// release profile's `panic = "abort"`.
+    #[test]
+    fn pdf_object_stream_with_absurd_n_never_aborts() {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(
+            b"%PDF-1.4\n\
+              10 0 obj\n<< /Type /ObjStm /N 10000000000000000000 /First 0 /Length 0 >>\nstream\n\nendstream\nendobj\n\
+              trailer\n<< /Root 1 0 R >>\n%%EOF\n",
+        );
+        // the contract is "no panic": a PDF without text is a clean error
+        let err = pdf_text(&pdf).expect_err("a PDF without text is a clean error, never a panic");
+        assert!(err.contains("no extractable text"), "{err}");
+        // the same through the honest-token path: a huge `/N` with a
+        // two-entry header yields exactly those two objects
+        let mut out = Vec::new();
+        parse_object_stream(
+            b"1 0 2 6 (a) (b)",
+            "/N 10000000000000000000 /First 7",
+            &mut out,
+        );
+        let nums: Vec<u32> = out.iter().map(|o| o.num).collect();
+        assert_eq!(nums, vec![1, 2]);
     }
 
     #[test]

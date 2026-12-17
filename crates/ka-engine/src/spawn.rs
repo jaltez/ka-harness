@@ -66,7 +66,7 @@ fn is_env_name(name: &str) -> bool {
 
 /// POSIX single-quote `s` for safe interpolation into a `sh -c` script:
 /// wrap in `'…'` with embedded quotes escaped as `'\''`.
-fn sh_quote(s: &str) -> String {
+pub(crate) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 

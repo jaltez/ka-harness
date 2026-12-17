@@ -338,13 +338,14 @@ pub async fn run(opts: ReplayOpts) -> Result<ExitCode, String> {
                     replay_metrics.cache_read += cache_read;
                     replay_metrics.cost_usd += cost;
                 }
-                Event::Ask { id, .. } => {
-                    // Headless replay never blocks on asks
+                Event::Ask { id, questions, .. } => {
+                    // Headless replay never blocks on asks: deny — the last
+                    // option by convention, never a positional guess
                     let _ = handle
                         .commands
                         .send(Command::Answer {
                             question: id,
-                            choice: 2,
+                            choice: crate::deny_choice(&questions),
                         })
                         .await;
                 }

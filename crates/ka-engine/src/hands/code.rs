@@ -785,10 +785,35 @@ impl CodeRouter {
         .await
     }
 
-    /// The scoped clearance gate, mirroring the voice's `gate()`:
-    /// hardstops first, then tainted egress, protected paths, `[[rules]]`
-    /// first-match-wins, the persistent allowlist, and the per-clearance
-    /// mode logic.
+    /// The first rule denying this call, if any — the same matching as
+    /// the rule section of [`Self::gate`]: exec/read tools match on the
+    /// primary argument, multi-target writes deny when any target's
+    /// rule denies.
+    fn first_denying_rule<'a>(
+        &'a self,
+        name: &str,
+        args: &Value,
+        primary: &str,
+    ) -> Option<&'a Rule> {
+        let targets = crate::voice::write_target_args(name, args);
+        if targets.len() > 1 {
+            for target in &targets {
+                if let Some(rule) = find_matching_rule(&self.rules, name, target) {
+                    if rule.verdict == Verdict::Deny {
+                        return Some(rule);
+                    }
+                }
+            }
+            None
+        } else {
+            find_matching_rule(&self.rules, name, primary).filter(|r| r.verdict == Verdict::Deny)
+        }
+    }
+
+    /// The scoped clearance gate, mirroring the voice's `gate()`: a
+    /// denying rule first, then hardstops, tainted egress, protected
+    /// paths, `[[rules]]` first-match-wins, the persistent allowlist, and
+    /// the per-clearance mode logic.
     fn gate(&self, hand: &dyn Hand, name: &str, args: &Value, hctx: &HandContext) -> Decision {
         let call = ka_dialect::speaker::ToolCall {
             id: "code-script".to_string(),
@@ -810,7 +835,20 @@ impl CodeRouter {
             let analysis = super::bashp::analyze(&command);
             (command, analysis)
         });
-        // Hardstops come first, above `[[rules]]`, the allowlist and
+        // configured rules: a deny precedes every unbypassable class
+        // below — those are deliberately ahead of *allow* rules (no
+        // grant may clear them), but a configured deny is policy: the
+        // allow answer to such an ask must not run what a rule denies
+        // (mirrors Voice::gate). Allow/ask verdicts keep their place.
+        if let Some(rule) = self.first_denying_rule(name, args, &primary) {
+            self.record_metric(
+                crate::metrics::MetricKind::Rule,
+                rule.metric_name(),
+                crate::metrics::MetricOutcome::Deny,
+            );
+            return Decision::Deny(format!("rule for {name}"));
+        }
+        // Hardstops come next, above every allow rule, the allowlist and
         // every mode — a script can never route around one.
         if let Some((command, analysis)) = &exec {
             if let Some(stop) = super::bashp::hardstop(command, analysis) {

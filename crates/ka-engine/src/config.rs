@@ -1253,10 +1253,10 @@ pub struct LintRule {
 
 /// Auto-poke persistence ([pokes]). Most agent failures are early
 /// exits, not wrong answers: when a turn settles while the model's own
-/// todo list still has pending items, the harness continues the work
-/// itself with a bounded auto-continuation round. Pokes stop on
-/// non-Done stops (aborts, errors — wire retries have already run),
-/// in plan mode, and when the pending set stops moving.
+/// todo list still has pending or in-progress items, the harness
+/// continues the work itself with a bounded auto-continuation round.
+/// Pokes stop on non-Done stops (aborts, errors — wire retries have
+/// already run), in plan mode, and when the open set stops moving.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct Pokes {
@@ -3054,11 +3054,35 @@ pub fn save_project_permission(cwd: &std::path::Path, tool: &str) -> Option<std:
         return None;
     }
     layer.permissions.allow.push(tool.to_string());
-    let mut text = String::from("# ka project config — extended by an \"always\" permission\n\n");
-    text.push_str(&toml::to_string_pretty(&layer).ok()?);
+    write_project_layer(
+        cwd,
+        &path,
+        &layer,
+        "# ka project config — extended by an \"always\" permission\n\n",
+    )
+}
+
+/// Serialize `layer` under `header` into the project config layer at
+/// `path` (creating `.ka/`). `.ka/ka.toml` is a pinned trust artifact: a
+/// project that is trusted before ka's own write is re-pinned right
+/// after it, so extending the layer (an "always" answer) never reads as
+/// drift on the next start. An untrusted or drifted project is left as
+/// it was — ka's write never approves anything.
+fn write_project_layer(
+    cwd: &std::path::Path,
+    path: &std::path::Path,
+    layer: &Config,
+    header: &str,
+) -> Option<std::path::PathBuf> {
+    let mut text = String::from(header);
+    text.push_str(&toml::to_string_pretty(layer).ok()?);
+    let repin = crate::trust::project_trusted(cwd);
     std::fs::create_dir_all(path.parent()?).ok()?;
-    std::fs::write(&path, text).ok()?;
-    Some(path)
+    std::fs::write(path, text).ok()?;
+    if repin {
+        crate::trust::approve(cwd);
+    }
+    Some(path.to_path_buf())
 }
 
 /// Append sandbox write grants to `[sandbox] allow_write` in the PROJECT
@@ -3085,11 +3109,12 @@ pub fn save_project_sandbox_grants(
     if !added {
         return None;
     }
-    let mut text = String::from("# ka project config — extended by a sandbox \"always\" grant\n\n");
-    text.push_str(&toml::to_string_pretty(&layer).ok()?);
-    std::fs::create_dir_all(path.parent()?).ok()?;
-    std::fs::write(&path, text).ok()?;
-    Some(path)
+    write_project_layer(
+        cwd,
+        &path,
+        &layer,
+        "# ka project config — extended by a sandbox \"always\" grant\n\n",
+    )
 }
 
 thread_local! {
@@ -3573,6 +3598,46 @@ mod tests {
         let path = saved.expect("missing layer saves");
         let layer = Config::parse_layer(&std::fs::read_to_string(&path).unwrap(), "check").unwrap();
         assert_eq!(layer.sandbox.allow_write, vec!["/opt/data".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `.ka/ka.toml` is a pinned trust artifact: a project that is
+    /// trusted before ka itself extends the layer stays trusted after
+    /// (an "always" answer is never drift), and the write never approves
+    /// an untrusted project.
+    #[test]
+    fn project_layer_writers_repin_a_trusted_project_and_never_approve_an_untrusted_one() {
+        let dir = std::env::temp_dir().join(format!("ka-cfg-repin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_file, _guard) = crate::trust::test_support::trust_guard();
+
+        // untrusted: the write lands but approves nothing
+        save_project_permission(&dir, "bash").expect("layer written");
+        assert!(!crate::trust::project_trusted(&dir));
+
+        // approved, then ka extends the layer twice: still trusted
+        crate::trust::approve(&dir);
+        save_project_permission(&dir, "write").expect("second entry written");
+        assert!(
+            crate::trust::project_trusted(&dir),
+            "ka's own write is not drift"
+        );
+        save_project_sandbox_grants(&dir, &[std::path::PathBuf::from("/opt/data")])
+            .expect("grant written");
+        assert_eq!(
+            crate::trust::trust_status(&dir),
+            crate::trust::TrustStatus::Trusted
+        );
+
+        // a hand edit after that is still drift
+        let path = dir.join(".ka/ka.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{text}# edited by hand\n")).unwrap();
+        assert!(matches!(
+            crate::trust::trust_status(&dir),
+            crate::trust::TrustStatus::Drift { .. }
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

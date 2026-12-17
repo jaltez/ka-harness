@@ -2953,7 +2953,7 @@ impl Voice {
         self.last_stop
     }
 
-    /// The shared todo slot (engine reads pending items for auto-poke).
+    /// The shared todo slot (engine reads open items for auto-poke).
     pub(crate) fn todo_slot(&self) -> &crate::hands::todo::TodoSlot {
         &self.todo
     }
@@ -4732,6 +4732,22 @@ impl Voice {
     /// shared `find_matching_rule` matcher (same fn `ka rules check` uses).
     /// Also records a local hit-counter entry when `[metrics] local_log` is on.
     fn match_rule(&self, call: &ToolCall) -> Option<crate::config::Verdict> {
+        let (rule, verdict) = self.matching_rule(call)?;
+        self.record_metric(
+            crate::metrics::MetricKind::Rule,
+            rule.metric_name(),
+            verdict_to_metric_outcome(verdict),
+        );
+        Some(verdict)
+    }
+
+    /// The first matching configured rule and its verdict — pure, so the
+    /// gate can ask about a deny before the unbypassable classes without
+    /// logging a hit that decided nothing ([`Self::match_rule`] records it).
+    fn matching_rule(
+        &self,
+        call: &ToolCall,
+    ) -> Option<(&crate::config::Rule, crate::config::Verdict)> {
         let targets = write_target_args(&call.tool, &call.arguments);
         if targets.len() > 1 {
             // Multi-file edit batch: most restrictive verdict wins
@@ -4742,12 +4758,7 @@ impl Voice {
             for t in &targets {
                 match crate::config::find_matching_rule(&self.rules_cfg, &call.tool, t) {
                     Some(rule) if rule.verdict == crate::config::Verdict::Deny => {
-                        self.record_metric(
-                            crate::metrics::MetricKind::Rule,
-                            rule.metric_name(),
-                            crate::metrics::MetricOutcome::Deny,
-                        );
-                        return Some(crate::config::Verdict::Deny);
+                        return Some((rule, crate::config::Verdict::Deny));
                     }
                     Some(rule) if rule.verdict == crate::config::Verdict::Ask => {
                         if ask_rule.is_none() {
@@ -4764,22 +4775,10 @@ impl Voice {
                 }
             }
             if let Some(rule) = ask_rule {
-                self.record_metric(
-                    crate::metrics::MetricKind::Rule,
-                    rule.metric_name(),
-                    crate::metrics::MetricOutcome::Ask,
-                );
-                return Some(crate::config::Verdict::Ask);
+                return Some((rule, crate::config::Verdict::Ask));
             }
             if all_allow {
-                if let Some(rule) = allow_rule {
-                    self.record_metric(
-                        crate::metrics::MetricKind::Rule,
-                        rule.metric_name(),
-                        crate::metrics::MetricOutcome::Allow,
-                    );
-                }
-                return Some(crate::config::Verdict::Allow);
+                return allow_rule.map(|rule| (rule, crate::config::Verdict::Allow));
             }
             return None;
         }
@@ -4788,12 +4787,7 @@ impl Voice {
             .cloned()
             .unwrap_or_else(|| call.primary_arg());
         let rule = crate::config::find_matching_rule(&self.rules_cfg, &call.tool, &primary)?;
-        self.record_metric(
-            crate::metrics::MetricKind::Rule,
-            rule.metric_name(),
-            verdict_to_metric_outcome(rule.verdict),
-        );
-        Some(rule.verdict)
+        Some((rule, rule.verdict))
     }
 
     /// Truncate history so it ends just before the Nth-last user
@@ -7964,6 +7958,22 @@ impl Voice {
     }
 
     fn gate(&self, clearance: Clearance, call: &ToolCall) -> Gate {
+        // configured rules: a deny precedes every unbypassable class below.
+        // Hardstops, taint egress, protected paths and contract asks are
+        // deliberately ahead of *allow* rules (no blanket grant may clear
+        // them), but a configured deny is policy — the allow answer to such
+        // an ask must not run what a rule denies. The lookup is pure: a
+        // rule hit is only logged where it decides (match_rule below).
+        if let Some((rule, crate::config::Verdict::Deny)) = self.matching_rule(call) {
+            self.record_metric(
+                crate::metrics::MetricKind::Rule,
+                rule.metric_name(),
+                crate::metrics::MetricOutcome::Deny,
+            );
+            return Gate::Deny {
+                reason: format!("denied by rule for {}", call.tool),
+            };
+        }
         // Exec analysis feeds the hardstop, the protected-read, and the
         // scope checks below — computed once.
         let exec = (clearance == Clearance::Exec).then(|| {
@@ -7971,10 +7981,11 @@ impl Voice {
             let analysis = analyze(&command);
             (command, analysis)
         });
-        // Hardstops are the FIRST decision, above `[[rules]]`, the
-        // session "always" memory, `[permissions] allow` and every mode:
-        // no blanket grant may turn a catastrophic command into a silent
-        // run. They ask in every posture — dont-ask and prompt policy
+        // Hardstops are the first decision above every grant — allow
+        // rules, the session "always" memory, `[permissions] allow` and
+        // every mode (only a configured deny sits above them): no blanket
+        // grant may turn a catastrophic command into a silent run.
+        // They ask in every posture — dont-ask and prompt policy
         // included, because no automatic posture may decide them — and
         // the ask is for this call only.
         if let Some((command, analysis)) = &exec {
@@ -12786,6 +12797,113 @@ mod tests {
         drop(cmd_tx);
         handle.await.unwrap();
         assert!(denied_output, "rule denial must surface as tool error");
+    }
+
+    /// A configured deny rule denies outright even when the command is
+    /// also a hardstop: the unbypassable classes deliberately precede
+    /// *allow* rules (no grant may clear them), but a deny is policy —
+    /// the allow answer to the hardstop ask must never run what a rule
+    /// denies.
+    #[tokio::test]
+    async fn deny_rule_denies_hardstop_command_without_ask() {
+        use ka_protocol::Event;
+        use tokio::sync::mpsc;
+
+        struct ShutdownSpeaker;
+
+        impl Speaker for ShutdownSpeaker {
+            fn speak<'a>(
+                &'a self,
+                _req: SpeakRequest,
+                out: tokio::sync::mpsc::Sender<StreamEvent>,
+            ) -> SpeakFuture<'a> {
+                Box::pin(async move {
+                    out.send(StreamEvent::Call(ToolCall {
+                        id: "c1".into(),
+                        tool: "bash".into(),
+                        arguments: serde_json::json!({"command": "shutdown -h now"}),
+                    }))
+                    .await
+                    .ok();
+                    out.send(StreamEvent::Finished {
+                        stop: ka_protocol::Stop::Done,
+                        usage: Default::default(),
+                    })
+                    .await
+                    .ok();
+                })
+            }
+        }
+
+        let catalog = Catalog::parse(
+            "[dialects.\"test/m\"]\nwire = \"openai_chat\"\nbase_url = \"http://127.0.0.1:1\"\ncontext = 1000\n",
+        )
+        .unwrap();
+        let mut voice = Voice::new(catalog, std::env::temp_dir(), ka_protocol::Mode::Allow, 5)
+            .with_speaker(Wire::OpenaiChat, std::sync::Arc::new(ShutdownSpeaker));
+        voice.set_rules(vec![crate::config::Rule {
+            tool: "bash".into(),
+            pattern: Some("shutdown *".into()),
+            verdict: crate::config::Verdict::Deny,
+            incident: None,
+            expires_after_model: None,
+        }]);
+
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(16);
+        let (evt_tx, mut evt_rx) = mpsc::channel(256);
+        let mut steers = Vec::new();
+        let mut queue = std::collections::VecDeque::new();
+        let handle = tokio::spawn(async move {
+            voice
+                .turn(
+                    "test/m",
+                    "reboot the box".into(),
+                    &mut cmd_rx,
+                    &evt_tx,
+                    &mut steers,
+                    &mut queue,
+                    &mut GuardRuntime::default(),
+                    None,
+                    Vec::new(),
+                )
+                .await;
+        });
+
+        let mut denied_by_rule = false;
+        let mut asked = false;
+        while let Some(evt) = evt_rx.recv().await {
+            match evt {
+                Event::Ask { id, .. } => {
+                    asked = true;
+                    // answer deny so a regression cannot park the turn
+                    cmd_tx
+                        .send(ka_protocol::Command::Answer {
+                            question: id,
+                            choice: 1,
+                        })
+                        .await
+                        .ok();
+                }
+                Event::CallOutput {
+                    excerpt, is_error, ..
+                } => {
+                    assert!(is_error, "denied call must be an error result: {excerpt}");
+                    denied_by_rule = excerpt.contains("denied by rule");
+                }
+                Event::TurnFinished { .. } => break,
+                _ => {}
+            }
+        }
+        drop(cmd_tx);
+        handle.await.unwrap();
+        assert!(
+            !asked,
+            "a configured deny must deny outright, not pose the hardstop ask"
+        );
+        assert!(
+            denied_by_rule,
+            "the deny rule must deny a hardstop-class command"
+        );
     }
 
     #[tokio::test]

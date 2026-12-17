@@ -465,6 +465,29 @@ pub fn anonymize_file(path: &Path) -> Result<Anonymized, String> {
     })
 }
 
+/// Write `bytes` to `path` owner-only: `0600` on unix (whether or not
+/// the file already exists with wider permissions), default elsewhere.
+fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // mode() only applies to a fresh file: an existing wider file
+        // keeps its mode, so pin it explicitly
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 /// Execute `ka anonymize`.
 pub fn run(opts: AnonymizeOpts) -> Result<ExitCode, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cwd: {e}"))?;
@@ -474,7 +497,10 @@ pub fn run(opts: AnonymizeOpts) -> Result<ExitCode, String> {
     if let Some(map_path) = &opts.map {
         let text =
             serde_json::to_string_pretty(&result.map).map_err(|e| format!("serialize map: {e}"))?;
-        std::fs::write(map_path, format!("{text}\n"))
+        // the reversal map holds every redacted secret in clear text;
+        // it is owner-only regardless of umask (the anonymized output
+        // itself is redacted and stays at default permissions)
+        write_owner_only(map_path, format!("{text}\n").as_bytes())
             .map_err(|e| format!("{}: {e}", map_path.display()))?;
     }
     match &opts.out {
@@ -500,6 +526,36 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    /// The reversal map holds every redacted secret in clear text; it
+    /// must be owner-only (0600) whether freshly created or pre-existing
+    /// with wider permissions.
+    #[cfg(unix)]
+    #[test]
+    fn map_write_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("ka-anon-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // a pre-existing world-readable file must end up owner-only too
+        // (mode pinned explicitly: the test must not depend on umask)
+        let path = dir.join("map.json");
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_owner_only(&path, b"{\"tokens\":{}}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "pre-existing map file must be owner-only (0600)"
+        );
+        // and a fresh one is created owner-only whatever the umask
+        let fresh = dir.join("fresh.json");
+        write_owner_only(&fresh, b"{}").unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "fresh map file must be owner-only (0600)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn anonymize_strings_is_deterministic_and_reversible() {

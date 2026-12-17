@@ -15,10 +15,11 @@ use std::pin::Pin;
 use serde_json::{Value, json};
 
 use super::{Clearance, Hand, HandContext, HandDef, ToolOutput};
+use crate::spawn::{config_child_command, run_to_completion, sh_quote};
 
 /// Instructive error when no ast-grep binary is available.
-pub const MISSING_BINARY: &str =
-    "ast-grep (`sg`) not found on PATH; install via `cargo install ast-grep` or use grep/edit";
+pub const MISSING_BINARY: &str = "ast-grep not found on PATH (set `[tools.ast] binary` to name \
+    another install); install via `cargo install ast-grep` or use grep/edit";
 
 /// Output cap before spilling the full text (bytes).
 const OUTPUT_CAP: usize = 32 * 1024;
@@ -26,19 +27,14 @@ const OUTPUT_CAP: usize = 32 * 1024;
 const TIMEOUT_MS: u64 = 60_000;
 
 /// Resolve the ast-grep binary: explicit config first, then `ast-grep`
-/// then `sg` on PATH.
+/// on PATH. Bare `sg` is never resolved from PATH: on Debian-family
+/// hosts that name is shadow-utils' setuid `newgrp`, not ast-grep.
 pub fn resolve_binary(configured: Option<&str>) -> Result<PathBuf, String> {
     if let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) {
         return which(raw)
             .ok_or_else(|| format!("ast-grep binary {raw:?} not found; {MISSING_BINARY}"));
     }
-    if let Some(path) = which("ast-grep") {
-        return Ok(path);
-    }
-    if let Some(path) = which("sg") {
-        return Ok(path);
-    }
-    Err(MISSING_BINARY.to_string())
+    which("ast-grep").ok_or_else(|| MISSING_BINARY.to_string())
 }
 
 /// PATH lookup (no new crates): uses the name verbatim when it carries a
@@ -85,29 +81,31 @@ fn cap_output(ctx: &HandContext, text: String) -> (String, Option<String>) {
     (out, pointer)
 }
 
-/// Run `sg` with the given arguments (never through a shell). Returns
+/// Run the ast-grep binary with the given arguments. The argv is
+/// single-quoted into the config-named-child launcher
+/// ([`config_child_command`]): the session's `[sandbox]` policy wraps it
+/// (fail-closed — a policy this host cannot enforce refuses the call)
+/// and it runs on the core environment, never on ka's own environment,
+/// so the parent's API keys stay out of a tool subprocess. A timeout
+/// sweeps the whole process group ([`run_to_completion`]). The binary
+/// path is interpolated as text, so it must be valid UTF-8. Returns
 /// stdout on success, or an error carrying stderr.
-async fn run_sg(binary: &Path, cwd: &Path, args: &[String]) -> Result<String, String> {
-    use tokio::process::Command;
-    let mut cmd = Command::new(binary);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let output = match tokio::time::timeout(
+async fn run_sg(
+    binary: &Path,
+    cwd: &Path,
+    args: &[String],
+    ctx: &HandContext,
+) -> Result<String, String> {
+    let mut quoted = vec![sh_quote(&binary.to_string_lossy())];
+    quoted.extend(args.iter().map(|a| sh_quote(a)));
+    let cmd = config_child_command(&quoted.join(" "), cwd, &ctx.child_launch())
+        .map_err(|e| format!("ast-grep: {e}"))?;
+    let output = run_to_completion(
+        cmd,
         std::time::Duration::from_millis(TIMEOUT_MS),
-        cmd.output(),
+        "ast-grep",
     )
-    .await
-    {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(format!("ast-grep spawn failed: {e}")),
-        Err(_) => {
-            return Err(format!("ast-grep timed out after {TIMEOUT_MS}ms"));
-        }
-    };
+    .await?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     if output.status.success() {
@@ -214,7 +212,7 @@ impl Hand for AstGrepHand {
                 "--json".to_string(),
                 root.to_string_lossy().into_owned(),
             ];
-            let stdout = match run_sg(&binary, &ctx.cwd, &argv).await {
+            let stdout = match run_sg(&binary, &ctx.cwd, &argv, ctx).await {
                 Ok(s) => s,
                 Err(e) => return ToolOutput::err(e),
             };
@@ -405,7 +403,7 @@ impl Hand for AstEditHand {
                 "--json".to_string(),
                 root.to_string_lossy().into_owned(),
             ];
-            let discovered = match run_sg(&binary, &ctx.cwd, &discover_args).await {
+            let discovered = match run_sg(&binary, &ctx.cwd, &discover_args, ctx).await {
                 Ok(s) => s,
                 Err(e) => return ToolOutput::err(e),
             };
@@ -471,7 +469,7 @@ impl Hand for AstEditHand {
                 "--update-all".to_string(),
             ];
             apply_args.extend(counts.keys().map(|p| p.to_string_lossy().into_owned()));
-            if let Err(e) = run_sg(&binary, &ctx.cwd, &apply_args).await {
+            if let Err(e) = run_sg(&binary, &ctx.cwd, &apply_args, ctx).await {
                 return ToolOutput::err(e);
             }
             for file in counts.keys() {
