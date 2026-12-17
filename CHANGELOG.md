@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.1 — 2026-12-17
+
+### Fixed
+- The `v0.15.0` tag's CI went red before the release finished, so no 0.15.0 artifact was published. The cross-platform job had just started running the workspace unit tests on Windows and macOS; Windows surfaced 77 failures, all fixed below. Two tests used unix-only APIs without a platform gate, the sandboxed MCP launch test trusted bwrap's presence instead of probing a launch, and a fresh CI `HOME` exposed a real sandbox bug: the default writable entries (`~/.local/state`, `~/.cache`, or their `XDG_*` homes) were offered even when absent, and bwrap refuses a missing bind source (`Can't find source path`) — every sandboxed command failed on such a host. Defaults that do not exist are now dropped, never fatal.
+- **Windows, canonical paths**: `ka_engine::canonicalize` drops the `\\?\` verbatim prefix everywhere ka keeps a canonical path — it lost its backslashes as a shell word (hooks), rejected `/` and `.` with "os error 123" (snapshot store, LSP edits) and never equalled the plain spelling (trust entries). A Windows drive path reads `file:///C:/…` as an LSP URI (it was percent-encoded, and every workspace edit was refused), the snapshot store directory name escapes `\` and `:`, `~` and user-path rules resolve against `USERPROFILE` when `HOME` is unset, and short (`RUNNER~1`) and long spellings of one directory read as the same path for trust entries and the persistent shell's cwd.
+- **Checkpoints restore the exact snapshotted bytes** whatever the user's `core.autocrlf` converts on checkout.
+- **Persistent shell** reads its cwd through `pwd -W` (MSYS native spelling) with a POSIX fallback, and its environment diff is case-insensitive on Windows (it tried to `unset` `SystemRoot`). Worktree status and list report native path spellings instead of git's forward slashes.
+- **Tests** are portable across the matrix: Unix-only semantics (process-group kills, `/proc`, permission bits, symlinks) are gated, temp paths are shell-quoted in commands, paths compare separator- and spelling-agnostically, and timing guards tolerate Windows' slower loopback refusal and warm-cache scans.
+
 ## 0.15.0 — 2026-12-17
 
 ### Features — WP-12 parity
