@@ -454,7 +454,8 @@ fn seatbelt_profile_rule_order_and_hardening() {
     let Some(deny_pos) = profile.find("(deny network*)") else {
         panic!("missing (deny network*) in profile: {profile}");
     };
-    let Some(allow_pos) = profile.find("(allow network-outbound (remote ip \"127.0.0.1\"))") else {
+    let Some(allow_pos) = profile.find("(allow network-outbound (remote ip \"localhost:*\"))")
+    else {
         panic!("missing loopback allow in profile: {profile}");
     };
     assert!(
@@ -470,7 +471,7 @@ fn seatbelt_profile_rule_order_and_hardening() {
     let Some(deny_pos) = scoped.find("(deny network*)") else {
         panic!("missing (deny network*) in port-scoped profile: {scoped}");
     };
-    let Some(allow_pos) = scoped.find("(allow network-outbound (remote ip \"127.0.0.1:45678\"))")
+    let Some(allow_pos) = scoped.find("(allow network-outbound (remote ip \"localhost:45678\"))")
     else {
         panic!("missing port-scoped loopback allow in profile: {scoped}");
     };

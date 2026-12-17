@@ -2179,12 +2179,15 @@ pub fn seatbelt_profile_with_cwd(
         // AFTER so the child can reach the loopback proxy while all
         // other network traffic stays denied.
         profile.push_str("(deny network*)\n");
+        // SBPL names the loopback `localhost` in a network address: a
+        // literal `127.0.0.1` is a profile error ("host must be * or
+        // localhost") and every launch under it fails
         if let Some(port) = proxy_port {
             profile.push_str(&format!(
-                "(allow network-outbound (remote ip \"127.0.0.1:{port}\"))\n"
+                "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
             ));
         } else {
-            profile.push_str("(allow network-outbound (remote ip \"127.0.0.1\"))\n");
+            profile.push_str("(allow network-outbound (remote ip \"localhost:*\"))\n");
         }
     } else {
         profile.push_str("(deny network*)\n");
@@ -2826,7 +2829,7 @@ mod tests {
             protect_git_internals: true,
         };
         let profile = seatbelt_profile(&restricted);
-        let loopback = profile.find("(allow network-outbound (remote ip \"127.0.0.1\"))");
+        let loopback = profile.find("(allow network-outbound (remote ip \"localhost:*\"))");
         let deny = profile.find("(deny network*)");
         assert!(
             loopback.is_some(),
@@ -2850,7 +2853,7 @@ mod tests {
         };
         let profile = seatbelt_profile(&deny_only);
         assert!(
-            profile.contains("(allow network-outbound (remote ip \"127.0.0.1\"))")
+            profile.contains("(allow network-outbound (remote ip \"localhost:*\"))")
                 && profile.contains("(deny network*)"),
             "deny-only restriction keeps the proxy reachable: {profile}"
         );
