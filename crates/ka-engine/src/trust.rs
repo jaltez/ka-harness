@@ -329,7 +329,11 @@ pub fn project_trusted_at(file: &Path, cwd: &Path) -> bool {
 
 fn trust_status_in(root: &Path, entries: &[Entry]) -> TrustStatus {
     let canonical = crate::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let Some(entry) = entries.iter().find(|e| e.path == canonical) else {
+    // a stored spelling may differ from today's canonical one (a Windows
+    // short name, a symlinked home): the same directory still matches
+    let Some(entry) = entries.iter().find(|e| {
+        e.path == canonical || crate::canonicalize(&e.path).is_ok_and(|c| c == canonical)
+    }) else {
         return TrustStatus::Untrusted;
     };
     let Some(stored) = entry.config_hash.as_deref() else {
@@ -400,14 +404,17 @@ fn approve_into(entries: &mut Vec<Entry>, root: &Path) {
         config_hash: pin.as_ref().map(|pin| pin.hash.clone()),
         files: pin.map(|pin| pin.files).unwrap_or_default(),
     };
+    // the root under any stored spelling (see `trust_status_in`)
+    let is_root =
+        |path: &Path| path == canonical || crate::canonicalize(path).is_ok_and(|c| c == canonical);
     entries.retain(|entry| {
         // keep the root itself, everything outside it, and nested repos
-        entry.path == canonical
+        is_root(&entry.path)
             || !entry.path.starts_with(&canonical)
             || entry.path.join(".git").exists()
     });
     // a re-approval (after drift) rewrites the existing entry in place
-    match entries.iter().position(|entry| entry.path == canonical) {
+    match entries.iter().position(|entry| is_root(&entry.path)) {
         Some(i) => entries[i] = fresh,
         None => entries.push(fresh),
     }

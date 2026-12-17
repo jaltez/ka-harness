@@ -697,9 +697,15 @@ mod tests {
             "{}",
             entered.content
         );
+        // canonical on both sides: a temp dir may be spelled short (8.3)
+        // by one side and long by git
         assert_eq!(
-            tables.worktree.lock().effective_cwd(),
-            Some(wt.clone()),
+            tables
+                .worktree
+                .lock()
+                .effective_cwd()
+                .and_then(|p| crate::canonicalize(&p).ok()),
+            crate::canonicalize(&wt).ok(),
             "shared state points at the worktree"
         );
         let marker = tables.worktree.lock().take_marker().unwrap();

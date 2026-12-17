@@ -113,12 +113,16 @@ fn baseline_env_keys(ctx: &HandContext) -> BTreeSet<String> {
     keys
 }
 
-fn is_within_workspace(ctx: &HandContext, path: &Path) -> bool {
-    let resolved = super::protected::canonicalize_deepest(path);
-    ctx.workspace_roots().iter().any(|root| {
-        let canon = super::protected::canonicalize_deepest(root);
-        resolved.starts_with(canon)
-    })
+/// Whether an existing directory is the session cwd or below it, with
+/// Windows' short (`RUNNER~1`) and long spellings of one directory read
+/// as equal: the shell may report either.
+fn persisted_cwd_in_workspace(ctx: &HandContext, path: &Path) -> bool {
+    let Some(resolved) = crate::canonicalize(path).ok().filter(|_| path.is_dir()) else {
+        return false;
+    };
+    ctx.workspace_roots()
+        .iter()
+        .any(|root| crate::canonicalize(root).is_ok_and(|canon| resolved.starts_with(canon)))
 }
 
 fn marker_path(base: &Path, suffix: &str) -> PathBuf {
@@ -167,8 +171,8 @@ fn capture_shell_state(ctx: &HandContext, pwd_marker: &Path, env_marker: &Path) 
     let mut state = state_slot.lock();
     if let Some(pwd) = pwd {
         let resolved = super::protected::canonicalize_deepest(&pwd);
-        if resolved.is_dir() && is_within_workspace(ctx, &resolved) {
-            state.cwd = Some(resolved);
+        if resolved.is_dir() && persisted_cwd_in_workspace(ctx, &resolved) {
+            state.cwd = Some(crate::canonicalize(&resolved).unwrap_or(resolved));
         }
     }
     if let Some(env) = env {
@@ -328,7 +332,7 @@ impl BashHand {
                     .lock()
                     .cwd
                     .clone()
-                    .filter(|p| p.is_dir() && is_within_workspace(ctx, p))
+                    .filter(|p| p.is_dir() && persisted_cwd_in_workspace(ctx, p))
             } else {
                 None
             };

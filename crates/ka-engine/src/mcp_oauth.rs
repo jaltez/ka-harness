@@ -1698,14 +1698,15 @@ mod tests {
         fn is_core(name: &str) -> bool {
             crate::config::CORE_ENV_VARS.contains(&name)
         }
-        // MSYS `sh` re-exports the system variables a Windows process
-        // needs to start anything
+        // MSYS `sh` adds its own variables (`MSYSTEM`, …) and re-exports
+        // the system ones a Windows process needs to start anything
         const WINDOWS_SYSTEM: [&str; 2] = ["SYSTEMROOT", "WINDIR"];
         for name in &names {
+            let msys_added = cfg!(windows)
+                && (WINDOWS_SYSTEM.contains(name)
+                    || !parent.iter().any(|p| p.eq_ignore_ascii_case(name)));
             assert!(
-                is_core(name)
-                    || SHELL_OWNED.contains(name)
-                    || cfg!(windows) && WINDOWS_SYSTEM.contains(name),
+                is_core(name) || SHELL_OWNED.contains(name) || msys_added,
                 "the helper saw {name:?}: {names:?}"
             );
         }
