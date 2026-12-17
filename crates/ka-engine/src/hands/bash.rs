@@ -486,7 +486,17 @@ impl BashHand {
             if let Some(ports) = ka_sandbox::control_ports_env() {
                 cmd.env("KA_CONTROL_PORTS", ports);
             }
-            let mut child = match child_spawn(&mut cmd) {
+            // the launcher's own stderr (bwrap, `sandbox-exec`, a missing
+            // backend) lands in the spill with the command's output: a
+            // refused launch explains itself instead of leaving
+            // "(no exit status)" alone
+            let launcher_stderr = std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(&spill_path)
+                .map(std::process::Stdio::from)
+                .unwrap_or_else(|_| std::process::Stdio::null());
+            let mut child = match child_spawn(&mut cmd, launcher_stderr) {
                 Ok(c) => c,
                 Err(e) => return (ToolOutput::err(format!("bash spawn: {e}")), false),
             };
@@ -781,15 +791,19 @@ pub fn cap_preview(raw: &str) -> String {
     text
 }
 
-/// Finish configuring and spawn the bash child (null stdio: output is
-/// redirected inside the script; own process group for clean kills).
-fn child_spawn(cmd: &mut Command) -> std::io::Result<tokio::process::Child> {
+/// Finish configuring and spawn the bash child (null stdin/stdout: the
+/// output is redirected inside the script; `stderr` is the launcher's own;
+/// own process group for clean kills).
+fn child_spawn(
+    cmd: &mut Command,
+    stderr: std::process::Stdio,
+) -> std::io::Result<tokio::process::Child> {
     use std::process::Stdio;
     // stdin is null: commands must never compete with crossterm for the
     // terminal's input (a child reading stdin would steal keystrokes).
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr);
     #[cfg(unix)]
     cmd.process_group(0);
     cmd.spawn()
