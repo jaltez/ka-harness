@@ -868,18 +868,30 @@ pub struct SandboxConfig {
 
 /// The writable-directory allowlist for `cwd`.
 pub fn allowlist_for(cwd: &Path) -> Vec<PathBuf> {
+    let xdg_or_home = |xdg: &str, fallback: &str| {
+        std::env::var(xdg)
+            .map(PathBuf::from)
+            .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(fallback)))
+            .ok()
+    };
+    allowlist_with(
+        cwd,
+        xdg_or_home("XDG_STATE_HOME", ".local/state"),
+        xdg_or_home("XDG_CACHE_HOME", ".cache"),
+    )
+}
+
+/// [`allowlist_for`] with the state and cache directories given explicitly.
+/// Every enforcement backend binds each entry, so a default that does not
+/// exist on this host (a fresh account, a container, a redirected data
+/// dir) is dropped rather than failing every sandboxed launch: defaults
+/// are never fatal — the rule [`policy_from_config`] already applies.
+fn allowlist_with(cwd: &Path, state: Option<PathBuf>, cache: Option<PathBuf>) -> Vec<PathBuf> {
     let mut allow = vec![cwd.to_path_buf(), PathBuf::from("/tmp")];
-    let state = std::env::var("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".local/state")));
-    let cache = std::env::var("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|_| std::env::var("HOME").map(|h| PathBuf::from(h).join(".cache")));
-    if let Ok(p) = state {
-        allow.push(p);
-    }
-    if let Ok(p) = cache {
-        allow.push(p);
+    for default in [state, cache].into_iter().flatten() {
+        if default.is_dir() {
+            allow.push(default);
+        }
     }
     allow
 }
@@ -2307,6 +2319,25 @@ mod tests {
         let allow = allowlist_for(cwd);
         assert!(allow.contains(&PathBuf::from("/work/proj")));
         assert!(allow.contains(&PathBuf::from("/tmp")));
+    }
+
+    /// bwrap binds every writable entry and refuses a missing source
+    /// (`Can't find source path`): a default state/cache directory that
+    /// is absent on this host must not be offered, or every sandboxed
+    /// launch fails.
+    #[test]
+    fn allowlist_drops_default_dirs_missing_on_this_host() {
+        let cwd = Path::new("/work/proj");
+        let present = std::env::temp_dir();
+        let missing = present.join(format!("ka-no-such-state-{}", std::process::id()));
+        assert!(
+            allowlist_with(cwd, Some(missing.clone()), Some(present.clone()))
+                == vec![PathBuf::from("/work/proj"), PathBuf::from("/tmp"), present]
+        );
+        assert!(
+            allowlist_with(cwd, Some(missing), None)
+                == vec![PathBuf::from("/work/proj"), PathBuf::from("/tmp")]
+        );
     }
 
     #[test]

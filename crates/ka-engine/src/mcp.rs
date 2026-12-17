@@ -4640,18 +4640,41 @@ for line in sys.stdin:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Whether the fs sandbox can actually launch here: a present bwrap
+    /// may still be refused (no unprivileged user namespaces — hosted CI
+    /// runners), a host property no sandbox launch test may assume.
+    async fn fs_sandbox_launches(cwd: &std::path::Path) -> bool {
+        let policy = ka_sandbox::Policy::fs(ka_sandbox::allowlist_for(cwd));
+        let Ok(argv) = ka_sandbox::wrap_command(&policy, "true", cwd) else {
+            return false;
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            tokio::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .output(),
+        )
+        .await
+        .is_ok_and(|out| out.is_ok_and(|o| o.status.success()))
+    }
+
     /// Under the session's `fs` policy the server runs through the
-    /// sandbox launcher: on a bwrap host the handshake completes inside
-    /// the sandbox, on the core environment, in the session cwd. bwrap
-    /// clears the child environment, so a configured `env` entry cannot
-    /// reach the server there — the launch is refused by name rather
-    /// than starting a server without a variable its config promised.
+    /// sandbox launcher: on a host where bwrap actually launches the
+    /// handshake completes inside the sandbox, on the core environment,
+    /// in the session cwd. bwrap clears the child environment, so a
+    /// configured `env` entry cannot reach the server there — the launch
+    /// is refused by name rather than starting a server without a
+    /// variable its config promised.
     #[tokio::test]
     async fn sandboxed_server_launches_through_the_session_policy() {
         if !python3_available() || ka_sandbox::detect_tool() != Some(ka_sandbox::Tool::Bubblewrap) {
             return;
         }
         let dir = scratch_dir("sandbox");
+        if !fs_sandbox_launches(&dir).await {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
         let ctx = SpawnContext {
             cwd: Some(dir.clone()),
             sandbox: Some(ka_sandbox::Policy::fs(ka_sandbox::allowlist_for(&dir))),

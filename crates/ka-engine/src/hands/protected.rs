@@ -841,6 +841,7 @@ mod tests {
         assert_eq!(reason(cwd, ".git/HEAD"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlinks_resolve_even_when_the_target_is_missing() {
         let base = std::env::temp_dir().join(format!("ka-canon-{}", std::process::id()));

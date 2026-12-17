@@ -1354,6 +1354,8 @@ mod tests {
         assert!(parse_callback("/callback?error=access_denied").is_err());
     }
 
+    /// The 0600/0700 assertions read unix permission bits.
+    #[cfg(unix)]
     #[test]
     fn token_cache_roundtrip_is_0600_and_key_stable() {
         let _g = test_support::tokens_guard();
