@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.0 — 2026-12-17
 
 ### Features — WP-12 parity
 - **Multi-root workspaces**: repeatable `--add-dir <path>` and `[workspace] extra_dirs` are authorized roots respected by `read`/`edit`/`write`/`glob`/`grep`/`code_map`, taint checks, and the `ka-sandbox` write allowlist; omitted path searches scan cwd plus extra roots.
