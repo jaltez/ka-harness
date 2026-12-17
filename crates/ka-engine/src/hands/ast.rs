@@ -544,7 +544,7 @@ mod tests {
                  if [ \"$apply\" = 1 ]; then\n\
                    seen=0\n\
                    for a in \"$@\"; do\n\
-                     if [ \"$seen\" = 1 ]; then sed -i 's/foo()/bar()/g' \"$a\"; fi\n\
+                     if [ \"$seen\" = 1 ]; then sed 's/foo()/bar()/g' \"$a\" > \"$a.ka-sed\" && mv \"$a.ka-sed\" \"$a\"; fi\n\
                      [ \"$a\" = \"--update-all\" ] && seen=1\n\
                    done\n\
                    exit 0\n\

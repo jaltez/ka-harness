@@ -4419,11 +4419,20 @@ impl Voice {
         }
         // 2. Path-scoped `.ka/rules/*.md` activated mid-turn by a
         // touched path.
+        // the touched paths are resolved; the session cwd may still be
+        // spelled through a symlink (macOS' `/var` → `/private/var`)
+        let cwd_canon =
+            crate::canonicalize(&self.hand_ctx.cwd).unwrap_or_else(|_| self.hand_ctx.cwd.clone());
         let rel_touched: Vec<String> = touched
             .iter()
-            .map(|p| match p.strip_prefix(&self.hand_ctx.cwd) {
-                Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
-                Err(_) => p.to_string_lossy().replace('\\', "/"),
+            .map(|p| {
+                match p
+                    .strip_prefix(&self.hand_ctx.cwd)
+                    .or_else(|_| p.strip_prefix(&cwd_canon))
+                {
+                    Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+                    Err(_) => p.to_string_lossy().replace('\\', "/"),
+                }
             })
             .collect();
         for rule in crate::conventions::discover_rules(&self.hand_ctx.cwd) {

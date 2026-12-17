@@ -196,13 +196,19 @@ pub fn discover_subtree_agents_with(
     let Some(parent) = target.parent() else {
         return Vec::new();
     };
+    // one spelling on both sides: `target` arrives resolved, while `cwd`
+    // (and so `root`) may still be spelled through a symlink — macOS'
+    // `/var` → `/private/var`, a symlinked home
+    let (Ok(parent), Ok(root)) = (crate::canonicalize(parent), crate::canonicalize(&root)) else {
+        return Vec::new();
+    };
     if parent == root || !parent.starts_with(&root) {
         return Vec::new();
     }
     let mut names: Vec<&str> = INSTRUCTION_FILES.to_vec();
     names.extend(fallbacks.iter().map(String::as_str));
     let mut found = Vec::new();
-    for dir in instruction_dirs(&root, parent).into_iter().skip(1) {
+    for dir in instruction_dirs(&root, &parent).into_iter().skip(1) {
         for name in &names {
             let candidate = dir.join(name);
             if let Some(content) = read_non_empty(&candidate) {
@@ -1431,17 +1437,20 @@ mod wp04b_conventions_tests {
         crate::trust::test_support::with_trust_file(|_| {
             crate::trust::approve(&root);
             let found = discover_subtree_agents(&root, &root.join("a/b/c/target.rs"));
-            let paths: Vec<&Path> = found.iter().map(|f| f.path.as_path()).collect();
+            // discovered paths are canonical: a symlinked temp dir spells
+            // the root another way
+            let canon = |p: &Path| crate::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let paths: Vec<PathBuf> = found.iter().map(|f| canon(&f.path)).collect();
             assert!(
-                paths.contains(&root.join("a/AGENTS.md").as_path()),
+                paths.contains(&canon(&root.join("a/AGENTS.md"))),
                 "{found:?}"
             );
             assert!(
-                paths.contains(&root.join("a/b/CLAUDE.md").as_path()),
+                paths.contains(&canon(&root.join("a/b/CLAUDE.md"))),
                 "{found:?}"
             );
             assert!(
-                !paths.contains(&root.join("AGENTS.md").as_path()),
+                !paths.contains(&canon(&root.join("AGENTS.md"))),
                 "root already loads through the system prompt hierarchy"
             );
             // A file directly at the project root has no intermediates.

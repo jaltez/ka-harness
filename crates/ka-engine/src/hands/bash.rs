@@ -1146,7 +1146,9 @@ mod tests {
         // /tmp and the spill root ride the allowlist: the hand redirects
         // bash output (and the exit marker) into the spill file
         ctx.sandbox = ka_sandbox::Policy::Fs {
+            // the platform temp dir too: macOS' is `/var/folders/…`, not `/tmp`
             allow_write: vec![
+                std::env::temp_dir(),
                 std::path::PathBuf::from("/tmp"),
                 crate::hands::spills_root(),
             ],

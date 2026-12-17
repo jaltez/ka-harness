@@ -4575,8 +4575,9 @@ for line in sys.stdin:
             &SpawnContext::default(),
         )
         .await;
-        // MSYS `sh` exports its own bookkeeping to the server it execs
-        const SHELL_OWNED: [&str; 4] = ["PWD", "SHLVL", "_", "OLDPWD"];
+        // MSYS `sh` exports its own bookkeeping to the server it execs,
+        // and macOS' CoreFoundation adds one to every process it starts
+        const SHELL_OWNED: [&str; 5] = ["PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING"];
         let mut names: Vec<String> = reported_names(&report)
             .into_iter()
             .filter(|name| !SHELL_OWNED.contains(&name.as_str()))

@@ -710,7 +710,10 @@ fn bind_bridge_listener() -> Result<(PathBuf, PathBuf, std::os::unix::net::UnixL
         builder.mode(0o700);
         match builder.create(&candidate) {
             Ok(()) => {
-                dir = Some(candidate);
+                // the mount point must carry no symlink on its way: bwrap
+                // `mkdir -p`s it inside the sandbox without following links
+                // (a symlinked TMPDIR, macOS' `/var` → `/private/var`)
+                dir = Some(std::fs::canonicalize(&candidate).unwrap_or(candidate));
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

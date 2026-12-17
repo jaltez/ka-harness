@@ -953,8 +953,8 @@ mod tests {
         }
     }
 
-    /// Unix-only: bare `/proc` and its `self` link are a Linux surface
-    #[cfg(unix)]
+    /// Linux-only: bare `/proc` and its `self` link do not exist elsewhere
+    #[cfg(target_os = "linux")]
     #[test]
     fn read_reason_covers_credential_parent_directories_and_bare_proc() {
         let cwd = Path::new("/w/proj");

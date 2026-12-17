@@ -1336,7 +1336,7 @@ for line in sys.stdin:
             assert!(why.contains(expected), "{call}: {why}");
         }
         // `/proc` is a Linux surface
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         assert!(
             risk(json!({"title": "Read file", "locations": [{"path": "/proc/self/environ"}]}))
                 .is_some_and(|why| why.contains("/proc")),
@@ -1700,7 +1700,8 @@ for line in sys.stdin:
         let hand = ExternalAcpHand::new(vec![agent], FeatureToggles::slot(Vec::new()));
         let mut ctx = test_ctx(std::env::temp_dir());
         ctx.sandbox = ka_sandbox::Policy::Fs {
-            allow_write: vec!["/tmp".into()],
+            // the platform temp dir too: macOS' is `/var/folders/…`, not `/tmp`
+            allow_write: vec!["/tmp".into(), std::env::temp_dir()],
             allow_net: false,
             pass_env: Vec::new(),
             net: ka_sandbox::NetDomains {
