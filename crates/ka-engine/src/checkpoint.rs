@@ -16,22 +16,23 @@ use std::process::Command;
 /// commit id. Fails when `cwd` is not inside a git work tree.
 pub fn snapshot(cwd: &Path) -> Result<String, String> {
     git(cwd, &["rev-parse", "--is-inside-work-tree"], &[])
+        .ok()
         .filter(|out| out.trim() == "true")
         .ok_or_else(|| "not a git work tree — checkpoints need git".to_string())?;
 
     let index = temp_index_path();
     let env = [("GIT_INDEX_FILE", index.display().to_string())];
-    let has_head = git(cwd, &["rev-parse", "--verify", "HEAD"], &env).is_some();
+    let has_head = git(cwd, &["rev-parse", "--verify", "HEAD"], &env).is_ok();
 
     let outcome = (|| {
         if has_head {
             git(cwd, &["read-tree", "HEAD"], &env)
-                .ok_or_else(|| "read-tree HEAD failed".to_string())?;
+                .map_err(|e| format!("read-tree HEAD failed: {e}"))?;
         }
         // stage the working tree into the temporary index only
-        git(cwd, &["add", "-A", "--"], &env).ok_or_else(|| "git add failed".to_string())?;
+        git(cwd, &["add", "-A", "--"], &env).map_err(|e| format!("git add failed: {e}"))?;
         let tree = git(cwd, &["write-tree"], &env)
-            .ok_or_else(|| "write-tree failed".to_string())?
+            .map_err(|e| format!("write-tree failed: {e}"))?
             .trim()
             .to_string();
 
@@ -63,13 +64,12 @@ pub fn restore(cwd: &Path, commit: &str) -> Result<(), String> {
         &["cat-file", "-e", &format!("{commit}^{{commit}}")],
         &[],
     )
-    .is_none()
+    .is_err()
     {
         return Err(format!("checkpoint {commit} is gone (pruned by git gc?)"));
     }
-    if git(cwd, &["checkout", commit, "--", "."], &[]).is_none() {
-        return Err(format!("git checkout {commit} -- . failed"));
-    }
+    git(cwd, &["checkout", commit, "--", "."], &[])
+        .map_err(|e| format!("git checkout {commit} -- . failed: {e}"))?;
     Ok(())
 }
 
@@ -90,7 +90,11 @@ fn temp_index_path() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("ka-checkpoint-{}-{nanos}", std::process::id()))
 }
 
-fn git(cwd: &Path, args: &[&str], env: &[(&str, String)]) -> Option<String> {
+/// Run one git command; `Err` carries git's own last stderr line (the
+/// reason a snapshot failed on a host is git's to tell: a locked index,
+/// an unreadable object store).
+fn git(cwd: &Path, args: &[&str], env: &[(&str, String)]) -> Result<String, String> {
+    let failed = |what: String| Err(format!("{what} ({})", args.join(" ")));
     let mut cmd = Command::new("git");
     // byte fidelity: a checkpoint restores exactly what was snapshotted,
     // whatever a user's `core.autocrlf` would convert on checkout
@@ -100,11 +104,25 @@ fn git(cwd: &Path, args: &[&str], env: &[(&str, String)]) -> Option<String> {
     for (key, value) in env {
         cmd.env(key, value);
     }
-    let out = cmd.output().ok()?;
+    let out = match cmd.output() {
+        Ok(out) => out,
+        Err(e) => return failed(format!("cannot run git: {e}")),
+    };
     if !out.status.success() {
-        return None;
+        let reason = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let reason = if reason.is_empty() {
+            format!("exit {}", out.status.code().unwrap_or(1))
+        } else {
+            reason
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .to_string()
+        };
+        return failed(reason);
     }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// `git commit-tree` with identity fallbacks so headless environments
