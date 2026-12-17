@@ -254,7 +254,10 @@ pub fn trusted_in(cwd: &Path, dirs: &[PathBuf]) -> bool {
         return false;
     }
     let canonical = crate::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    dirs.contains(&canonical)
+    // a stored spelling may differ from today's canonical one (a Windows
+    // short name, a symlinked home): the same directory still matches
+    dirs.iter()
+        .any(|dir| *dir == canonical || crate::canonicalize(dir).is_ok_and(|c| c == canonical))
 }
 
 /// Whether the project-scope content of `cwd` may load: approved, and
