@@ -1084,16 +1084,25 @@ mod tests {
             .to_string()
     }
 
+    thread_local! {
+        /// The last child the probe below could not run: what the hand
+        /// reported (the backend's refusal, a sandbox denial).
+        static CHILD_ERROR: std::cell::RefCell<String> =
+            const { std::cell::RefCell::new(String::new()) };
+    }
+
     /// printenv's value for `var` inside the child, None when the
     /// child lacks it (printenv exits 1; the hand's echoed command
-    /// line is skipped). CARGO_PKG_NAME is the inheritance probe: the
-    /// test process always has it and a stripped shell never
+    /// line is skipped) or when the child could not run at all (then
+    /// [`CHILD_ERROR`] says why). CARGO_PKG_NAME is the inheritance
+    /// probe: the test process always has it and a stripped shell never
     /// fabricates it (unlike PATH, which bash rebuilds when absent).
     async fn child_env(ctx: &HandContext, var: &str) -> Option<String> {
         let out = BashHand::default()
             .execute(&json!({"command": format!("printenv {var}")}), ctx)
             .await;
         if out.is_error {
+            CHILD_ERROR.with(|slot| *slot.borrow_mut() = out.content);
             return None;
         }
         out.content
@@ -1166,7 +1175,12 @@ mod tests {
             .set
             .insert("HTTPS_PROXY".into(), "http://10.9.9.9:1".into());
         let proxy = child_env(&ctx, "HTTPS_PROXY").await;
-        let proxy = proxy.expect("domain-restricted policy injects HTTPS_PROXY");
+        let proxy = proxy.unwrap_or_else(|| {
+            panic!(
+                "domain-restricted policy injects HTTPS_PROXY — the sandboxed child reported: {}",
+                CHILD_ERROR.with(|slot| slot.borrow().clone())
+            )
+        });
         assert!(
             proxy.starts_with("http://127.0.0.1:"),
             "policy proxy wins over [shell] env_set: {proxy}"
