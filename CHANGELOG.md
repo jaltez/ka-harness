@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.15.2 — 2026-12-18
 
 ### Fixed
 - **`cargo install ka-harness` compiles**: the `/changelog` pager embedded the workspace `CHANGELOG.md` from outside `ka-term`, and a crate package carries no such file. A build script stages it now; a crate-package build shows a pointer to the repository's changelog instead.
