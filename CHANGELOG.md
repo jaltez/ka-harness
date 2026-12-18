@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- **Dependencies**: `Cargo.lock` no longer pins the yanked `serde 1.0.229` (now 1.0.230).
+
 ## 0.15.2 — 2026-12-18
 
 ### Fixed
