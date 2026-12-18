@@ -16299,12 +16299,12 @@ pub fn copy_blocks(transcript: &Transcript, limit: usize) -> Vec<(&'static str, 
     blocks
 }
 
-/// The /changelog body: the vendored CHANGELOG.md, markdown-tinted
-/// (version heads accent, top head bold). Ships in the binary — the
-/// modal needs no file access.
+/// The /changelog body: the workspace CHANGELOG.md the build script
+/// staged (a crate package carries a pointer to the repository's
+/// changelog instead), markdown-tinted (version heads accent, top head
+/// bold). Ships in the binary — the modal needs no file access.
 pub fn changelog_rows() -> Vec<String> {
-    const CHANGELOG: &str =
-        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../CHANGELOG.md"));
+    const CHANGELOG: &str = include_str!(concat!(env!("OUT_DIR"), "/CHANGELOG.md"));
     CHANGELOG.lines().map(str::to_string).collect()
 }
 
