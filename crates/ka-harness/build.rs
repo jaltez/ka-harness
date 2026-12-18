@@ -15,9 +15,18 @@ fn main() {
     if let Ok(pubkey) = std::env::var("KA_PUBKEY") {
         println!("cargo:rustc-env=KA_PUBKEY={pubkey}");
     }
+    // the stamp's inputs, so the next build carries each one: the package
+    // version, the signing key, and the commit the branch points at (a
+    // commit rewrites `.git/refs/…`, not `.git/HEAD`)
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+    println!("cargo:rerun-if-env-changed=KA_PUBKEY");
     println!(
         "cargo:rerun-if-changed={}",
         root.join(".git/HEAD").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join(".git/refs").display()
     );
     // Release builds set `panic = "abort"` (no stack unwinding), so the
     // `.eh_frame` unwind tables (~1 MiB) and their binary-search

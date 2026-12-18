@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixed
+- **`ka --version` names the commit it was built from**: the build script now follows `.git/refs`, so a new commit on the same branch reaches the next build — it watched `.git/HEAD` alone, which a commit does not touch. The package version and `KA_PUBKEY` are declared inputs of the stamp too.
 - **Dependencies**: `Cargo.lock` no longer pins the yanked `serde 1.0.229` (now 1.0.230).
 
 ## 0.15.2 — 2026-12-18
