@@ -1,5 +1,6 @@
 //! Rich file readers behind the `read` hand: plain-text extraction
-//! from PDF documents and ZIP-family containers plus tar (optionally
+//! from PDF documents, Office Open XML documents and spreadsheets,
+//! SQLite databases, ZIP-family containers plus tar (optionally
 //! gzip-wrapped) archives — detected by magic bytes, not extensions.
 //!
 //! Scope of v1 (deliberate, documented for the model):
@@ -24,14 +25,31 @@
 //!   cells with text/error outputs; base64 image/SVG outputs are replaced
 //!   by `[image output omitted, N bytes]`.
 //! - **CSV/TSV**: clean aligned table preview (header row + row count).
-//! - **DOCX/PPTX/XLSX/EPUB/SQLite** are OUT of scope: they are containers
-//!   this module can only list as raw members (a `.docx` read lists its
-//!   XML parts) — no semantic extraction.
+//! - **XLSX** (a ZIP with `xl/workbook.xml`): every sheet in workbook
+//!   order as a markdown table — the first non-empty row is the header
+//!   (column letters for a single-row sheet), shared and inline strings,
+//!   numbers, booleans, errors and cached formula results
+//!   (`=<formula>` when a formula has no cached value); sparse cells land
+//!   in their own column and each sheet is capped at 500 rows × 50
+//!   columns with an explicit truncation notice.
+//! - **DOCX** (a ZIP with `word/document.xml`): headings (`#`…`######`,
+//!   through style ids, `styles.xml` style names or outline levels), list
+//!   items (`- `, indented by level), tabs, line breaks and footnote
+//!   markers, tables as markdown tables, footnotes/endnotes at the end.
+//! - **SQLite** (by the `SQLite format 3` magic): the header,
+//!   `sqlite_schema` DDL, and per user table a row count plus up to 5
+//!   sample rows — read by walking the table b-trees (varints, records,
+//!   overflow chains) straight off the bytes: no SQL is executed, no
+//!   process is spawned. Blobs show as `<blob N bytes>`; a truncated or
+//!   corrupt file is a clear error, never a panic.
+//! - The OOXML parts of one document share a 16 MiB decompression
+//!   budget, so a zip bomb cannot inflate a read.
+//! - **PPTX/EPUB** stay out of scope: they list as raw ZIP members.
 //!
-//! Archives are never minted into the read ledger by the hand (they
-//! are not edit targets); PDFs are regular files and are.
+//! Archives and databases are never minted into the read ledger by the
+//! hand (they are not edit targets); PDFs are regular files and are.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::io::Seek as _;
 
@@ -46,6 +64,8 @@ pub enum Kind {
     Gzip,
     /// `ustar` magic at offset 257.
     Tar,
+    /// `SQLite format 3\0` database header.
+    Sqlite,
     /// Nothing rich: plain text/image handling applies.
     Other,
 }
@@ -64,6 +84,8 @@ pub fn classify(head: &[u8]) -> Kind {
         Kind::Gzip
     } else if head.len() >= 262 && &head[257..262] == b"ustar" {
         Kind::Tar
+    } else if head.starts_with(b"SQLite format 3\0") {
+        Kind::Sqlite
     } else {
         Kind::Other
     }
@@ -1739,8 +1761,2361 @@ pub fn tar_entry_data<'a>(
         .ok_or_else(|| format!("archive entry '{}' is corrupt (out of bounds)", entry.name))
 }
 
-#[cfg(test)]
-pub(crate) mod fixtures {
+// ------------------------------------------------------------------- XML
+
+/// One element of an OOXML part: a borrowed view, never a tree. Names
+/// keep their prefix as written (`w:p`, `x:c`); matching is by local
+/// name, since every producer may pick its own prefix.
+#[derive(Debug, Clone, Copy)]
+struct XmlElem<'a> {
+    name: &'a str,
+    /// Raw text between the name and the closing `>` of the start tag.
+    attrs: &'a [u8],
+    /// Content between the start tag and its matching end tag (empty
+    /// for a self-closing tag).
+    inner: &'a [u8],
+}
+
+impl<'a> XmlElem<'a> {
+    /// Local name: the part after the namespace prefix (`w:p` → `p`).
+    fn local(&self) -> &'a str {
+        self.name
+            .rsplit_once(':')
+            .map_or(self.name, |(_, local)| local)
+    }
+
+    /// Value of the attribute whose local name is `name` (`val` also
+    /// matches `w:val`), raw — entity references are not decoded.
+    fn attr(&self, name: &str) -> Option<&'a str> {
+        xml_attr(self.attrs, name)
+    }
+
+    /// [`Self::attr`] with entity references decoded.
+    fn attr_text(&self, name: &str) -> Option<String> {
+        let mut out = String::new();
+        push_unescaped(&mut out, self.attr(name)?);
+        Some(out)
+    }
+}
+
+/// Whether the markup at `pos` is a comment, CDATA section, processing
+/// instruction or declaration — anything but an element tag.
+fn is_non_element(data: &[u8], pos: usize) -> bool {
+    data[pos..].starts_with(b"<!--")
+        || data[pos..].starts_with(b"<![CDATA[")
+        || data[pos..].starts_with(b"<?")
+        || data[pos..].starts_with(b"<!")
+}
+
+/// Skip the non-element markup at `pos`; the end of `data` when it is
+/// unterminated.
+fn skip_non_element(data: &[u8], pos: usize) -> usize {
+    let (marker, close) = if data[pos..].starts_with(b"<!--") {
+        (4, &b"-->"[..])
+    } else if data[pos..].starts_with(b"<![CDATA[") {
+        (9, &b"]]>"[..])
+    } else {
+        (0, &b">"[..])
+    };
+    find(&data[pos + marker..], close).map_or(data.len(), |r| pos + marker + r + close.len())
+}
+
+/// Parse the start tag at `pos`: `(name, attribute text, self-closing,
+/// position just past the tag)`; `None` when the tag is unterminated.
+fn parse_start_tag(data: &[u8], pos: usize) -> Option<(&str, &[u8], bool, usize)> {
+    let mut i = pos + 1;
+    while i < data.len() && !matches!(data[i], b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>') {
+        i += 1;
+    }
+    let name = std::str::from_utf8(&data[pos + 1..i]).ok()?;
+    let attrs_start = i;
+    let mut quote = 0u8;
+    while i < data.len() {
+        let b = data[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            break;
+        }
+        i += 1;
+    }
+    if data.get(i) != Some(&b'>') {
+        return None;
+    }
+    let self_closing = i > attrs_start && data[i - 1] == b'/';
+    let attrs_end = if self_closing { i - 1 } else { i };
+    Some((name, &data[attrs_start..attrs_end], self_closing, i + 1))
+}
+
+/// Index of the `<` of the end tag closing the element whose content
+/// starts at `from` (nested same-name elements are counted).
+fn matching_end(data: &[u8], from: usize, name: &str) -> Result<usize, String> {
+    let mut depth = 1usize;
+    let mut i = from;
+    while i < data.len() {
+        if data[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if is_non_element(data, i) {
+            i = skip_non_element(data, i);
+            continue;
+        }
+        if data[i..].starts_with(b"</") {
+            let after = &data[i + 2..];
+            if after.starts_with(name.as_bytes())
+                && matches!(after.get(name.len()), Some(b'>') | Some(b' ') | Some(b'/'))
+            {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok(i);
+                }
+            }
+            i = find(&data[i..], b">").map_or(data.len(), |r| i + r + 1);
+            continue;
+        }
+        let Some((child, _, self_closing, next)) = parse_start_tag(data, i) else {
+            return Err("malformed XML (unterminated tag)".to_string());
+        };
+        if child == name && !self_closing {
+            depth += 1;
+        }
+        i = next;
+    }
+    Err(format!("malformed XML (unclosed <{name}>)"))
+}
+
+/// The next direct child element at or after `pos` inside `data`; text,
+/// comments, CDATA and declarations in between are skipped.
+fn next_child(data: &[u8], pos: usize) -> Result<Option<(XmlElem<'_>, usize)>, String> {
+    let mut i = pos;
+    while i < data.len() {
+        if data[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if is_non_element(data, i) {
+            i = skip_non_element(data, i);
+            continue;
+        }
+        if data[i..].starts_with(b"</") {
+            // a stray end tag at this level (malformed): step over it
+            i = find(&data[i..], b">").map_or(data.len(), |r| i + r + 1);
+            continue;
+        }
+        let Some((name, attrs, self_closing, after)) = parse_start_tag(data, i) else {
+            return Err("malformed XML (unterminated tag)".to_string());
+        };
+        if self_closing {
+            return Ok(Some((
+                XmlElem {
+                    name,
+                    attrs,
+                    inner: &data[after..after],
+                },
+                after,
+            )));
+        }
+        let close = matching_end(data, after, name)?;
+        let end = close + name.len() + 3; // "</" + name + ">"
+        return Ok(Some((
+            XmlElem {
+                name,
+                attrs,
+                inner: &data[after..close],
+            },
+            end,
+        )));
+    }
+    Ok(None)
+}
+
+/// Visit every direct child element of `inner` in document order; `f`
+/// returns `false` to stop early.
+fn for_each_child<'a>(
+    inner: &'a [u8],
+    mut f: impl FnMut(XmlElem<'a>) -> Result<bool, String>,
+) -> Result<(), String> {
+    let mut pos = 0;
+    while let Some((elem, next)) = next_child(inner, pos)? {
+        pos = next;
+        if !f(elem)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The first direct child with the local name `local`.
+fn direct_child<'a>(inner: &'a [u8], local: &str) -> Result<Option<XmlElem<'a>>, String> {
+    let mut found: Option<XmlElem<'a>> = None;
+    for_each_child(inner, |e| {
+        if e.local() == local {
+            found = Some(e);
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
+    Ok(found)
+}
+
+/// Deepest element nesting [`first_child`] descends through.
+const XML_MAX_DEPTH: usize = 256;
+
+/// The first element with the local name `local` in document order:
+/// the direct child itself or a descendant of an earlier child. The
+/// walk is iterative and depth-bounded, so malformed deep nesting is an
+/// error instead of a stack overflow.
+fn first_child<'a>(inner: &'a [u8], local: &str) -> Result<Option<XmlElem<'a>>, String> {
+    let mut stack: Vec<(&'a [u8], usize)> = vec![(inner, 0)];
+    while let Some(frame) = stack.last_mut() {
+        let data: &'a [u8] = frame.0;
+        let Some((elem, next)) = next_child(data, frame.1)? else {
+            stack.pop();
+            continue;
+        };
+        frame.1 = next;
+        if elem.local() == local {
+            return Ok(Some(elem));
+        }
+        if !elem.inner.is_empty() {
+            if stack.len() >= XML_MAX_DEPTH {
+                return Err(format!(
+                    "malformed XML (elements nested deeper than {XML_MAX_DEPTH})"
+                ));
+            }
+            stack.push((elem.inner, 0));
+        }
+    }
+    Ok(None)
+}
+
+/// Value of the attribute with local name `name` in a start tag's
+/// attribute text (`r:id` → `id`), single- or double-quoted, raw.
+fn xml_attr<'a>(attrs: &'a [u8], name: &str) -> Option<&'a str> {
+    let mut i = 0;
+    while i < attrs.len() {
+        if matches!(attrs.get(i), Some(b'/') | Some(b'>')) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < attrs.len()
+            && !matches!(attrs[i], b'=' | b'/' | b'>' | b' ' | b'\t' | b'\n' | b'\r')
+        {
+            i += 1;
+        }
+        let attr_name = std::str::from_utf8(&attrs[start..i]).unwrap_or("");
+        while i < attrs.len() && attrs[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if attrs.get(i) != Some(&b'=') {
+            continue; // no value: the next token starts here
+        }
+        i += 1;
+        while i < attrs.len() && attrs[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let Some(&quote) = attrs.get(i) else {
+            break;
+        };
+        if quote != b'"' && quote != b'\'' {
+            continue; // unquoted value: read as the next token
+        }
+        i += 1;
+        let value_start = i;
+        while i < attrs.len() && attrs[i] != quote {
+            i += 1;
+        }
+        let value = std::str::from_utf8(&attrs[value_start..i]).unwrap_or("");
+        i += 1;
+        let local = attr_name.rsplit_once(':').map_or(attr_name, |(_, l)| l);
+        if local == name {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// The character a numeric XML reference denotes: surrogates and the
+/// control characters XML forbids are not characters.
+fn xml_char(code: u32) -> Option<char> {
+    char::from_u32(code).filter(|c| matches!(c, '\t' | '\n' | '\r') || !c.is_control())
+}
+
+/// Append `bytes` as decoded text: invalid UTF-8 decodes lossily.
+fn push_xml_text(out: &mut String, bytes: &[u8]) {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => push_unescaped(out, s),
+        Err(_) => push_unescaped(out, &String::from_utf8_lossy(bytes)),
+    }
+}
+
+/// Append `s` with entity references decoded (`&amp;` `&lt;` `&gt;`
+/// `&quot;` `&apos;` `&#N;` `&#xH;`); an unknown or unterminated name
+/// stays literal, a numeric reference to no valid character becomes
+/// U+FFFD.
+fn push_unescaped(out: &mut String, s: &str) {
+    let Some(first) = s.find('&') else {
+        out.push_str(s);
+        return;
+    };
+    out.push_str(&s[..first]);
+    let bytes = s.as_bytes();
+    let mut start = first;
+    let mut i = first;
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            i += 1;
+            continue;
+        }
+        out.push_str(&s[start..i]);
+        let window = &bytes[i + 1..(i + 11).min(bytes.len())];
+        let Some(semi) = window.iter().position(|&b| b == b';') else {
+            start = i; // no terminator in reach: literal from here on
+            break;
+        };
+        let entity = std::str::from_utf8(&window[..semi]).ok().unwrap_or("");
+        // a numeric reference to no valid character is a replacement
+        // character; an unknown name stays literal
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => Some(
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(xml_char)
+                    .unwrap_or('\u{FFFD}'),
+            ),
+            _ if entity.starts_with('#') => Some(
+                entity[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(xml_char)
+                    .unwrap_or('\u{FFFD}'),
+            ),
+            _ => None,
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                i += semi + 2;
+            }
+            None => {
+                out.push('&');
+                i += 1;
+            }
+        }
+        start = i;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
+/// Character content of a leaf element (`<t>`): text runs decoded,
+/// CDATA verbatim, nested markup skipped.
+fn leaf_text(inner: &[u8], out: &mut String) {
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b'<' {
+            if inner[i..].starts_with(b"<![CDATA[") {
+                let start = i + 9;
+                let end = find(&inner[start..], b"]]>").map_or(inner.len(), |r| start + r);
+                push_xml_text(out, &inner[start..end]);
+                i = (end + 3).min(inner.len());
+            } else {
+                i = skip_non_element(inner, i);
+            }
+            continue;
+        }
+        let start = i;
+        while i < inner.len() && inner[i] != b'<' {
+            i += 1;
+        }
+        push_xml_text(out, &inner[start..i]);
+    }
+}
+
+/// Table-cell text for the markdown previews: line breaks and tabs
+/// become spaces, pipes are escaped, control characters drop, long
+/// text is clipped with an ellipsis.
+fn md_cell(text: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(text.len().min(max_chars * 4));
+    for (shown, c) in text.chars().enumerate() {
+        if shown == max_chars {
+            out.push('…');
+            break;
+        }
+        match c {
+            '|' => out.push_str("\\|"),
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `u32` parse that tolerates surrounding whitespace.
+fn parse_u32(s: &str) -> Option<u32> {
+    s.trim().parse().ok()
+}
+
+/// Order with embedded digit runs compared as numbers, so `sheet2.xml`
+/// sorts before `sheet10.xml`.
+fn digit_aware_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    loop {
+        match (a.first(), b.first()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let (na, ra) = leading_digits(a);
+                let (nb, rb) = leading_digits(b);
+                match na.cmp(&nb) {
+                    Ordering::Equal => {
+                        a = ra;
+                        b = rb;
+                    }
+                    other => return other,
+                }
+            }
+            (Some(x), Some(y)) => match x.cmp(y) {
+                Ordering::Equal => {
+                    a = &a[1..];
+                    b = &b[1..];
+                }
+                other => return other,
+            },
+        }
+    }
+}
+
+fn leading_digits(bytes: &[u8]) -> (u64, &[u8]) {
+    let n = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    let value = bytes[..n].iter().fold(0u64, |acc, b| {
+        acc.saturating_mul(10).saturating_add(u64::from(b - b'0'))
+    });
+    (value, &bytes[n..])
+}
+
+// ------------------------------------------------------------------ XLSX
+
+/// Decompressed bytes of all OOXML parts of one document, in total.
+const MAX_OOXML_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+/// Decompressed bytes of any single OOXML part.
+const OOXML_PART_CAP: usize = 8 * 1024 * 1024;
+/// Per-sheet preview bounds.
+const XLSX_MAX_ROWS: usize = 500;
+const XLSX_MAX_COLS: usize = 50;
+const XLSX_CELL_CHARS: usize = 500;
+
+/// Read and decode one OOXML part under the document-wide
+/// decompression budget; `Ok(None)` when the part is absent.
+fn ooxml_part(
+    dir: &ZipDir,
+    file: &mut std::fs::File,
+    name: &str,
+    budget: &mut usize,
+) -> Result<Option<Vec<u8>>, String> {
+    if dir.find(name).is_none() {
+        return Ok(None);
+    }
+    let total_mb = MAX_OOXML_TOTAL_BYTES / (1024 * 1024);
+    let shared = || {
+        format!(
+            "OOXML part '{name}' decompresses past the {total_mb} MB budget shared by the document's parts"
+        )
+    };
+    let cap = OOXML_PART_CAP.min(*budget);
+    if cap == 0 {
+        return Err(shared());
+    }
+    let data = dir.read(file, name, cap).map_err(|e| {
+        if !e.contains("extraction cap") {
+            format!("OOXML part {e}")
+        } else if *budget >= OOXML_PART_CAP {
+            format!(
+                "OOXML part '{name}' is over the {} MB part cap",
+                OOXML_PART_CAP / (1024 * 1024)
+            )
+        } else {
+            shared()
+        }
+    })?;
+    *budget -= data.len();
+    Ok(Some(data))
+}
+
+/// A shared or inline string item: the `<t>` of a plain item, or the
+/// `<t>` of every rich-text run (`<r>`); phonetic runs are not cell text.
+fn push_rich_text(inner: &[u8], out: &mut String) -> Result<(), String> {
+    for_each_child(inner, |e| match e.local() {
+        "t" => {
+            leaf_text(e.inner, out);
+            Ok(true)
+        }
+        "r" => push_rich_text(e.inner, out).map(|()| true),
+        _ => Ok(true), // rPr, rPh, phoneticPr
+    })
+}
+
+/// `xl/sharedStrings.xml` → the string table, in document order.
+fn parse_shared_strings(xml: &[u8]) -> Result<Vec<String>, String> {
+    let mut shared = Vec::new();
+    if let Some(sst) = first_child(xml, "sst")? {
+        for_each_child(sst.inner, |si| {
+            if si.local() == "si" {
+                let mut text = String::new();
+                push_rich_text(si.inner, &mut text)?;
+                shared.push(text);
+            }
+            Ok(true)
+        })?;
+    }
+    Ok(shared)
+}
+
+/// One `<sheet>` of `xl/workbook.xml`: its name and relationship id.
+struct SheetRef {
+    name: String,
+    id: Option<String>,
+}
+
+fn parse_workbook(xml: &[u8]) -> Result<Vec<SheetRef>, String> {
+    let mut sheets = Vec::new();
+    let list = match first_child(xml, "workbook")? {
+        Some(root) => direct_child(root.inner, "sheets")?,
+        None => None,
+    };
+    if let Some(list) = list {
+        for_each_child(list.inner, |e| {
+            if e.local() == "sheet" {
+                sheets.push(SheetRef {
+                    name: e.attr_text("name").unwrap_or_default(),
+                    id: e.attr("id").map(str::to_string),
+                });
+            }
+            Ok(true)
+        })?;
+    }
+    Ok(sheets)
+}
+
+/// `Id` → `Target` of a `.rels` part; external targets are skipped.
+fn parse_rels(xml: &[u8]) -> Result<HashMap<String, String>, String> {
+    let mut rels = HashMap::new();
+    if let Some(root) = first_child(xml, "Relationships")? {
+        for_each_child(root.inner, |e| {
+            if e.local() == "Relationship"
+                && e.attr("TargetMode") != Some("External")
+                && let (Some(id), Some(target)) = (e.attr("Id"), e.attr("Target"))
+            {
+                rels.insert(id.to_string(), target.to_string());
+            }
+            Ok(true)
+        })?;
+    }
+    Ok(rels)
+}
+
+/// Resolve a relationship target against the directory of its source
+/// part (`xl/` for the workbook): package-absolute (`/xl/…`) or
+/// relative, with `.`/`..` segments folded.
+fn resolve_part(base_dir: &str, target: &str) -> String {
+    let joined = if target.starts_with('/') {
+        target.trim_start_matches('/').to_string()
+    } else {
+        format!("{base_dir}{target}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in joined.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/")
+}
+
+/// Why a workbook's sheets are listed by worksheet part name rather
+/// than by their own names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SheetNameFallback {
+    NoWorkbook,
+    NoRels,
+}
+
+struct SheetList {
+    sheets: Vec<(String, Option<String>)>,
+    fallback: Option<SheetNameFallback>,
+}
+
+/// Sheets in workbook order with the archive path of each worksheet;
+/// `None` when a sheet has no worksheet part (a chartsheet, or a
+/// relationship that resolves to nothing). Without a usable workbook
+/// part the worksheets themselves are listed in name order.
+fn sheet_parts(
+    dir: &ZipDir,
+    workbook: Option<&[u8]>,
+    rels: Option<&[u8]>,
+) -> Result<SheetList, String> {
+    let mut sheets: Vec<(String, Option<String>)> = Vec::new();
+    let rels = rels.map(parse_rels).transpose()?.unwrap_or_default();
+    if let Some(xml) = workbook {
+        for sheet in parse_workbook(xml)? {
+            let path = sheet
+                .id
+                .as_ref()
+                .and_then(|id| rels.get(id))
+                .map(|target| resolve_part("xl/", target))
+                .filter(|path| dir.find(path).is_some());
+            sheets.push((sheet.name, path));
+        }
+    }
+    if !sheets.iter().all(|(_, path)| path.is_none()) {
+        return Ok(SheetList {
+            sheets,
+            fallback: None,
+        });
+    }
+    let mut paths: Vec<&str> = dir
+        .entries()
+        .iter()
+        .map(|e| e.name.as_str())
+        .filter(|n| n.starts_with("xl/worksheets/") && n.ends_with(".xml"))
+        .collect();
+    paths.sort_by(|a, b| digit_aware_cmp(a, b));
+    Ok(SheetList {
+        sheets: paths
+            .into_iter()
+            .map(|p| {
+                let stem = p.rsplit('/').next().unwrap_or(p);
+                (
+                    stem.trim_end_matches(".xml").to_string(),
+                    Some(p.to_string()),
+                )
+            })
+            .collect(),
+        fallback: Some(if workbook.is_some() {
+            SheetNameFallback::NoRels
+        } else {
+            SheetNameFallback::NoWorkbook
+        }),
+    })
+}
+
+/// A cell's content. Numbers, error codes, dates and string results
+/// are kept as written (`Raw`); shared strings resolve at render time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CellValue {
+    Text(String),
+    Bool(bool),
+    Raw(String),
+    Shared(u32),
+}
+
+/// A worksheet: only the rows inside the preview cap keep their cells,
+/// but every non-empty row counts and the column extent covers them all.
+#[derive(Debug, Default)]
+struct Sheet {
+    rows: Vec<Vec<(u32, CellValue)>>,
+    total_rows: usize,
+    cols: u32,
+}
+
+/// `B3` → (column 1, row 2): the letters are a base-26 column number
+/// and the number a 1-based row.
+fn parse_cell_ref(r: &str) -> Option<(u32, u32)> {
+    let bytes = r.as_bytes();
+    let mut col: u64 = 0;
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        col = col
+            .saturating_mul(26)
+            .saturating_add(u64::from(bytes[i].to_ascii_uppercase() - b'A') + 1);
+        i += 1;
+    }
+    let row = r[i..].trim().parse::<u32>().ok()?;
+    (col >= 1 && row >= 1).then(|| ((col - 1).min(u64::from(u32::MAX)) as u32, row - 1))
+}
+
+/// `0` → `A`, `25` → `Z`, `26` → `AA`.
+fn column_letters(mut index: u32) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push(b'A' + (index % 26) as u8);
+        if index < 26 {
+            break;
+        }
+        index = index / 26 - 1;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// The value of one `<c>`: `None` for an empty cell. A cell whose `<v>`
+/// is empty but that carries a formula renders `=<formula>`.
+fn cell_value(c: &XmlElem, shared: &[String]) -> Result<Option<CellValue>, String> {
+    let (mut value, mut formula, mut inline) = (String::new(), String::new(), String::new());
+    let mut has_formula = false;
+    for_each_child(c.inner, |e| {
+        match e.local() {
+            "v" => leaf_text(e.inner, &mut value),
+            "f" => {
+                leaf_text(e.inner, &mut formula);
+                has_formula = true;
+            }
+            "is" => push_rich_text(e.inner, &mut inline)?,
+            _ => {}
+        }
+        Ok(true)
+    })?;
+    let value = (!value.is_empty()).then_some(value);
+    let formula = (has_formula && !formula.is_empty()).then_some(formula);
+    let as_formula = || formula.as_ref().map(|f| CellValue::Raw(format!("={f}")));
+    Ok(match c.attr("t").unwrap_or("") {
+        "s" => match value.as_deref().and_then(parse_u32) {
+            Some(i) if shared.get(i as usize).is_some_and(|s| !s.is_empty()) => {
+                Some(CellValue::Shared(i))
+            }
+            _ => None,
+        },
+        "inlineStr" => (!inline.is_empty())
+            .then_some(CellValue::Text(inline))
+            .or_else(as_formula),
+        "b" => value
+            .as_deref()
+            .map(|v| CellValue::Bool(v.trim() == "1"))
+            .or_else(as_formula),
+        _ => value.map(CellValue::Raw).or_else(as_formula),
+    })
+}
+
+/// One worksheet part → its cells. Cells and rows without an `r`
+/// attribute follow the previous one, as the format specifies.
+fn parse_sheet(xml: &[u8], shared: &[String]) -> Result<Sheet, String> {
+    let mut sheet = Sheet::default();
+    let data = match first_child(xml, "worksheet")? {
+        Some(root) => direct_child(root.inner, "sheetData")?,
+        None => None,
+    };
+    let Some(data) = data else {
+        return Ok(sheet);
+    };
+    let mut next_row = 0u32;
+    for_each_child(data.inner, |row| {
+        if row.local() != "row" {
+            return Ok(true);
+        }
+        let row_no = row
+            .attr("r")
+            .and_then(parse_u32)
+            .map_or(next_row, |r| r.saturating_sub(1));
+        next_row = row_no.saturating_add(1);
+        // rows past the preview cap only count (and widen the column
+        // extent); their cell values are never materialized
+        let keep = sheet.rows.len() < XLSX_MAX_ROWS;
+        let mut cells = Vec::new();
+        let mut any_cell = false;
+        let mut next_col = 0u32;
+        for_each_child(row.inner, |c| {
+            if c.local() != "c" {
+                return Ok(true);
+            }
+            let col = c
+                .attr("r")
+                .and_then(parse_cell_ref)
+                .map_or(next_col, |(col, _)| col);
+            next_col = col.saturating_add(1);
+            if keep {
+                if let Some(value) = cell_value(&c, shared)? {
+                    sheet.cols = sheet.cols.max(col.saturating_add(1));
+                    cells.push((col, value));
+                }
+            } else {
+                sheet.cols = sheet.cols.max(col.saturating_add(1));
+                any_cell = true;
+            }
+            Ok(true)
+        })?;
+        if !cells.is_empty() {
+            sheet.total_rows += 1;
+            sheet.rows.push(cells);
+        } else if any_cell {
+            sheet.total_rows += 1;
+        }
+        Ok(true)
+    })?;
+    Ok(sheet)
+}
+
+/// A rendered cell of the sheet table.
+fn sheet_cell(cells: &[(u32, CellValue)], col: u32, shared: &[String]) -> String {
+    let Some((_, value)) = cells.iter().find(|(c, _)| *c == col) else {
+        return String::new();
+    };
+    match value {
+        CellValue::Text(s) | CellValue::Raw(s) => md_cell(s, XLSX_CELL_CHARS),
+        CellValue::Bool(b) => (if *b { "TRUE" } else { "FALSE" }).to_string(),
+        CellValue::Shared(i) => md_cell(
+            shared.get(*i as usize).map_or("", String::as_str),
+            XLSX_CELL_CHARS,
+        ),
+    }
+}
+
+fn render_sheet(out: &mut String, name: &str, sheet: &Sheet, shared: &[String]) {
+    out.push_str(&format!(
+        "## Sheet: {name} ({} rows × {} cols)\n",
+        sheet.total_rows, sheet.cols
+    ));
+    if sheet.rows.is_empty() {
+        out.push_str("(empty sheet)\n\n");
+        return;
+    }
+    let cols = (sheet.cols as usize).clamp(1, XLSX_MAX_COLS);
+    let table: Vec<Vec<String>> = sheet
+        .rows
+        .iter()
+        .map(|cells| {
+            (0..cols as u32)
+                .map(|col| sheet_cell(cells, col, shared))
+                .collect()
+        })
+        .collect();
+    // a lone row is data, not a header: letter its columns instead
+    let letters: Vec<String> = (0..cols as u32).map(column_letters).collect();
+    let lone = sheet.total_rows == 1;
+    let header: &[String] = if lone { &letters } else { &table[0] };
+    let body: &[Vec<String>] = if lone { &table[..] } else { &table[1..] };
+    let line = |cells: &[String]| format!("| {} |\n", cells.join(" | "));
+    out.push_str(&line(header));
+    out.push_str(&format!("|{}\n", " --- |".repeat(cols)));
+    for row in body {
+        out.push_str(&line(row));
+    }
+    if sheet.total_rows > sheet.rows.len() {
+        out.push_str(&format!(
+            "... (truncated, {} more rows)\n",
+            sheet.total_rows - sheet.rows.len()
+        ));
+    }
+    if sheet.cols as usize > XLSX_MAX_COLS {
+        out.push_str(&format!(
+            "... (truncated, {} more columns)\n",
+            sheet.cols as usize - XLSX_MAX_COLS
+        ));
+    }
+    out.push('\n');
+}
+
+/// Text of an `.xlsx` workbook: `# Workbook (N sheets)` and one
+/// markdown table per sheet, in workbook order (falling back to the
+/// worksheet parts in name order when the workbook part is unusable).
+pub fn xlsx_text(dir: &ZipDir, file: &mut std::fs::File) -> Result<String, String> {
+    let mut budget = MAX_OOXML_TOTAL_BYTES;
+    let mut shared = Vec::new();
+    if let Some(xml) = ooxml_part(dir, file, "xl/sharedStrings.xml", &mut budget)? {
+        shared = parse_shared_strings(&xml)?;
+    }
+    let workbook = ooxml_part(dir, file, "xl/workbook.xml", &mut budget)?;
+    let rels = ooxml_part(dir, file, "xl/_rels/workbook.xml.rels", &mut budget)?;
+    let SheetList { sheets, fallback } = sheet_parts(dir, workbook.as_deref(), rels.as_deref())?;
+    let note = match fallback {
+        None => String::new(),
+        Some(SheetNameFallback::NoWorkbook) => {
+            "; worksheet parts listed by name — no workbook part".to_string()
+        }
+        Some(SheetNameFallback::NoRels) => {
+            "; worksheet parts listed by name — sheet relationships unresolved".to_string()
+        }
+    };
+    let mut out = format!("# Workbook ({} sheets{note})\n\n", sheets.len());
+    for (name, path) in &sheets {
+        let Some(path) = path else {
+            out.push_str(&format!(
+                "## Sheet: {name} (worksheet part not found in the archive)\n\n"
+            ));
+            continue;
+        };
+        let Some(xml) = ooxml_part(dir, file, path, &mut budget)? else {
+            continue;
+        };
+        render_sheet(&mut out, name, &parse_sheet(&xml, &shared)?, &shared);
+    }
+    if sheets.is_empty() {
+        out.push_str("(no worksheets in this workbook)\n");
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ DOCX
+
+/// Text of one paragraph: `<w:t>` runs decoded, `<w:tab/>` a tab,
+/// `<w:br/>`/`<w:cr/>` a line break, footnote markers as `[^id]`, the
+/// paragraphs of a text box (DrawingML) broken onto their own lines.
+/// Field codes, deleted text and property elements contribute nothing.
+fn collect_run_text(inner: &[u8], out: &mut String) -> Result<(), String> {
+    for_each_child(inner, |e| {
+        match e.local() {
+            "t" => leaf_text(e.inner, out),
+            "tab" | "ptab" => out.push('\t'),
+            "br" | "cr" => out.push('\n'),
+            "noBreakHyphen" => out.push('\u{2011}'),
+            "softHyphen" => out.push('\u{ad}'),
+            "footnoteReference" | "endnoteReference" => {
+                out.push_str(&format!("[^{}]", e.attr("id").unwrap_or("?")));
+            }
+            "p" => {
+                out.push('\n');
+                collect_run_text(e.inner, out)?;
+            }
+            "AlternateContent" => {
+                // Choice and Fallback carry the same drawing twice
+                for_each_child(e.inner, |choice| {
+                    collect_run_text(choice.inner, out)?;
+                    Ok(false)
+                })?;
+            }
+            "pPr" | "rPr" | "tblPr" | "tblGrid" | "trPr" | "tcPr" | "sectPr" | "sym"
+            | "instrText" | "delText" | "delInstrText" => {}
+            _ => collect_run_text(e.inner, out)?,
+        }
+        Ok(true)
+    })
+}
+
+/// Built-in heading style ids (`Heading1`…`Heading6`, `Title` — any
+/// casing or spacing) and the canonical style names (`heading 1`) →
+/// markdown level.
+fn heading_level(style: &str) -> Option<u8> {
+    let id: String = style
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    Some(match id.as_str() {
+        "title" => 1,
+        "heading1" => 1,
+        "heading2" => 2,
+        "heading3" => 3,
+        "heading4" => 4,
+        "heading5" => 5,
+        "heading6" => 6,
+        _ => return None,
+    })
+}
+
+/// `styleId` → heading level for every paragraph style whose canonical
+/// `w:name` is `heading N` or `Title` — locale-independent (a German
+/// Word writes `styleId="Überschrift1"` with `w:name="heading 1"`).
+fn parse_heading_styles(xml: &[u8], headings: &mut HashMap<String, u8>) -> Result<(), String> {
+    let Some(root) = first_child(xml, "styles")? else {
+        return Ok(());
+    };
+    for_each_child(root.inner, |e| {
+        if e.local() == "style"
+            && let Some(id) = e.attr("styleId")
+            && let Some(level) = direct_child(e.inner, "name")?
+                .and_then(|n| n.attr("val"))
+                .and_then(heading_level)
+        {
+            headings.insert(id.to_string(), level);
+        }
+        Ok(true)
+    })
+}
+
+/// Append text for the rendered document, dropping control characters
+/// other than tab and newline.
+fn push_clean(out: &mut String, text: &str) {
+    out.extend(
+        text.chars()
+            .filter(|c| matches!(c, '\t' | '\n') || !c.is_control()),
+    );
+}
+
+/// Ensure a blank line separates a new block from whatever came before
+/// it (list items end with a single newline; other blocks with two).
+fn ensure_block_break(out: &mut String) {
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+}
+
+/// One body-level paragraph: a heading line, a list item (`- `, indented
+/// by its numbering level) or a plain paragraph; empty paragraphs are
+/// spacing and render nothing.
+fn paragraph_line(
+    p: &XmlElem,
+    headings: &HashMap<String, u8>,
+    out: &mut String,
+) -> Result<(), String> {
+    let mut level = 0u8;
+    let mut indent: Option<usize> = None;
+    if let Some(ppr) = direct_child(p.inner, "pPr")? {
+        if let Some(style) = direct_child(ppr.inner, "pStyle")? {
+            level = style
+                .attr("val")
+                .and_then(|id| heading_level(id).or_else(|| headings.get(id).copied()))
+                .unwrap_or(0);
+        }
+        if level == 0 {
+            if let Some(ol) = direct_child(ppr.inner, "outlineLvl")? {
+                level = ol
+                    .attr("val")
+                    .and_then(parse_u32)
+                    .filter(|v| *v < 6)
+                    .map_or(0, |v| v as u8 + 1);
+            }
+        }
+        if level == 0 {
+            if let Some(npr) = direct_child(ppr.inner, "numPr")? {
+                indent = Some(
+                    direct_child(npr.inner, "ilvl")?
+                        .and_then(|e| e.attr("val"))
+                        .and_then(parse_u32)
+                        .unwrap_or(0)
+                        .min(8) as usize,
+                );
+            }
+        }
+    }
+    let mut text = String::new();
+    collect_run_text(p.inner, &mut text)?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(());
+    }
+    let list = level == 0 && indent.is_some();
+    if !list {
+        ensure_block_break(out);
+    }
+    if level > 0 {
+        out.push_str(&"#".repeat(level as usize));
+        out.push(' ');
+    } else if let Some(n) = indent {
+        out.push_str(&"  ".repeat(n));
+        out.push_str("- ");
+    }
+    push_clean(out, text);
+    if list {
+        out.push('\n');
+    } else {
+        out.push_str("\n\n");
+    }
+    Ok(())
+}
+
+/// The paragraphs of a table cell in document order (those of nested
+/// tables included).
+fn collect_paragraphs(inner: &[u8], parts: &mut Vec<String>) -> Result<(), String> {
+    for_each_child(inner, |e| match e.local() {
+        "p" => {
+            let mut text = String::new();
+            collect_run_text(e.inner, &mut text)?;
+            let text = text.trim().replace('\n', " ");
+            if !text.is_empty() {
+                parts.push(text);
+            }
+            Ok(true)
+        }
+        "tr" | "tc" | "tbl" | "sdt" | "sdtContent" | "customXml" | "ins" => {
+            collect_paragraphs(e.inner, parts).map(|()| true)
+        }
+        _ => Ok(true),
+    })
+}
+
+/// A `<w:tbl>` as a markdown table: the first row is the header, a
+/// cell's paragraphs join with spaces, a `gridSpan` pads the spanned
+/// columns.
+fn render_table(inner: &[u8], out: &mut String) -> Result<(), String> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for_each_child(inner, |tr| {
+        if tr.local() != "tr" {
+            return Ok(true);
+        }
+        let mut cells = Vec::new();
+        for_each_child(tr.inner, |tc| {
+            if tc.local() != "tc" {
+                return Ok(true);
+            }
+            let mut parts = Vec::new();
+            collect_paragraphs(tc.inner, &mut parts)?;
+            cells.push(md_cell(&parts.join(" "), DOCX_CELL_CHARS));
+            let span = match direct_child(tc.inner, "tcPr")? {
+                Some(pr) => direct_child(pr.inner, "gridSpan")?,
+                None => None,
+            }
+            .and_then(|g| g.attr("val"))
+            .and_then(parse_u32)
+            .unwrap_or(1)
+            .clamp(1, 64) as usize;
+            cells.extend(std::iter::repeat_n(String::new(), span - 1));
+            Ok(true)
+        })?;
+        rows.push(cells);
+        Ok(true)
+    })?;
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    for (i, row) in rows.iter().enumerate() {
+        let mut line = String::from("|");
+        for col in 0..cols {
+            line.push(' ');
+            line.push_str(row.get(col).map_or("", String::as_str));
+            line.push_str(" |");
+        }
+        line.push('\n');
+        out.push_str(&line);
+        if i == 0 {
+            out.push_str(&format!("|{}\n", " --- |".repeat(cols)));
+        }
+    }
+    if cols > 0 {
+        out.push('\n');
+    }
+    Ok(())
+}
+
+/// The body's block-level content: paragraphs, tables, and the content
+/// of block-level containers (content controls, tracked insertions).
+fn render_blocks(
+    inner: &[u8],
+    headings: &HashMap<String, u8>,
+    out: &mut String,
+) -> Result<(), String> {
+    for_each_child(inner, |e| {
+        let rendered = match e.local() {
+            "p" => paragraph_line(&e, headings, out),
+            "tbl" => {
+                ensure_block_break(out);
+                render_table(e.inner, out)
+            }
+            "sdt" => match direct_child(e.inner, "sdtContent")? {
+                Some(content) => render_blocks(content.inner, headings, out),
+                None => Ok(()),
+            },
+            "AlternateContent" => match direct_child(e.inner, "Choice")? {
+                Some(choice) => render_blocks(choice.inner, headings, out),
+                None => Ok(()),
+            },
+            "sectPr" | "bookmarkStart" | "bookmarkEnd" | "proofErr" | "del" | "moveFrom" => Ok(()),
+            _ => render_blocks(e.inner, headings, out),
+        };
+        rendered.map(|()| true)
+    })
+}
+
+/// `word/footnotes.xml` / `word/endnotes.xml`: every note that is not
+/// a separator, as a markdown footnote definition under its heading.
+fn render_notes(xml: &[u8], note: &str, title: &str, out: &mut String) -> Result<(), String> {
+    let mut section = String::new();
+    if let Some(root) = first_child(xml, &format!("{note}s"))? {
+        for_each_child(root.inner, |e| {
+            if e.local() == note
+                && !matches!(
+                    e.attr("type"),
+                    Some("separator") | Some("continuationSeparator") | Some("continuationNotice")
+                )
+            {
+                let mut parts = Vec::new();
+                collect_paragraphs(e.inner, &mut parts)?;
+                let text = parts.join(" ");
+                if !text.is_empty() {
+                    section.push_str(&format!("[^{}]: {text}\n", e.attr("id").unwrap_or("?")));
+                }
+            }
+            Ok(true)
+        })?;
+    }
+    if !section.is_empty() {
+        ensure_block_break(out);
+        out.push_str(&format!("## {title}\n\n{section}\n"));
+    }
+    Ok(())
+}
+
+/// Text of a `.docx` document: body paragraphs, headings, lists and
+/// tables in order, then its footnotes and endnotes (when present).
+pub fn docx_text(dir: &ZipDir, file: &mut std::fs::File) -> Result<String, String> {
+    let mut budget = MAX_OOXML_TOTAL_BYTES;
+    let Some(document) = ooxml_part(dir, file, "word/document.xml", &mut budget)? else {
+        return Err("not a Word document (no word/document.xml part)".to_string());
+    };
+    let mut headings = HashMap::new();
+    if let Some(styles) = ooxml_part(dir, file, "word/styles.xml", &mut budget)? {
+        parse_heading_styles(&styles, &mut headings)?;
+    }
+    let mut out = String::new();
+    let body = match first_child(&document, "document")? {
+        Some(root) => direct_child(root.inner, "body")?,
+        None => None,
+    };
+    if let Some(body) = body {
+        render_blocks(body.inner, &headings, &mut out)?;
+    }
+    if let Some(notes) = ooxml_part(dir, file, "word/footnotes.xml", &mut budget)? {
+        render_notes(&notes, "footnote", "Footnotes", &mut out)?;
+    }
+    if let Some(notes) = ooxml_part(dir, file, "word/endnotes.xml", &mut budget)? {
+        render_notes(&notes, "endnote", "Endnotes", &mut out)?;
+    }
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    out.push('\n');
+    Ok(out)
+}
+
+/// Characters of one table cell kept in the docx table preview.
+const DOCX_CELL_CHARS: usize = 1_000;
+
+// ---------------------------------------------------------------- SQLite
+//
+// A read-only walk of the SQLite 3 file format: the header, b-tree
+// pages, cells, records and overflow chains are decoded straight off
+// the bytes — nothing is executed and no helper process is spawned.
+// Every index into the (untrusted) file is checked; a truncated or
+// corrupt database is an error, never a panic.
+
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+/// Rows counted in one table before its count reads `N+`.
+const SQLITE_ROW_CAP: usize = 1_000;
+/// Sample rows rendered per table.
+const SQLITE_SAMPLE_ROWS: usize = 5;
+/// User tables previewed per database.
+const SQLITE_TABLE_CAP: usize = 50;
+/// `sqlite_schema` rows read before the schema listing is cut off.
+const SQLITE_SCHEMA_CAP: usize = 2_000;
+/// Pages read per database (every b-tree or overflow page costs one).
+const SQLITE_PAGE_BUDGET: u32 = 32_768;
+/// Payload bytes of one sampled row assembled before it is cut.
+const SQLITE_SAMPLE_BYTES: usize = 64 * 1024;
+/// Characters of one TEXT value shown in a sample row.
+const SQLITE_TEXT_CHARS: usize = 200;
+/// Deepest b-tree walked (SQLite's own layout stays far below).
+const SQLITE_MAX_DEPTH: usize = 32;
+/// Sentinel for "the page budget ran out while walking a b-tree": a
+/// table walk turns it into a `N+` count, the schema walk surfaces it.
+const SQLITE_OVER_BUDGET: &str = "sqlite: the page-read budget ran out";
+
+/// The 100-byte header, validated.
+#[derive(Debug, Clone, Copy)]
+struct SqliteHeader {
+    page_size: usize,
+    /// Page bytes available to b-trees (page size minus reserved bytes).
+    usable: usize,
+    page_count: u32,
+    /// Write version 2: the database is in WAL mode, so recent commits
+    /// may live in the `-wal` sidecar rather than this file.
+    wal: bool,
+    freelist: u32,
+    /// 1 = UTF-8, 2 = UTF-16le, 3 = UTF-16be (0 in an empty database).
+    encoding: u32,
+    user_version: i32,
+    application_id: u32,
+}
+
+fn parse_sqlite_header(head: &[u8], file_len: u64) -> Result<SqliteHeader, String> {
+    if head.len() < 100 {
+        return Err(format!(
+            "sqlite: file is truncated (the 100-byte header has only {} bytes)",
+            head.len()
+        ));
+    }
+    let be16 = |at: usize| u16::from_be_bytes([head[at], head[at + 1]]);
+    let be32 = |at: usize| u32::from_be_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    let page_size = match be16(16) {
+        1 => 65_536,
+        raw => usize::from(raw),
+    };
+    if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+        return Err(format!(
+            "sqlite: invalid page size {page_size} (must be a power of two from 512 to 65536)"
+        ));
+    }
+    let usable = page_size - usize::from(head[20]);
+    if usable < 480 {
+        return Err(
+            "sqlite: invalid header (reserved bytes leave fewer than 480 usable bytes per page)"
+                .to_string(),
+        );
+    }
+    let schema_format = be32(44);
+    if schema_format > 4 {
+        return Err(format!("sqlite: unsupported schema format {schema_format}"));
+    }
+    let encoding = be32(56);
+    if encoding > 3 {
+        return Err(format!("sqlite: invalid text encoding {encoding}"));
+    }
+    // The in-header page count counts only when it is non-zero and the
+    // change counter matches the version-valid-for stamp; otherwise the
+    // file size decides (a legacy file, or one written by a crash).
+    let page_count = match (be32(28), be32(24) == be32(92)) {
+        (count, true) if count != 0 => count,
+        _ => u32::try_from(file_len / page_size as u64).unwrap_or(u32::MAX),
+    };
+    Ok(SqliteHeader {
+        page_size,
+        usable,
+        page_count,
+        wal: head[18] == 2,
+        freelist: be32(36),
+        encoding,
+        user_version: be32(60) as i32,
+        application_id: be32(68),
+    })
+}
+
+/// Big-endian `u32` at the start of `bytes` ("corrupt" when short).
+fn be_u32(bytes: &[u8]) -> Result<u32, String> {
+    let at = bytes
+        .get(..4)
+        .ok_or_else(|| "sqlite: corrupt (value runs past the page)".to_string())?;
+    Ok(u32::from_be_bytes([at[0], at[1], at[2], at[3]]))
+}
+
+/// SQLite varint at `pos`: 1–8 bytes of 7 bits each (high bit = more)
+/// or 9 bytes where the last contributes 8. Returns `(value, length)`.
+fn read_varint(bytes: &[u8], pos: usize) -> Result<(u64, usize), String> {
+    let short = || "sqlite: corrupt (varint runs past its bytes)".to_string();
+    let mut value: u64 = 0;
+    for i in 0..8 {
+        let b = *bytes.get(pos + i).ok_or_else(short)?;
+        value = (value << 7) | u64::from(b & 0x7F);
+        if b & 0x80 == 0 {
+            return Ok((value, i + 1));
+        }
+    }
+    let b = *bytes.get(pos + 8).ok_or_else(short)?;
+    Ok(((value << 8) | u64::from(b), 9))
+}
+
+/// Big-endian two's-complement integer of 1–8 bytes.
+fn be_int(bytes: &[u8]) -> i64 {
+    let mut value: i64 = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
+    for &b in bytes {
+        value = (value << 8) | i64::from(b);
+    }
+    value
+}
+
+/// TEXT in the database's encoding, decoded lossily.
+fn decode_sqlite_text(bytes: &[u8], encoding: u32) -> String {
+    let (le, be) = (encoding == 2, encoding == 3);
+    if le || be {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|p| {
+                let pair = [p[0], p[1]];
+                if be {
+                    u16::from_be_bytes(pair)
+                } else {
+                    u16::from_le_bytes(pair)
+                }
+            })
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// One column value of a record; blobs keep only their size.
+#[derive(Debug, Clone, PartialEq)]
+enum SqlValue {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Blob(usize),
+    /// A value cut by the sample-payload cap.
+    Cut,
+}
+
+/// Body length of a serial type; `None` for the reserved types 10/11.
+fn serial_len(serial: u64) -> Option<usize> {
+    Some(match serial {
+        0 | 8 | 9 => 0,
+        1 => 1,
+        2 => 2,
+        3 => 3,
+        4 => 4,
+        5 => 6,
+        6 | 7 => 8,
+        10 | 11 => return None,
+        n => usize::try_from((n - 12) / 2).ok()?,
+    })
+}
+
+/// Decode a record payload (header of serial types, then the values).
+/// When `truncated` marks a payload cut by the sample cap, a value that
+/// runs past the cut ends the record as [`SqlValue::Cut`]; otherwise
+/// that is corruption.
+fn decode_record(
+    payload: &[u8],
+    encoding: u32,
+    truncated: bool,
+    out: &mut Vec<SqlValue>,
+) -> Result<(), String> {
+    let (header_len, n) = read_varint(payload, 0)?;
+    let header_len = usize::try_from(header_len)
+        .ok()
+        .filter(|h| *h >= n && *h <= payload.len())
+        .ok_or_else(|| "sqlite: corrupt record (header longer than its payload)".to_string())?;
+    let mut hp = n;
+    let mut body = header_len;
+    while hp < header_len {
+        let (serial, m) = read_varint(payload, hp)?;
+        if hp + m > header_len {
+            return Err("sqlite: corrupt record (serial type runs past the header)".to_string());
+        }
+        hp += m;
+        let len = serial_len(serial)
+            .ok_or_else(|| format!("sqlite: corrupt record (reserved serial type {serial})"))?;
+        let Some(bytes) = payload.get(body..body + len) else {
+            if truncated {
+                out.push(SqlValue::Cut);
+                return Ok(());
+            }
+            return Err("sqlite: corrupt record (a value runs past its payload)".to_string());
+        };
+        body += len;
+        out.push(match serial {
+            0 => SqlValue::Null,
+            1..=6 => SqlValue::Int(be_int(bytes)),
+            7 => {
+                let mut bits = [0u8; 8];
+                bits.copy_from_slice(bytes);
+                SqlValue::Real(f64::from_bits(u64::from_be_bytes(bits)))
+            }
+            8 => SqlValue::Int(0),
+            9 => SqlValue::Int(1),
+            n if n % 2 == 0 => SqlValue::Blob(len),
+            _ => SqlValue::Text(decode_sqlite_text(bytes, encoding)),
+        });
+    }
+    Ok(())
+}
+
+/// A page's b-tree header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageKind {
+    /// `0x05`: table interior — cells hold a child page and a rowid.
+    TableInterior,
+    /// `0x0d`: table leaf — cells hold a rowid and a record.
+    TableLeaf,
+    /// `0x02`: index interior — cells hold a child page and a record.
+    IndexInterior,
+    /// `0x0a`: index leaf — cells hold a record.
+    IndexLeaf,
+}
+
+struct BtreeHeader {
+    kind: PageKind,
+    cells: usize,
+    /// Offset of the cell pointer array within the page.
+    ptrs_at: usize,
+    /// Right-most child (interior pages only).
+    right: u32,
+}
+
+fn btree_header(page: &[u8], page_no: u32, usable: usize) -> Result<BtreeHeader, String> {
+    // page 1 carries the database header first
+    let base = if page_no == 1 { 100 } else { 0 };
+    let raw = page
+        .get(base..base + 12)
+        .ok_or_else(|| format!("sqlite: corrupt (page {page_no} has no complete header)"))?;
+    let (kind, len) = match raw[0] {
+        2 => (PageKind::IndexInterior, 12),
+        5 => (PageKind::TableInterior, 12),
+        10 => (PageKind::IndexLeaf, 8),
+        13 => (PageKind::TableLeaf, 8),
+        other => {
+            return Err(format!(
+                "sqlite: corrupt (page {page_no} has unknown b-tree type {other:#04x})"
+            ));
+        }
+    };
+    let cells = u16::from_be_bytes([raw[3], raw[4]]) as usize;
+    let ptrs_at = base + len;
+    if ptrs_at + cells * 2 > usable {
+        return Err(format!(
+            "sqlite: corrupt (page {page_no} declares {cells} cells, more than fit on a page)"
+        ));
+    }
+    let right = if len == 12 {
+        u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]])
+    } else {
+        0
+    };
+    Ok(BtreeHeader {
+        kind,
+        cells,
+        ptrs_at,
+        right,
+    })
+}
+
+/// Offset of cell `i` within its page.
+fn cell_offset(page: &[u8], bt: &BtreeHeader, i: usize, usable: usize) -> Result<usize, String> {
+    let at = bt.ptrs_at + i * 2;
+    let off = u16::from_be_bytes([page[at], page[at + 1]]) as usize;
+    if off < bt.ptrs_at || off >= usable {
+        return Err(format!(
+            "sqlite: corrupt (cell {i} points outside its page)"
+        ));
+    }
+    Ok(off)
+}
+
+/// A cell's payload: the bytes on the page plus the first overflow
+/// page, if any.
+#[derive(Debug, Clone, Copy)]
+struct Payload<'a> {
+    rowid: i64,
+    total: usize,
+    local: &'a [u8],
+    overflow: u32,
+}
+
+/// How many payload bytes stay on the page: all of them under
+/// `max_local`, otherwise the minimum plus a whole number of overflow
+/// pages' worth when that fits, else the minimum.
+fn local_payload(total: usize, usable: usize, max_local: usize, min_local: usize) -> usize {
+    if total <= max_local {
+        return total;
+    }
+    let k = min_local + (total - min_local) % (usable - 4);
+    if k <= max_local { k } else { min_local }
+}
+
+const PAST_PAGE: &str = "sqlite: corrupt (payload runs past the page)";
+
+/// Split a cell's payload (`total` bytes starting at `start`) into the
+/// bytes stored on the page and the first overflow page (0 = none).
+fn split_payload(
+    page: &[u8],
+    start: usize,
+    total: usize,
+    usable: usize,
+    max_local: usize,
+) -> Result<(&[u8], u32), String> {
+    let min_local = (usable - 12) * 32 / 255 - 23;
+    let local = local_payload(total, usable, max_local, min_local);
+    let end = start + local;
+    let on_page = page.get(start..end).ok_or_else(|| PAST_PAGE.to_string())?;
+    let overflow = if local < total {
+        be_u32(page.get(end..).ok_or_else(|| PAST_PAGE.to_string())?)?
+    } else {
+        0
+    };
+    Ok((on_page, overflow))
+}
+
+/// A table-leaf cell: payload size, rowid, then the record.
+fn table_leaf_cell(page: &[u8], off: usize, usable: usize) -> Result<Payload<'_>, String> {
+    let (total, n) = read_varint(page, off)?;
+    let (rowid, m) = read_varint(page, off + n)?;
+    let total = usize::try_from(total)
+        .map_err(|_| format!("sqlite: corrupt (payload size {total} overflows)"))?;
+    let (local, overflow) = split_payload(page, off + n + m, total, usable, usable - 35)?;
+    Ok(Payload {
+        rowid: rowid as i64,
+        total,
+        local,
+        overflow,
+    })
+}
+
+/// An index cell (leaf, or interior with a leading child page number):
+/// the record is the entry itself.
+fn index_cell(
+    page: &[u8],
+    off: usize,
+    usable: usize,
+    interior: bool,
+) -> Result<(u32, Payload<'_>), String> {
+    let past = || "sqlite: corrupt (cell runs past the page)".to_string();
+    let child = if interior {
+        be_u32(page.get(off..).ok_or_else(past)?)?
+    } else {
+        0
+    };
+    let at = off + if interior { 4 } else { 0 };
+    let (total, n) = read_varint(page, at)?;
+    let total = usize::try_from(total)
+        .map_err(|_| format!("sqlite: corrupt (payload size {total} overflows)"))?;
+    let max_local = (usable - 12) * 64 / 255 - 23;
+    let (local, overflow) = split_payload(page, at + n, total, usable, max_local)?;
+    Ok((
+        child,
+        Payload {
+            rowid: 0,
+            total,
+            local,
+            overflow,
+        },
+    ))
+}
+
+/// Receives the rows of one b-tree in key order.
+trait RowVisitor {
+    /// Whether payloads are assembled (sampling); a counting-only walk
+    /// never follows an overflow chain.
+    fn wants_payload(&self) -> bool;
+    fn row(&mut self, rowid: i64, payload: &[u8], truncated: bool) -> Result<(), String>;
+    /// The walk stops (and unwinds) once this is set.
+    fn done(&self) -> bool;
+}
+
+/// An open database: pages are read one at a time, within a budget.
+struct SqliteReader<'a, R: std::io::Read + std::io::Seek> {
+    file: &'a mut R,
+    hdr: SqliteHeader,
+    file_len: u64,
+    pages_left: u32,
+}
+
+impl<R: std::io::Read + std::io::Seek> SqliteReader<'_, R> {
+    fn page(&mut self, page_no: u32) -> Result<Vec<u8>, String> {
+        if self.pages_left == 0 {
+            return Err(SQLITE_OVER_BUDGET.to_string());
+        }
+        if page_no == 0 || page_no > self.hdr.page_count {
+            return Err(format!(
+                "sqlite: corrupt (page {page_no} is outside the {}-page file)",
+                self.hdr.page_count
+            ));
+        }
+        let start = u64::from(page_no - 1) * self.hdr.page_size as u64;
+        if start + self.hdr.page_size as u64 > self.file_len {
+            return Err(format!(
+                "sqlite: file is truncated (page {page_no} extends past the end of the file)"
+            ));
+        }
+        self.file
+            .seek(std::io::SeekFrom::Start(start))
+            .map_err(|e| format!("sqlite: {e}"))?;
+        let mut page = vec![0u8; self.hdr.page_size];
+        self.file
+            .read_exact(&mut page)
+            .map_err(|_| format!("sqlite: file is truncated (page {page_no} is incomplete)"))?;
+        self.pages_left -= 1;
+        Ok(page)
+    }
+
+    /// The whole payload of a cell, cut at `SQLITE_SAMPLE_BYTES`;
+    /// the flag says whether it was cut.
+    fn assemble(
+        &mut self,
+        cell: &Payload<'_>,
+        visited: &mut HashSet<u32>,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let mut out = cell.local[..cell.local.len().min(SQLITE_SAMPLE_BYTES)].to_vec();
+        if cell.overflow == 0 || out.len() >= SQLITE_SAMPLE_BYTES {
+            let truncated = out.len() < cell.total;
+            return Ok((out, truncated));
+        }
+        let mut next = cell.overflow;
+        let mut got = out.len();
+        while next != 0 {
+            if !visited.insert(next) {
+                return Err(format!(
+                    "sqlite: corrupt (overflow page {next} appears twice — the chain loops)"
+                ));
+            }
+            let page = self.page(next)?;
+            let content = self.hdr.usable - 4;
+            let take = content.min(cell.total - got).min(SQLITE_SAMPLE_BYTES - got);
+            out.extend_from_slice(&page[4..4 + take]);
+            got += take;
+            if got >= SQLITE_SAMPLE_BYTES {
+                let truncated = got < cell.total;
+                return Ok((out, truncated));
+            }
+            next = be_u32(&page)?;
+        }
+        Ok((out, got < cell.total))
+    }
+
+    /// Walk the b-tree rooted at `root` in key order.
+    fn walk(&mut self, root: u32, visitor: &mut dyn RowVisitor) -> Result<(), String> {
+        let mut visited = HashSet::new();
+        self.visit(root, 0, visitor, &mut visited)
+    }
+
+    fn visit(
+        &mut self,
+        page_no: u32,
+        depth: usize,
+        v: &mut dyn RowVisitor,
+        visited: &mut HashSet<u32>,
+    ) -> Result<(), String> {
+        if depth > SQLITE_MAX_DEPTH {
+            return Err(format!(
+                "sqlite: corrupt (b-tree deeper than {SQLITE_MAX_DEPTH} levels)"
+            ));
+        }
+        if !visited.insert(page_no) {
+            return Err(format!(
+                "sqlite: corrupt (page {page_no} appears twice in one b-tree — a cycle)"
+            ));
+        }
+        let page = self.page(page_no)?;
+        let usable = self.hdr.usable;
+        let bt = btree_header(&page, page_no, usable)?;
+        match bt.kind {
+            PageKind::TableLeaf => {
+                for i in 0..bt.cells {
+                    let cell = table_leaf_cell(&page, cell_offset(&page, &bt, i, usable)?, usable)?;
+                    self.deliver(&cell, v, visited)?;
+                    if v.done() {
+                        return Ok(());
+                    }
+                }
+            }
+            PageKind::TableInterior => {
+                // the rowid keys are not rows: only the children carry data
+                for i in 0..bt.cells {
+                    let off = cell_offset(&page, &bt, i, usable)?;
+                    self.visit(be_u32(&page[off..])?, depth + 1, v, visited)?;
+                    if v.done() {
+                        return Ok(());
+                    }
+                }
+                self.visit(bt.right, depth + 1, v, visited)?;
+            }
+            PageKind::IndexLeaf | PageKind::IndexInterior => {
+                // in key order: child, entry, child, entry, …, right-most
+                let interior = bt.kind == PageKind::IndexInterior;
+                for i in 0..bt.cells {
+                    let off = cell_offset(&page, &bt, i, usable)?;
+                    let (child, cell) = index_cell(&page, off, usable, interior)?;
+                    if child != 0 {
+                        self.visit(child, depth + 1, v, visited)?;
+                        if v.done() {
+                            return Ok(());
+                        }
+                    }
+                    self.deliver(&cell, v, visited)?;
+                    if v.done() {
+                        return Ok(());
+                    }
+                }
+                if interior {
+                    self.visit(bt.right, depth + 1, v, visited)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Hand one cell to the visitor: its payload assembled when wanted.
+    fn deliver(
+        &mut self,
+        cell: &Payload<'_>,
+        v: &mut dyn RowVisitor,
+        visited: &mut HashSet<u32>,
+    ) -> Result<(), String> {
+        let (payload, truncated) = if v.wants_payload() {
+            self.assemble(cell, visited)?
+        } else {
+            (Vec::new(), false)
+        };
+        v.row(cell.rowid, &payload, truncated)
+    }
+}
+
+/// One row of `sqlite_schema`.
+struct SchemaRow {
+    kind: String,
+    name: String,
+    tbl_name: String,
+    rootpage: i64,
+    sql: Option<String>,
+}
+
+fn schema_row(values: &[SqlValue]) -> Option<SchemaRow> {
+    let text = |i: usize| match values.get(i) {
+        Some(SqlValue::Text(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    let rootpage = match values.get(3) {
+        Some(SqlValue::Int(i)) => *i,
+        Some(SqlValue::Real(r)) => *r as i64,
+        _ => 0,
+    };
+    Some(SchemaRow {
+        kind: text(0)?.to_string(),
+        name: text(1)?.to_string(),
+        tbl_name: text(2).unwrap_or("").to_string(),
+        rootpage,
+        sql: text(4).map(str::to_string),
+    })
+}
+
+/// Reads every row of `sqlite_schema`.
+#[derive(Default)]
+struct SchemaVisitor {
+    encoding: u32,
+    rows: Vec<SchemaRow>,
+    done: bool,
+}
+
+impl RowVisitor for SchemaVisitor {
+    fn wants_payload(&self) -> bool {
+        !self.done
+    }
+    fn row(&mut self, _rowid: i64, payload: &[u8], truncated: bool) -> Result<(), String> {
+        if self.done {
+            return Ok(());
+        }
+        let mut values = Vec::new();
+        decode_record(payload, self.encoding, truncated, &mut values)?;
+        if let Some(row) = schema_row(&values) {
+            self.rows.push(row);
+        }
+        self.done = self.rows.len() >= SQLITE_SCHEMA_CAP;
+        Ok(())
+    }
+    fn done(&self) -> bool {
+        self.done
+    }
+}
+
+/// Counts a table's rows and keeps its first sample rows.
+struct TableVisitor {
+    encoding: u32,
+    rows: usize,
+    samples: Vec<(i64, Vec<SqlValue>)>,
+    done: bool,
+}
+
+impl TableVisitor {
+    fn new(encoding: u32) -> Self {
+        Self {
+            encoding,
+            rows: 0,
+            samples: Vec::new(),
+            done: false,
+        }
+    }
+}
+
+impl RowVisitor for TableVisitor {
+    fn wants_payload(&self) -> bool {
+        self.samples.len() < SQLITE_SAMPLE_ROWS
+    }
+    fn row(&mut self, rowid: i64, payload: &[u8], truncated: bool) -> Result<(), String> {
+        self.rows += 1;
+        if self.wants_payload() {
+            let mut values = Vec::new();
+            decode_record(payload, self.encoding, truncated, &mut values)?;
+            self.samples.push((rowid, values));
+        }
+        self.done = self.rows >= SQLITE_ROW_CAP;
+        Ok(())
+    }
+    fn done(&self) -> bool {
+        self.done
+    }
+}
+
+// ------------------------------------------------------------ SQL shape
+
+/// What a `CREATE TABLE` statement says about its rows.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TableShape {
+    columns: Vec<String>,
+    /// The `INTEGER PRIMARY KEY` column: an alias for the rowid, which
+    /// the record stores as NULL.
+    rowid_alias: Option<usize>,
+    /// Rows live in an index b-tree, keyed primary-key first.
+    without_rowid: bool,
+    pk: Vec<usize>,
+}
+
+/// Skip whitespace and SQL comments (`-- …`, `/* … */`).
+fn sql_skip_ws(sql: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < sql.len() && sql[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if sql[i..].starts_with(b"--") {
+            i = find(&sql[i..], b"\n").map_or(sql.len(), |r| i + r + 1);
+        } else if sql[i..].starts_with(b"/*") {
+            i = find(&sql[i..], b"*/").map_or(sql.len(), |r| i + r + 2);
+        } else {
+            return i;
+        }
+    }
+}
+
+/// Position just past the quoted token at `i` (`"…"`, `'…'`, `` `…` ``,
+/// `[…]`; a doubled quote escapes).
+fn sql_quoted_end(sql: &[u8], i: usize) -> usize {
+    let (close, doubled): (u8, bool) = match sql.get(i) {
+        Some(b'[') => (b']', false),
+        Some(q @ (b'"' | b'\'' | b'`')) => (*q, true),
+        _ => return i + 1,
+    };
+    let mut j = i + 1;
+    while j < sql.len() {
+        if sql[j] == close {
+            if doubled && sql.get(j + 1) == Some(&close) {
+                j += 2;
+                continue;
+            }
+            return j + 1;
+        }
+        j += 1;
+    }
+    sql.len()
+}
+
+/// A quoted identifier's name, or the token as written when bare.
+fn sql_unquote(token: &str) -> String {
+    let b = token.as_bytes();
+    let quoted = b.len() >= 2
+        && (matches!(b[0], b'"' | b'\'' | b'`') && b[b.len() - 1] == b[0]
+            || b[0] == b'[' && b[b.len() - 1] == b']');
+    if !quoted {
+        return token.to_string();
+    }
+    let inner = &token[1..token.len() - 1];
+    if b[0] == b'[' {
+        inner.to_string()
+    } else {
+        let quote = (b[0] as char).to_string();
+        inner.replace(&format!("{quote}{quote}"), &quote)
+    }
+}
+
+/// Token spans of a SQL fragment: bare words, quoted tokens and single
+/// punctuation characters (`(`, `)`, `,`).
+fn sql_tokens(sql: &[u8]) -> Vec<(usize, usize)> {
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    loop {
+        i = sql_skip_ws(sql, i);
+        let Some(&b) = sql.get(i) else {
+            break;
+        };
+        let start = i;
+        match b {
+            b'(' | b')' | b',' => i += 1,
+            b'"' | b'\'' | b'`' | b'[' => i = sql_quoted_end(sql, i),
+            _ => {
+                i += 1;
+                while i < sql.len()
+                    && !sql[i].is_ascii_whitespace()
+                    && !matches!(sql[i], b'(' | b')' | b',' | b'"' | b'\'' | b'`' | b'[')
+                {
+                    i += 1;
+                }
+            }
+        }
+        tokens.push((start, i));
+    }
+    tokens
+}
+
+/// Index of the `)` closing the `(` at `open` (quotes skipped); the
+/// end of `sql` when unbalanced.
+fn sql_matching_paren(sql: &[u8], open: usize) -> usize {
+    let mut depth = 1usize;
+    let mut i = open + 1;
+    while i < sql.len() {
+        let skip_to = match sql[i] {
+            b'(' => {
+                depth += 1;
+                None
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+                None
+            }
+            b'"' | b'\'' | b'`' | b'[' => Some(sql_quoted_end(sql, i)),
+            _ if sql[i..].starts_with(b"--") => find(&sql[i..], b"\n").map(|r| i + r + 1),
+            _ if sql[i..].starts_with(b"/*") => find(&sql[i..], b"*/").map(|r| i + r + 2),
+            _ => None,
+        };
+        i = skip_to.unwrap_or(i + 1);
+    }
+    sql.len()
+}
+
+/// Split a column definition list at its top-level commas.
+fn sql_split_commas(list: &[u8]) -> Vec<&[u8]> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < list.len() {
+        let skip_to = match list[i] {
+            b'(' => {
+                depth += 1;
+                None
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                None
+            }
+            b',' if depth == 0 => {
+                parts.push(&list[start..i]);
+                start = i + 1;
+                None
+            }
+            b'"' | b'\'' | b'`' | b'[' => Some(sql_quoted_end(list, i)),
+            _ => None,
+        };
+        i = skip_to.unwrap_or(i + 1);
+    }
+    parts.push(&list[start..]);
+    parts
+}
+
+/// Column names, the rowid alias and the primary key of a table, read
+/// from its `CREATE TABLE` statement (an unparseable statement yields
+/// the default: no names).
+fn table_shape(sql: &str) -> TableShape {
+    let sql = sql.as_bytes();
+    let mut shape = TableShape::default();
+    // the column list opens at the first unquoted `(` after the name
+    let mut open = None;
+    let mut i = 0usize;
+    while i < sql.len() {
+        i = sql_skip_ws(sql, i);
+        match sql.get(i) {
+            None => break,
+            Some(b'(') => {
+                open = Some(i);
+                break;
+            }
+            Some(b'"' | b'\'' | b'`' | b'[') => i = sql_quoted_end(sql, i),
+            Some(_) => i += 1,
+        }
+    }
+    let Some(list_start) = open else {
+        return shape;
+    };
+    let list_end = sql_matching_paren(sql, list_start);
+    let tokens_of = |fragment: &[u8]| -> Vec<String> {
+        sql_tokens(fragment)
+            .iter()
+            .map(|(s, e)| {
+                let token = String::from_utf8_lossy(&fragment[*s..*e]).into_owned();
+                match token.as_str() {
+                    "(" | ")" | "," => token,
+                    _ => token.to_ascii_uppercase(),
+                }
+            })
+            .collect()
+    };
+    let mut types: Vec<String> = Vec::new();
+    let mut pk_names: Vec<String> = Vec::new();
+    for def in sql_split_commas(&sql[list_start + 1..list_end]) {
+        let tokens = sql_tokens(def);
+        let raw = |k: usize| {
+            tokens
+                .get(k)
+                .map(|(s, e)| String::from_utf8_lossy(&def[*s..*e]).into_owned())
+                .unwrap_or_default()
+        };
+        let words = tokens_of(def);
+        let Some(first) = words.first() else {
+            continue;
+        };
+        if ["CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN"].contains(&first.as_str()) {
+            // a table constraint: only PRIMARY KEY (…) shapes the rows
+            let at = if first == "CONSTRAINT" { 2 } else { 0 };
+            if words.get(at).map(String::as_str) == Some("PRIMARY")
+                && words.get(at + 1).map(String::as_str) == Some("KEY")
+            {
+                // (col [COLLATE name] [ASC|DESC], …)
+                let mut k = at + 2;
+                while k < words.len() && words[k] != ")" {
+                    match words[k].as_str() {
+                        "(" | "," | "ASC" | "DESC" | "AUTOINCREMENT" => k += 1,
+                        "COLLATE" => k += 2,
+                        _ => {
+                            pk_names.push(sql_unquote(&raw(k)));
+                            k += 1;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let index = shape.columns.len();
+        shape.columns.push(sql_unquote(&raw(0)));
+        types.push(words.get(1).cloned().unwrap_or_default());
+        if let Some(pk) = words
+            .windows(2)
+            .position(|w| w[0] == "PRIMARY" && w[1] == "KEY")
+        {
+            shape.pk.push(index);
+            let desc = words.get(pk + 2).map(String::as_str) == Some("DESC");
+            if words.get(1).map(String::as_str) == Some("INTEGER") && !desc {
+                shape.rowid_alias = Some(index);
+            }
+        }
+    }
+    if shape.pk.is_empty() {
+        for name in &pk_names {
+            if let Some(index) = shape.columns.iter().position(|c| c == name) {
+                shape.pk.push(index);
+            }
+        }
+        if let [index] = shape.pk.as_slice()
+            && types.get(*index).map(String::as_str) == Some("INTEGER")
+        {
+            shape.rowid_alias = Some(*index);
+        }
+    }
+    shape.without_rowid = sql.get(list_end.saturating_add(1)..).is_some_and(|tail| {
+        tokens_of(tail).starts_with(&["WITHOUT".to_string(), "ROWID".to_string()])
+    });
+    shape
+}
+
+/// The table columns in record order — `WITHOUT ROWID` rows store the
+/// primary-key columns first, then the rest as declared.
+fn record_order(shape: &TableShape, cols: usize) -> Vec<usize> {
+    if !shape.without_rowid || shape.pk.is_empty() {
+        return (0..cols).collect();
+    }
+    let non_pk: Vec<usize> = (0..cols).filter(|c| !shape.pk.contains(c)).collect();
+    let mut order: Vec<usize> = shape.pk.to_vec();
+    order.extend(non_pk);
+    order
+}
+
+fn render_value(value: &SqlValue) -> String {
+    match value {
+        SqlValue::Null => "NULL".to_string(),
+        SqlValue::Int(i) => i.to_string(),
+        SqlValue::Real(f) => f.to_string(),
+        SqlValue::Text(s) => md_cell(s, SQLITE_TEXT_CHARS),
+        SqlValue::Blob(n) => format!("<blob {n} bytes>"),
+        SqlValue::Cut => "…".to_string(),
+    }
+}
+
+/// One sample row as table cells, a column per declared column (rows
+/// written before an `ALTER TABLE ADD COLUMN` pad with NULL).
+fn render_row(values: &[SqlValue], rowid: i64, shape: &TableShape) -> Vec<String> {
+    let cols = shape.columns.len().max(values.len()).max(1);
+    let order = record_order(shape, cols);
+    let alias = shape.rowid_alias.filter(|_| !shape.without_rowid);
+    (0..cols)
+        .map(|col| match values.get(order[col]) {
+            Some(SqlValue::Null) | None if alias == Some(col) => rowid.to_string(),
+            Some(value) => render_value(value),
+            None => "NULL".to_string(),
+        })
+        .collect()
+}
+
+/// Text of a SQLite 3 database: `# SQLite 3 Database` with a metadata
+/// line, `## Schema` (every table, view, index and trigger with its
+/// DDL) and `## Tables` (each user table: row count and up to 5 sample
+/// rows). Read-only: the file is parsed, never executed.
+pub fn sqlite_text(file: &mut std::fs::File) -> Result<String, String> {
+    sqlite_text_from(file, SQLITE_PAGE_BUDGET)
+}
+
+/// [`sqlite_text`] over any seekable byte source, with the page budget
+/// the walk may read.
+fn sqlite_text_from<R: std::io::Read + std::io::Seek>(
+    file: &mut R,
+    page_budget: u32,
+) -> Result<String, String> {
+    let mut head = [0u8; 100];
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| format!("sqlite: {e}"))?;
+    file.read_exact(&mut head).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            "sqlite: file is truncated (the 100-byte header is incomplete)".to_string()
+        } else {
+            format!("sqlite: {e}")
+        }
+    })?;
+    if !head.starts_with(SQLITE_MAGIC) {
+        return Err("not a SQLite 3 database (missing the `SQLite format 3` header)".to_string());
+    }
+    let file_len = file
+        .seek(std::io::SeekFrom::End(0))
+        .map_err(|e| format!("sqlite: {e}"))?;
+    let hdr = parse_sqlite_header(&head, file_len)?;
+    let mut rd = SqliteReader {
+        file,
+        hdr,
+        file_len,
+        pages_left: page_budget,
+    };
+    let mut schema = SchemaVisitor {
+        encoding: hdr.encoding,
+        ..Default::default()
+    };
+    rd.walk(1, &mut schema)?;
+    let encoding = match hdr.encoding {
+        2 => "UTF-16le",
+        3 => "UTF-16be",
+        _ => "UTF-8",
+    };
+    let mut extra = String::new();
+    if hdr.freelist > 0 {
+        extra.push_str(&format!(" · {} free pages", hdr.freelist));
+    }
+    if hdr.wal {
+        extra.push_str(" · WAL journal mode (recent commits may live in the -wal sidecar)");
+    }
+    let (mut tables, mut views, mut indexes, mut triggers) = (0, 0, 0, 0);
+    for row in &schema.rows {
+        if row.name.starts_with("sqlite_") {
+            continue;
+        }
+        match row.kind.as_str() {
+            "table" => tables += 1,
+            "view" => views += 1,
+            "index" => indexes += 1,
+            "trigger" => triggers += 1,
+            _ => {}
+        }
+    }
+    let mut out = String::from("# SQLite 3 Database\n");
+    out.push_str(&format!(
+        "page size {} · {} pages ({}) · {encoding} · user_version {} · application_id {}{extra}\n\
+         {tables} tables, {indexes} indexes, {views} views, {triggers} triggers\n\n",
+        hdr.page_size,
+        hdr.page_count,
+        human_size(file_len),
+        hdr.user_version,
+        hdr.application_id
+    ));
+    out.push_str("## Schema\n");
+    if schema.rows.is_empty() {
+        out.push_str("(the database defines no objects)\n");
+    }
+    for row in &schema.rows {
+        let on = if row.kind == "table" || row.name == row.tbl_name {
+            String::new()
+        } else {
+            format!(" on `{}`", row.tbl_name)
+        };
+        match &row.sql {
+            Some(sql) => out.push_str(&format!("- {} `{}`{on} — {sql};\n", row.kind, row.name)),
+            None => out.push_str(&format!("- {} `{}`{on} (automatic)\n", row.kind, row.name)),
+        }
+    }
+    if schema.done && !schema.rows.is_empty() {
+        out.push_str(&format!(
+            "… ({SQLITE_SCHEMA_CAP} schema objects shown; the rest are not listed)\n"
+        ));
+    }
+    out.push_str("\n## Tables\n");
+    let user_tables: Vec<&SchemaRow> = schema
+        .rows
+        .iter()
+        .filter(|r| r.kind == "table" && !r.name.starts_with("sqlite_"))
+        .collect();
+    if user_tables.is_empty() {
+        out.push_str("(no user tables)\n");
+    }
+    for (n, table) in user_tables.iter().enumerate() {
+        if n == SQLITE_TABLE_CAP {
+            out.push_str(&format!(
+                "… ({} more tables not shown)\n",
+                user_tables.len() - n
+            ));
+            break;
+        }
+        let shape = table_shape(table.sql.as_deref().unwrap_or(""));
+        if table.rootpage <= 0 {
+            out.push_str(&format!(
+                "### `{}` (virtual table — its rows live in shadow tables)\n",
+                table.name
+            ));
+            continue;
+        }
+        let mut visitor = TableVisitor::new(rd.hdr.encoding);
+        let root = u32::try_from(table.rootpage).unwrap_or(u32::MAX);
+        let budget_cut = match rd.walk(root, &mut visitor) {
+            Ok(()) => false,
+            Err(e) if e == SQLITE_OVER_BUDGET => true,
+            Err(e) => return Err(format!("{e} — while reading table `{}`", table.name)),
+        };
+        let count = if visitor.rows >= SQLITE_ROW_CAP || budget_cut {
+            format!("{}+", visitor.rows)
+        } else {
+            visitor.rows.to_string()
+        };
+        let layout = if shape.without_rowid {
+            ", WITHOUT ROWID"
+        } else {
+            ""
+        };
+        out.push_str(&format!("### `{}` ({count} rows{layout})\n", table.name));
+        if visitor.samples.is_empty() {
+            out.push_str("(no rows)\n");
+            continue;
+        }
+        let widest = visitor
+            .samples
+            .iter()
+            .map(|(_, v)| v.len())
+            .max()
+            .unwrap_or(0);
+        let cols = shape.columns.len().max(widest).max(1);
+        let names: Vec<String> = (0..cols)
+            .map(|c| {
+                shape
+                    .columns
+                    .get(c)
+                    .cloned()
+                    .unwrap_or_else(|| format!("col{}", c + 1))
+            })
+            .collect();
+        out.push_str(&format!("| {} |\n", names.join(" | ")));
+        out.push_str(&format!("|{}\n", " --- |".repeat(cols)));
+        for (rowid, values) in &visitor.samples {
+            out.push_str(&format!(
+                "| {} |\n",
+                render_row(values, *rowid, &shape).join(" | ")
+            ));
+        }
+        if visitor.rows > visitor.samples.len() {
+            out.push_str(&format!(
+                "({} of {count} rows shown)\n",
+                visitor.samples.len()
+            ));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod fixtures {
     //! Test-only fixture builders (minimal writers for the formats this
     //! module reads).
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -2025,6 +4400,657 @@ pub(crate) mod fixtures {
         out.extend(std::iter::repeat_n(0u8, dpad));
         out.extend(std::iter::repeat_n(0u8, 1024));
         out
+    }
+
+    // ------------------------------------------------- OOXML and SQLite
+
+    /// An OOXML part: the XML declaration every Office part opens with.
+    pub fn xml(body: &str) -> Vec<u8> {
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n{body}")
+            .into_bytes()
+    }
+
+    /// A ZIP of `(part name, XML body)` pairs, every part deflated the
+    /// way Office writes them.
+    pub fn ooxml(parts: &[(&str, &str)]) -> Vec<u8> {
+        let bodies: Vec<Vec<u8>> = parts.iter().map(|(_, body)| xml(body)).collect();
+        let entries: Vec<(&str, &[u8], bool, bool)> = parts
+            .iter()
+            .zip(&bodies)
+            .map(|((name, _), body)| (*name, body.as_slice(), true, false))
+            .collect();
+        zip(&entries)
+    }
+
+    /// `xl/sharedStrings.xml` from raw `<si>` inner XML.
+    pub fn sst(items: &[&str]) -> String {
+        let items: String = items.iter().map(|i| format!("<si>{i}</si>")).collect();
+        format!(
+            "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
+             count=\"{n}\" uniqueCount=\"{n}\">{items}</sst>",
+            n = items.matches("<si>").count()
+        )
+    }
+
+    /// `xl/workbook.xml` from `(sheet name, relationship id)` pairs.
+    pub fn workbook(sheets: &[(&str, &str)]) -> String {
+        let sheets: String = sheets
+            .iter()
+            .enumerate()
+            .map(|(i, (name, id))| {
+                format!(
+                    "<sheet name=\"{name}\" sheetId=\"{}\" r:id=\"{id}\"/>",
+                    i + 1
+                )
+            })
+            .collect();
+        format!(
+            "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
+             xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+             <sheets>{sheets}</sheets></workbook>"
+        )
+    }
+
+    /// `xl/_rels/workbook.xml.rels` from `(id, target)` pairs.
+    pub fn workbook_rels(rels: &[(&str, &str)]) -> String {
+        let rels: String = rels
+            .iter()
+            .map(|(id, target)| {
+                format!(
+                    "<Relationship Id=\"{id}\" Type=\"http://schemas.openxmlformats.org/\
+                     officeDocument/2006/relationships/worksheet\" Target=\"{target}\"/>"
+                )
+            })
+            .collect();
+        format!(
+            "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+             {rels}</Relationships>"
+        )
+    }
+
+    /// A worksheet part from raw `<row>…</row>` XML.
+    pub fn worksheet(rows: &str) -> String {
+        format!(
+            "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+             <sheetData>{rows}</sheetData></worksheet>"
+        )
+    }
+
+    /// `word/document.xml` from raw body XML (`w:` is bound).
+    pub fn document(body: &str) -> String {
+        format!(
+            "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+             <w:body>{body}<w:sectPr/></w:body></w:document>"
+        )
+    }
+
+    /// A `<w:p>` holding one `<w:t>` run.
+    pub fn para(text: &str) -> String {
+        format!("<w:p><w:r><w:t xml:space=\"preserve\">{text}</w:t></w:r></w:p>")
+    }
+
+    /// A column value of a [`sqlite_db`] row.
+    #[derive(Debug, Clone, PartialEq)]
+    pub enum Val {
+        Null,
+        Int(i64),
+        Real(f64),
+        Text(String),
+        Blob(Vec<u8>),
+    }
+
+    impl Val {
+        pub fn text(s: &str) -> Self {
+            Val::Text(s.to_string())
+        }
+
+        pub fn blob(n: usize) -> Self {
+            Val::Blob(vec![0xAB; n])
+        }
+    }
+
+    /// One object of a [`sqlite_db`] database: a table with its rows, or
+    /// a view/index/trigger (rootpage 0, no rows).
+    #[derive(Debug, Clone)]
+    pub struct SqlObject {
+        pub kind: &'static str,
+        pub name: String,
+        pub tbl_name: String,
+        pub sql: String,
+        pub rows: Vec<Vec<Val>>,
+        /// Rows live in an index b-tree, keyed primary-key first.
+        pub without_rowid: bool,
+        /// Rows per leaf page; several leaves get an interior root.
+        pub rows_per_page: usize,
+    }
+
+    impl SqlObject {
+        pub fn table(name: &str, sql: &str, rows: Vec<Vec<Val>>) -> Self {
+            Self {
+                kind: "table",
+                name: name.to_string(),
+                tbl_name: name.to_string(),
+                sql: sql.to_string(),
+                rows,
+                without_rowid: false,
+                rows_per_page: 4,
+            }
+        }
+
+        /// A view or trigger (rootpage 0, no rows).
+        pub fn other(kind: &'static str, name: &str, tbl_name: &str, sql: &str) -> Self {
+            Self {
+                kind,
+                name: name.to_string(),
+                tbl_name: tbl_name.to_string(),
+                sql: sql.to_string(),
+                rows: Vec::new(),
+                without_rowid: false,
+                rows_per_page: 4,
+            }
+        }
+
+        /// An index b-tree: `entries` are its records in key order (an
+        /// empty `sql` is NULL: an automatic index).
+        pub fn index(name: &str, tbl_name: &str, sql: &str, entries: Vec<Vec<Val>>) -> Self {
+            let mut index = Self::other("index", name, tbl_name, sql);
+            index.rows = entries;
+            index
+        }
+
+        pub fn without_rowid(mut self) -> Self {
+            self.without_rowid = true;
+            self
+        }
+
+        pub fn rows_per_page(mut self, n: usize) -> Self {
+            self.rows_per_page = n;
+            self
+        }
+    }
+
+    /// Knobs of [`sqlite_db_with`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct SqliteOpts {
+        pub page_size: usize,
+        /// Leaves under the `sqlite_schema` root (above 1, page 1 becomes
+        /// an interior page over them).
+        pub schema_leaves: usize,
+        /// 1 = UTF-8, 2 = UTF-16le, 3 = UTF-16be.
+        pub encoding: u32,
+        pub user_version: i32,
+        pub application_id: u32,
+    }
+
+    impl Default for SqliteOpts {
+        fn default() -> Self {
+            Self {
+                page_size: 512,
+                schema_leaves: 1,
+                encoding: 1,
+                user_version: 0,
+                application_id: 0,
+            }
+        }
+    }
+
+    /// A valid SQLite 3 database file (512-byte pages, UTF-8, one
+    /// schema leaf).
+    pub fn sqlite_db(objects: &[SqlObject]) -> Vec<u8> {
+        sqlite_db_with(objects, &SqliteOpts::default())
+    }
+
+    /// A valid SQLite 3 database file: page 1 carries the header and
+    /// `sqlite_schema` (an interior root above `schema_leaves` or more
+    /// leaves, as the row sizes demand); every table gets one leaf page
+    /// per `rows_per_page` rows, an interior root above several leaves,
+    /// and overflow pages for rows too long for a page. An independent
+    /// encoder of everything the reader decodes.
+    pub fn sqlite_db_with(objects: &[SqlObject], opts: &SqliteOpts) -> Vec<u8> {
+        let ps = opts.page_size;
+        let data: Vec<Vec<(i64, Vec<u8>)>> = objects
+            .iter()
+            .map(|o| {
+                o.rows
+                    .iter()
+                    .enumerate()
+                    .map(|(k, row)| {
+                        let rowid = if o.without_rowid || o.kind == "index" {
+                            0
+                        } else {
+                            k as i64 + 1
+                        };
+                        (rowid, record(row, opts.encoding))
+                    })
+                    .collect()
+            })
+            .collect();
+        // The schema's page count shifts every other page number, and a
+        // rootpage's width feeds back into the schema's own size: settle
+        // the layout by iteration (it converges in a pass or two).
+        let mut leaves = opts.schema_leaves.max(1);
+        let (layouts, schema, next_page) = loop {
+            // page 1 is the schema root (a leaf when it stands alone);
+            // the leaves of a split schema take the pages after it
+            let mut next_page = 1 + leaves as u32 + u32::from(leaves > 1);
+            let layouts = layout_tables(objects, &data, ps, &mut next_page);
+            let schema = schema_records(objects, &rootpages(objects, &layouts), opts.encoding);
+            let chunks = pack_chunks(&schema, objects.len().div_ceil(leaves).max(1), ps - 100, ps);
+            if chunks.len() <= leaves {
+                break (layouts, schema, next_page);
+            }
+            leaves = chunks.len();
+        };
+        let mut file = vec![0u8; (next_page - 1) as usize * ps];
+        write_header(&mut file, next_page - 1, opts);
+
+        let chunks = pack_chunks(&schema, objects.len().div_ceil(leaves).max(1), ps - 100, ps);
+        if chunks.len() > 1 {
+            let cells: Vec<Vec<u8>> = chunks
+                .iter()
+                .take(chunks.len() - 1)
+                .enumerate()
+                .map(|(i, chunk)| interior_cell(2 + i as u32, chunk.last().unwrap().0))
+                .collect();
+            write_page(&mut file, ps, 1, 100, 5, &cells, chunks.len() as u32 + 1);
+        }
+        for (i, chunk) in chunks.iter().enumerate() {
+            let page_no = if chunks.len() == 1 { 1 } else { 2 + i as u32 };
+            let cells = payload_cells(&mut file, ps, chunk, &[], false);
+            write_page(
+                &mut file,
+                ps,
+                page_no,
+                if page_no == 1 { 100 } else { 0 },
+                13,
+                &cells,
+                0,
+            );
+        }
+
+        for ((o, layout), records) in objects.iter().zip(&layouts).zip(&data) {
+            if layout.leaves.is_empty() {
+                continue;
+            }
+            // WITHOUT ROWID tables and indexes keep their records in an
+            // index b-tree, one leaf here
+            let index = o.without_rowid || o.kind == "index";
+            let cells = payload_cells(&mut file, ps, records, &layout.overflow, index);
+            if index {
+                write_page(&mut file, ps, layout.leaves[0], 0, 10, &cells, 0);
+                continue;
+            }
+            let per_page = o.rows_per_page.max(1);
+            for (i, leaf) in layout.leaves.iter().enumerate() {
+                let chunk = &cells[i * per_page..((i + 1) * per_page).min(cells.len())];
+                write_page(&mut file, ps, *leaf, 0, 13, chunk, 0);
+            }
+            if let Some(root) = layout.interior {
+                let cells: Vec<Vec<u8>> = layout
+                    .leaves
+                    .iter()
+                    .zip(records.chunks(per_page))
+                    .take(layout.leaves.len() - 1)
+                    .map(|(leaf, chunk)| interior_cell(*leaf, chunk.last().unwrap().0))
+                    .collect();
+                write_page(
+                    &mut file,
+                    ps,
+                    root,
+                    0,
+                    5,
+                    &cells,
+                    *layout.leaves.last().unwrap(),
+                );
+            }
+        }
+        file
+    }
+
+    #[derive(Debug, Default)]
+    struct TablePages {
+        leaves: Vec<u32>,
+        interior: Option<u32>,
+        overflow: Vec<u32>,
+    }
+
+    /// Page numbers for every table: overflow pages, then leaf pages
+    /// (`rows_per_page` rows each), then the interior root above several
+    /// leaves — all taken from `next_page` in turn.
+    fn layout_tables(
+        objects: &[SqlObject],
+        data: &[Vec<(i64, Vec<u8>)>],
+        ps: usize,
+        next_page: &mut u32,
+    ) -> Vec<TablePages> {
+        objects
+            .iter()
+            .zip(data)
+            .map(|(o, records)| {
+                if !matches!(o.kind, "table" | "index") || records.is_empty() {
+                    return TablePages::default();
+                }
+                let index = o.without_rowid || o.kind == "index";
+                let max_local = if index { index_max_local(ps) } else { ps - 35 };
+                let overflow = (0..records
+                    .iter()
+                    .map(|(_, r)| overflow_pages(r.len(), ps, max_local))
+                    .sum::<usize>())
+                    .map(|_| take_page(next_page))
+                    .collect();
+                let rows_per_leaf = if index {
+                    usize::MAX
+                } else {
+                    o.rows_per_page.max(1)
+                };
+                let leaves: Vec<u32> = (0..records.len().div_ceil(rows_per_leaf).max(1))
+                    .map(|_| take_page(next_page))
+                    .collect();
+                let interior = (leaves.len() > 1).then(|| take_page(next_page));
+                TablePages {
+                    leaves,
+                    interior,
+                    overflow,
+                }
+            })
+            .collect()
+    }
+
+    /// The root page of every object (0 for views and triggers).
+    fn rootpages(objects: &[SqlObject], layouts: &[TablePages]) -> Vec<i64> {
+        objects
+            .iter()
+            .zip(layouts)
+            .map(|(o, pages)| {
+                if matches!(o.kind, "table" | "index") {
+                    pages
+                        .interior
+                        .or_else(|| pages.leaves.first().copied())
+                        .unwrap_or(0) as i64
+                } else {
+                    0
+                }
+            })
+            .collect()
+    }
+
+    /// `sqlite_schema` rows: `(type, name, tbl_name, rootpage, sql)`.
+    fn schema_records(objects: &[SqlObject], roots: &[i64], encoding: u32) -> Vec<(i64, Vec<u8>)> {
+        objects
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let sql = if o.sql.is_empty() {
+                    Val::Null
+                } else {
+                    Val::text(&o.sql)
+                };
+                (
+                    i as i64 + 1,
+                    record(
+                        &[
+                            Val::text(o.kind),
+                            Val::text(&o.name),
+                            Val::text(&o.tbl_name),
+                            Val::Int(roots[i]),
+                            sql,
+                        ],
+                        encoding,
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// Split records into leaf-sized chunks of at most `per_chunk` rows;
+    /// the first chunk has `first_capacity` bytes (page 1 carries the
+    /// database header), the others `capacity`.
+    fn pack_chunks(
+        records: &[(i64, Vec<u8>)],
+        per_chunk: usize,
+        first_capacity: usize,
+        capacity: usize,
+    ) -> Vec<&[(i64, Vec<u8>)]> {
+        let cell_len = |r: &(i64, Vec<u8>)| {
+            svarint(r.1.len() as u64).len() + svarint(r.0 as u64).len() + r.1.len() + 2
+        };
+        let mut chunks = Vec::new();
+        let (mut start, mut used, mut room) = (0, 8, first_capacity);
+        for (i, r) in records.iter().enumerate() {
+            let len = cell_len(r);
+            if i > start && (i - start >= per_chunk || used + len > room) {
+                chunks.push(&records[start..i]);
+                start = i;
+                used = 8;
+                room = capacity;
+            }
+            assert!(
+                used + len <= room,
+                "fixture schema row too large for a page"
+            );
+            used += len;
+        }
+        chunks.push(&records[start..]);
+        chunks
+    }
+
+    fn take_page(next: &mut u32) -> u32 {
+        let page = *next;
+        *next += 1;
+        page
+    }
+
+    fn min_local(ps: usize) -> usize {
+        (ps - 12) * 32 / 255 - 23
+    }
+
+    fn index_max_local(ps: usize) -> usize {
+        (ps - 12) * 64 / 255 - 23
+    }
+
+    fn local_size(total: usize, ps: usize, max_local: usize) -> usize {
+        if total <= max_local {
+            return total;
+        }
+        let m = min_local(ps);
+        let k = m + (total - m) % (ps - 4);
+        if k <= max_local { k } else { m }
+    }
+
+    fn overflow_pages(total: usize, ps: usize, max_local: usize) -> usize {
+        (total - local_size(total, ps, max_local)).div_ceil(ps - 4)
+    }
+
+    fn fits(i: i64, bytes: usize) -> bool {
+        let bits = 8 * bytes - 1;
+        i >= -(1i64 << bits) && i < (1i64 << bits)
+    }
+
+    /// SQLite varint encoding (the reader's decoder's counterpart).
+    pub fn svarint(mut v: u64) -> Vec<u8> {
+        if v >> 56 != 0 {
+            let mut out: Vec<u8> = (0..8)
+                .map(|i| ((v >> (8 + 7 * (7 - i))) & 0x7F) as u8 | 0x80)
+                .collect();
+            out.push((v & 0xFF) as u8);
+            return out;
+        }
+        let mut digits = vec![(v & 0x7F) as u8];
+        v >>= 7;
+        while v != 0 {
+            digits.push(((v & 0x7F) as u8) | 0x80);
+            v >>= 7;
+        }
+        digits.reverse();
+        digits
+    }
+
+    /// A record: the header of serial types, then the values.
+    pub fn record(vals: &[Val], encoding: u32) -> Vec<u8> {
+        let (mut types, mut body) = (Vec::new(), Vec::new());
+        for v in vals {
+            match v {
+                Val::Null => types.push(0),
+                Val::Int(0) => types.push(8),
+                Val::Int(1) => types.push(9),
+                Val::Int(i) => {
+                    let all = i.to_be_bytes();
+                    let len = [1, 2, 3, 4, 6]
+                        .into_iter()
+                        .find(|n| fits(*i, *n))
+                        .unwrap_or(8);
+                    // SQLite serial types: 1/2/3/4/6-byte ints are 1..5,
+                    // an 8-byte int is 6
+                    let serial = match len {
+                        1 => 1,
+                        2 => 2,
+                        3 => 3,
+                        4 => 4,
+                        6 => 5,
+                        _ => 6,
+                    };
+                    types.push(serial);
+                    body.extend_from_slice(&all[8 - len..]);
+                }
+                Val::Real(f) => {
+                    types.push(7);
+                    body.extend_from_slice(&f.to_bits().to_be_bytes());
+                }
+                Val::Text(s) => {
+                    let bytes: Vec<u8> = match encoding {
+                        2 => s.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                        3 => s.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+                        _ => s.as_bytes().to_vec(),
+                    };
+                    types.push(13 + 2 * bytes.len() as u64);
+                    body.extend_from_slice(&bytes);
+                }
+                Val::Blob(b) => {
+                    types.push(12 + 2 * b.len() as u64);
+                    body.extend_from_slice(b);
+                }
+            }
+        }
+        let type_bytes: Vec<u8> = types.iter().flat_map(|t| svarint(*t)).collect();
+        let mut header_len = type_bytes.len() + 1;
+        while header_len != type_bytes.len() + svarint(header_len as u64).len() {
+            header_len += 1;
+        }
+        let mut out = svarint(header_len as u64);
+        out.extend(type_bytes);
+        out.extend(body);
+        out
+    }
+
+    fn write_header(file: &mut [u8], page_count: u32, opts: &SqliteOpts) {
+        file[..16].copy_from_slice(b"SQLite format 3\0");
+        let size = if opts.page_size == 65_536 {
+            1
+        } else {
+            opts.page_size as u16
+        };
+        file[16..18].copy_from_slice(&size.to_be_bytes());
+        file[18] = 1; // write version
+        file[19] = 1; // read version
+        file[21] = 64;
+        file[22] = 32;
+        file[23] = 32;
+        file[24..28].copy_from_slice(&1u32.to_be_bytes()); // change counter
+        file[28..32].copy_from_slice(&page_count.to_be_bytes());
+        file[40..44].copy_from_slice(&7u32.to_be_bytes()); // schema cookie
+        file[44..48].copy_from_slice(&4u32.to_be_bytes()); // schema format
+        file[56..60].copy_from_slice(&opts.encoding.to_be_bytes());
+        file[60..64].copy_from_slice(&opts.user_version.to_be_bytes());
+        file[68..72].copy_from_slice(&opts.application_id.to_be_bytes());
+        file[92..96].copy_from_slice(&1u32.to_be_bytes()); // version-valid-for
+        file[96..100].copy_from_slice(&3_037_002u32.to_be_bytes());
+    }
+
+    /// Write a b-tree page: header at `base` (100 on page 1), the cell
+    /// pointer array, and the cells packed from the end of the page.
+    #[allow(clippy::too_many_arguments)]
+    fn write_page(
+        file: &mut [u8],
+        ps: usize,
+        page_no: u32,
+        base: usize,
+        kind: u8,
+        cells: &[Vec<u8>],
+        right: u32,
+    ) {
+        let page = &mut file[(page_no as usize - 1) * ps..page_no as usize * ps];
+        let mut content_end = ps;
+        let mut ptrs = Vec::with_capacity(cells.len());
+        for cell in cells {
+            content_end -= cell.len();
+            page[content_end..content_end + cell.len()].copy_from_slice(cell);
+            ptrs.push(content_end as u16);
+        }
+        let header_len = if right != 0 { 12 } else { 8 };
+        assert!(
+            content_end >= base + header_len + 2 * cells.len(),
+            "fixture page overflows"
+        );
+        page[base] = kind;
+        page[base + 3..base + 5].copy_from_slice(&(cells.len() as u16).to_be_bytes());
+        let content_start = if content_end == 65_536 {
+            0
+        } else {
+            content_end as u16
+        };
+        page[base + 5..base + 7].copy_from_slice(&content_start.to_be_bytes());
+        if right != 0 {
+            page[base + 8..base + 12].copy_from_slice(&right.to_be_bytes());
+        }
+        for (i, ptr) in ptrs.iter().enumerate() {
+            let at = base + header_len + 2 * i;
+            page[at..at + 2].copy_from_slice(&ptr.to_be_bytes());
+        }
+    }
+
+    fn interior_cell(child: u32, key: i64) -> Vec<u8> {
+        let mut cell = child.to_be_bytes().to_vec();
+        cell.extend(svarint(key as u64));
+        cell
+    }
+
+    /// Cells for `(rowid, record)` payloads — `varint P, [varint rowid,]
+    /// local bytes, [first overflow page]` — spilling long payloads onto
+    /// the table's overflow pages (a chain of `ps - 4` byte links).
+    fn payload_cells(
+        file: &mut [u8],
+        ps: usize,
+        records: &[(i64, Vec<u8>)],
+        overflow: &[u32],
+        index: bool,
+    ) -> Vec<Vec<u8>> {
+        let max_local = if index { index_max_local(ps) } else { ps - 35 };
+        let mut next_overflow = overflow.iter().copied();
+        let mut cells = Vec::with_capacity(records.len());
+        for (rowid, payload) in records {
+            let mut cell = svarint(payload.len() as u64);
+            if !index {
+                cell.extend(svarint(*rowid as u64));
+            }
+            let local = local_size(payload.len(), ps, max_local);
+            cell.extend_from_slice(&payload[..local]);
+            if local < payload.len() {
+                let chunks: Vec<&[u8]> = payload[local..].chunks(ps - 4).collect();
+                let chain: Vec<u32> = chunks
+                    .iter()
+                    .map(|_| next_overflow.next().expect("overflow pages"))
+                    .collect();
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let page = &mut file[(chain[i] as usize - 1) * ps..chain[i] as usize * ps];
+                    let next = chain.get(i + 1).copied().unwrap_or(0);
+                    page[..4].copy_from_slice(&next.to_be_bytes());
+                    page[4..4 + chunk.len()].copy_from_slice(chunk);
+                }
+                cell.extend_from_slice(&chain[0].to_be_bytes());
+            }
+            cells.push(cell);
+        }
+        cells
     }
 }
 
@@ -2363,5 +5389,1042 @@ endcmap
         pdf.extend_from_slice(b"\nendstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
         let text = pdf_text(&pdf).unwrap();
         assert_eq!(text.trim(), "Hi", "{text}");
+    }
+
+    // ---------------------------------------------- XML (WP-15)
+
+    fn xml_text_of(fragment: &[u8], local: &str) -> String {
+        let mut text = String::new();
+        collect_run_text(
+            first_child(fragment, local).unwrap().unwrap().inner,
+            &mut text,
+        )
+        .unwrap();
+        text
+    }
+
+    #[test]
+    fn xml_entities_cdata_comments_and_namespaces_decode() {
+        let doc = br#"<?xml version="1.0"?><!-- c --><w:document xmlns:w="u"><w:body><w:p w:rsidR='x'><w:r><w:t a="1">A &amp; B &lt;c&gt; &quot;d&quot; &apos;e&apos; &#65;&#x42;</w:t></w:r><w:tab/><w:t><![CDATA[<raw&>]]></w:t></w:p><x:c r="B3" t='s'/></w:body></w:document>"#;
+        let body = first_child(doc, "body").unwrap().unwrap();
+        assert_eq!(
+            xml_text_of(body.inner, "p"),
+            "A & B <c> \"d\" 'e' AB\t<raw&>"
+        );
+        let cell = first_child(body.inner, "c").unwrap().unwrap();
+        assert_eq!(
+            (cell.name, cell.local(), cell.attr("r"), cell.attr("t")),
+            ("x:c", "c", Some("B3"), Some("s"))
+        );
+        // an attribute before its name in document order is found either way
+        assert_eq!(xml_attr(br#" t="s" r="A1""#, "r"), Some("A1"));
+        assert_eq!(xml_attr(br#" r:id="rId1""#, "id"), Some("rId1"));
+        assert_eq!(xml_attr(br#" r:id="rId1""#, "d"), None);
+        assert_eq!(xml_attr(br#" x=1 y="2""#, "x"), None);
+    }
+
+    #[test]
+    fn xml_unknown_or_invalid_references_stay_legible() {
+        let mut out = String::new();
+        push_unescaped(
+            &mut out,
+            "&nbsp; &amp; &#x110000; &#0; &#; a&b; &#x1F600; &lt",
+        );
+        assert_eq!(out, "&nbsp; & \u{FFFD} \u{FFFD} \u{FFFD} a&b; 😀 &lt");
+        // invalid UTF-8 in a text run decodes lossily instead of failing
+        let mut lossy = String::new();
+        push_xml_text(&mut lossy, b"ok\xff");
+        assert_eq!(lossy, "ok\u{FFFD}");
+        // unterminated markup never panics
+        let mut text = String::new();
+        leaf_text(b"abc<!-- no end", &mut text);
+        assert_eq!(text, "abc");
+        leaf_text(b"<![CDATA[open", &mut text);
+        assert_eq!(text, "abcopen");
+    }
+
+    #[test]
+    fn xml_malformed_markup_is_an_error_not_a_panic() {
+        assert!(first_child(b"<a><b><c></b></a>", "b").unwrap().is_some());
+        let err = first_child(b"<a><b><c></b></a>", "c").unwrap_err();
+        assert!(err.contains("unclosed <c>"), "{err}");
+        let err = first_child(b"<a><b attr='x>", "b").unwrap_err();
+        assert!(err.contains("unterminated"), "{err}");
+        // a stray end tag at this level is stepped over
+        let root = first_child(b"</><w:body><w:t>x</w:t></w:body>", "body")
+            .unwrap()
+            .unwrap();
+        assert!(root.inner.starts_with(b"<w:t>"));
+        // self-closing and nested same-name elements keep their extents
+        let outer = first_child(b"<a><a><t>x</t></a><t>y</t></a>", "a")
+            .unwrap()
+            .unwrap();
+        assert_eq!(outer.inner, b"<a><t>x</t></a><t>y</t>");
+        let inner = first_child(outer.inner, "a").unwrap().unwrap();
+        assert_eq!(inner.inner, b"<t>x</t>");
+        let empty = first_child(b"<w:p><w:tab/></w:p>", "p").unwrap().unwrap();
+        assert!(
+            first_child(empty.inner, "tab")
+                .unwrap()
+                .unwrap()
+                .inner
+                .is_empty()
+        );
+        assert!(
+            first_child(b"<w:p/>", "p")
+                .unwrap()
+                .unwrap()
+                .inner
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn column_references_and_letters_roundtrip() {
+        assert_eq!(parse_cell_ref("A1"), Some((0, 0)));
+        assert_eq!(parse_cell_ref("B3"), Some((1, 2)));
+        assert_eq!(parse_cell_ref("AA27"), Some((26, 26)));
+        assert_eq!(parse_cell_ref("XFD1048576"), Some((16383, 1_048_575)));
+        assert_eq!(parse_cell_ref("A0"), None);
+        assert_eq!(parse_cell_ref("1"), None);
+        assert_eq!(parse_cell_ref("ZZZZZZZZZZZ9"), Some((u32::MAX, 8)));
+        assert_eq!(column_letters(0), "A");
+        assert_eq!(column_letters(25), "Z");
+        assert_eq!(column_letters(26), "AA");
+        assert_eq!(column_letters(27), "AB");
+        assert_eq!(column_letters(701), "ZZ");
+        assert_eq!(column_letters(702), "AAA");
+        assert_eq!(column_letters(16383), "XFD");
+        let mut names = ["sheet10.xml", "sheet2.xml", "sheet1.xml", "s.xml"];
+        names.sort_by(|a, b| digit_aware_cmp(a, b));
+        assert_eq!(names, ["s.xml", "sheet1.xml", "sheet2.xml", "sheet10.xml"]);
+    }
+
+    // --------------------------------------------- XLSX (WP-15)
+
+    fn sample_xlsx() -> Vec<u8> {
+        let shared = sst(&[
+            "<t>Name</t>",
+            "<t>Age</t>",
+            "<r><rPr><b/></rPr><t>Alice</t></r><r><t xml:space=\"preserve\"> &amp; Bob</t></r><rPh sb=\"0\" eb=\"4\"><t>phonetic</t></rPh>",
+            "<t xml:space=\"preserve\"> padded </t>",
+        ]);
+        let data = worksheet(
+            "<row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row>\
+             <row r=\"2\"><c r=\"A2\" t=\"s\"><v>2</v></c><c r=\"B2\"><v>30</v></c><c r=\"D2\" t=\"inlineStr\"><is><t>In &lt;line&gt;</t></is></c></row>\
+             <row r=\"3\"><c r=\"A3\" t=\"s\"><v>3</v></c><c r=\"B3\"><v>4.5</v></c></row>",
+        );
+        let numbers = worksheet(
+            "<row r=\"1\"><c r=\"A1\"><v>1</v></c><c r=\"B1\"><f>A1*2</f><v>2</v></c><c r=\"C1\"><f>A1+1</f></c>\
+             <c r=\"D1\" t=\"b\"><v>1</v></c><c r=\"E1\" t=\"e\"><v>#DIV/0!</v></c>\
+             <c r=\"F1\" t=\"str\"><f>\"a\"&amp;\"b\"</f><v>a&amp;b</v></c><c r=\"G1\"><f>A1</f><v></v></c>\
+             <c r=\"H1\"><v>2.5E-3</v></c><c r=\"I1\" t=\"b\"><v>0</v></c><c r=\"J1\" t=\"s\"><v>99</v></c>\
+             <c r=\"K1\" t=\"inlineStr\"><is><t>  </t></is></c></row>",
+        );
+        ooxml(&[
+            (
+                "[Content_Types].xml",
+                "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"/>",
+            ),
+            (
+                "xl/workbook.xml",
+                &workbook(&[
+                    ("Data &amp; More", "rId2"),
+                    ("Numbers", "rId1"),
+                    ("Empty", "rId3"),
+                ]),
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                &workbook_rels(&[
+                    ("rId1", "/xl/worksheets/sheet2.xml"),
+                    ("rId2", "worksheets/sheet1.xml"),
+                    ("rId3", "worksheets/sheet3.xml"),
+                ]),
+            ),
+            ("xl/sharedStrings.xml", &shared),
+            ("xl/worksheets/sheet1.xml", &data),
+            ("xl/worksheets/sheet2.xml", &numbers),
+            ("xl/worksheets/sheet3.xml", &worksheet("")),
+        ])
+    }
+
+    #[test]
+    fn xlsx_sheets_render_in_workbook_order_with_every_cell_type() {
+        let (dir, mut file) = open_zip(&sample_xlsx());
+        let text = xlsx_text(&dir, &mut file).unwrap();
+        let expected = "\
+# Workbook (3 sheets)
+
+## Sheet: Data & More (3 rows × 4 cols)
+| Name | Age |  |  |
+| --- | --- | --- | --- |
+| Alice & Bob | 30 |  | In <line> |
+|  padded  | 4.5 |  |  |
+
+## Sheet: Numbers (1 rows × 11 cols)
+| A | B | C | D | E | F | G | H | I | J | K |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 2 | =A1+1 | TRUE | #DIV/0! | a&b | =A1 | 2.5E-3 | FALSE |  |    |
+
+## Sheet: Empty (0 rows × 0 cols)
+(empty sheet)
+
+";
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn xlsx_cells_without_references_follow_the_previous_one() {
+        let bytes = ooxml(&[
+            ("xl/workbook.xml", &workbook(&[("S", "rId1")])),
+            (
+                "xl/_rels/workbook.xml.rels",
+                &workbook_rels(&[("rId1", "worksheets/sheet1.xml")]),
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                &worksheet(
+                    "<row><c><v>1</v></c><c><v>2</v></c><c><v>3</v></c></row><row><c><v>4</v></c></row>",
+                ),
+            ),
+        ]);
+        let (dir, mut file) = open_zip(&bytes);
+        let text = xlsx_text(&dir, &mut file).unwrap();
+        assert!(text.contains("## Sheet: S (2 rows × 3 cols)"), "{text}");
+        assert!(
+            text.contains("| 1 | 2 | 3 |\n| --- | --- | --- |\n| 4 |  |  |\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn xlsx_single_row_sheet_gets_letter_headers() {
+        let bytes = ooxml(&[(
+            "xl/worksheets/sheet1.xml",
+            &worksheet("<row r=\"7\"><c r=\"C7\"><v>9</v></c></row>"),
+        )]);
+        let (dir, mut file) = open_zip(&bytes);
+        let text = xlsx_text(&dir, &mut file).unwrap();
+        assert!(
+            text.contains(
+                "# Workbook (1 sheets; worksheet parts listed by name — no workbook part)\n\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("| A | B | C |\n| --- | --- | --- |\n|  |  | 9 |\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn xlsx_without_rels_falls_back_to_sorted_worksheet_parts() {
+        let bytes = ooxml(&[
+            (
+                "xl/workbook.xml",
+                &workbook(&[("Q1", "rId1"), ("Q2", "rId2"), ("Q3", "rId3")]),
+            ),
+            (
+                "xl/worksheets/sheet10.xml",
+                &worksheet("<row><c r=\"A1\" t=\"inlineStr\"><is><t>ten</t></is></c></row>"),
+            ),
+            (
+                "xl/worksheets/sheet2.xml",
+                &worksheet("<row><c r=\"A1\" t=\"inlineStr\"><is><t>two</t></is></c></row>"),
+            ),
+            ("xl/worksheets/sheet1.xml", &worksheet("")),
+        ]);
+        let (dir, mut file) = open_zip(&bytes);
+        let text = xlsx_text(&dir, &mut file).unwrap();
+        let one = text.find("## Sheet: sheet1 ").unwrap();
+        let two = text.find("## Sheet: sheet2 ").unwrap();
+        let ten = text.find("## Sheet: sheet10 ").unwrap();
+        assert!(one < two && two < ten, "{text}");
+        assert!(text.contains("| ten |\n"), "{text}");
+        assert!(
+            text.contains("worksheet parts listed by name — sheet relationships unresolved"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn xlsx_sheets_cap_at_500_rows_and_50_columns_with_a_notice() {
+        let mut rows = String::new();
+        for r in 1..=600 {
+            rows.push_str(&format!("<row r=\"{r}\">"));
+            for c in 0..60u32 {
+                rows.push_str(&format!(
+                    "<c r=\"{}{r}\"><v>{}</v></c>",
+                    column_letters(c),
+                    r * 1000 + c
+                ));
+            }
+            rows.push_str("</row>");
+        }
+        let bytes = zip(&[(
+            "xl/worksheets/sheet1.xml",
+            xml(&worksheet(&rows)).as_slice(),
+            true,
+            false,
+        )]);
+        let (dir, mut file) = open_zip(&bytes);
+        let text = xlsx_text(&dir, &mut file).unwrap();
+        assert!(
+            text.contains("## Sheet: sheet1 (600 rows × 60 cols)"),
+            "{text}"
+        );
+        assert!(text.contains("| 1000 | 1001 |"), "{text}");
+        assert!(
+            !text.contains("| 501000 |"),
+            "row 501 is not rendered: {text}"
+        );
+        assert!(
+            text.ends_with("... (truncated, 100 more rows)\n... (truncated, 10 more columns)\n\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn xlsx_zip_bomb_is_capped_by_the_shared_budget() {
+        let big = "x".repeat(7 * 1024 * 1024);
+        let bytes = zip(&[
+            (
+                "xl/workbook.xml",
+                xml(&workbook(&[("A", "rId1"), ("B", "rId2"), ("C", "rId3")])).as_slice(),
+                true,
+                false,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                xml(&workbook_rels(&[
+                    ("rId1", "worksheets/sheet1.xml"),
+                    ("rId2", "worksheets/sheet2.xml"),
+                    ("rId3", "worksheets/sheet3.xml"),
+                ]))
+                .as_slice(),
+                true,
+                false,
+            ),
+            ("xl/worksheets/sheet1.xml", big.as_bytes(), true, false),
+            ("xl/worksheets/sheet2.xml", big.as_bytes(), true, false),
+            ("xl/worksheets/sheet3.xml", big.as_bytes(), true, false),
+        ]);
+        let (dir, mut file) = open_zip(&bytes);
+        let err = xlsx_text(&dir, &mut file).unwrap_err();
+        assert!(err.contains("16 MB budget"), "{err}");
+        // a single part over the per-part cap is named as such
+        let huge = "y".repeat(9 * 1024 * 1024);
+        let bytes = zip(&[
+            (
+                "xl/workbook.xml",
+                xml(&workbook(&[("S", "rId1")])).as_slice(),
+                true,
+                false,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                xml(&workbook_rels(&[("rId1", "worksheets/sheet1.xml")])).as_slice(),
+                true,
+                false,
+            ),
+            ("xl/worksheets/sheet1.xml", huge.as_bytes(), true, false),
+        ]);
+        let (dir, mut file) = open_zip(&bytes);
+        let err = xlsx_text(&dir, &mut file).unwrap_err();
+        assert!(err.contains("8 MB part cap"), "{err}");
+    }
+
+    #[test]
+    fn xlsx_part_malformed_xml_is_an_error() {
+        let bytes = ooxml(&[(
+            "xl/worksheets/sheet1.xml",
+            "<worksheet><sheetData><row><c r=\"A1\"><v>",
+        )]);
+        let (dir, mut file) = open_zip(&bytes);
+        let err = xlsx_text(&dir, &mut file).unwrap_err();
+        assert!(err.contains("malformed XML"), "{err}");
+    }
+
+    // --------------------------------------------- DOCX (WP-15)
+
+    fn sample_docx() -> Vec<u8> {
+        let body = "\
+<w:p><w:pPr><w:pStyle w:val=\"Title\"/></w:pPr><w:r><w:t>Quarterly &amp; Annual Report</w:t></w:r></w:p>\
+<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr><w:r><w:t>Summary</w:t></w:r></w:p>\
+<w:p><w:pPr><w:pStyle w:val=\"Überschrift2\"/></w:pPr><w:r><w:t>Localized heading</w:t></w:r></w:p>\
+<w:p><w:pPr><w:outlineLvl w:val=\"2\"/></w:pPr><w:r><w:t>Outline heading</w:t></w:r></w:p>\
+<w:p><w:r><w:t>First</w:t></w:r><w:r><w:tab/><w:t>tabbed</w:t><w:br/><w:t>next line</w:t></w:r><w:r><w:delText>dropped</w:delText></w:r><w:r><w:instrText> PAGE </w:instrText></w:r></w:p>\
+<w:p/><w:p><w:r><w:t>   </w:t></w:r></w:p>\
+<w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/></w:numPr></w:pPr><w:r><w:t>bullet one</w:t></w:r></w:p>\
+<w:p><w:pPr><w:numPr><w:ilvl w:val=\"1\"/></w:numPr></w:pPr><w:r><w:t>nested</w:t></w:r></w:p>\
+<w:p><w:r><w:t>See</w:t></w:r><w:r><w:footnoteReference w:id=\"2\"/></w:r><w:r><w:t>note</w:t></w:r></w:p>\
+<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Region</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Sales | pipe</w:t></w:r></w:p></w:tc></w:tr>\
+<w:tr><w:tc><w:p><w:r><w:t>North</w:t></w:r></w:p><w:p><w:r><w:t>second para</w:t></w:r></w:p></w:tc>\
+<w:tc><w:tcPr><w:gridSpan w:val=\"2\"/></w:tcPr><w:p><w:r><w:t>1,000</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\
+<w:sdt><w:sdtPr/><w:sdtContent><w:p><w:r><w:t>Inside a content control</w:t></w:r></w:p></w:sdtContent></w:sdt>\
+<w:p><w:r><mc:AlternateContent xmlns:mc=\"u\"><mc:Choice><w:drawing><a:p xmlns:a=\"v\"><a:r><a:t>Text box once</a:t></a:r></a:p></w:drawing></mc:Choice><mc:Fallback><w:pict><w:txbxContent><w:p><w:r><w:t>Text box once</w:t></w:r></w:p></w:txbxContent></w:pict></mc:Fallback></mc:AlternateContent></w:r></w:p>";
+        let styles = "<w:styles xmlns:w=\"u\"><w:style w:type=\"paragraph\" w:styleId=\"Überschrift2\"><w:name w:val=\"heading 2\"/></w:style><w:style w:type=\"character\" w:styleId=\"Heading1Char\"><w:name w:val=\"Heading 1 Char\"/></w:style></w:styles>";
+        let footnotes = "<w:footnotes xmlns:w=\"u\">\
+<w:footnote w:type=\"separator\" w:id=\"-1\"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>\
+<w:footnote w:type=\"continuationSeparator\" w:id=\"0\"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>\
+<w:footnote w:id=\"2\"><w:p><w:r><w:t>The note &lt;text&gt;</w:t></w:r></w:p><w:p><w:r><w:t>second paragraph</w:t></w:r></w:p></w:footnote></w:footnotes>";
+        let endnotes = "<w:endnotes xmlns:w=\"u\"><w:endnote w:type=\"separator\" w:id=\"-1\"><w:p/></w:endnote><w:endnote w:id=\"1\"><w:p><w:r><w:t>End note</w:t></w:r></w:p></w:endnote></w:endnotes>";
+        ooxml(&[
+            ("word/document.xml", &document(body)),
+            ("word/styles.xml", styles),
+            ("word/footnotes.xml", footnotes),
+            ("word/endnotes.xml", endnotes),
+        ])
+    }
+
+    #[test]
+    fn docx_renders_headings_lists_tables_and_notes() {
+        let (dir, mut file) = open_zip(&sample_docx());
+        let text = docx_text(&dir, &mut file).unwrap();
+        let expected = "\
+# Quarterly & Annual Report
+
+# Summary
+
+## Localized heading
+
+### Outline heading
+
+First\ttabbed
+next line
+
+- bullet one
+  - nested
+
+See[^2]note
+
+| Region | Sales \\| pipe |  |
+| --- | --- | --- |
+| North second para | 1,000 |  |
+
+Inside a content control
+
+Text box once
+
+## Footnotes
+
+[^2]: The note <text> second paragraph
+
+## Endnotes
+
+[^1]: End note
+";
+        assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn docx_tables_pad_short_rows_and_skip_notes_that_are_only_separators() {
+        let body = "\
+<w:tbl><w:tr><w:tc><w:p><w:r><w:t>a</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>b</w:t></w:r></w:p></w:tc></w:tr>\
+<w:tr><w:tc><w:p><w:r><w:t>c</w:t></w:r></w:p></w:tc></w:tr></w:tbl>\
+<w:tbl><w:tr><w:tc><w:tbl><w:tr><w:tc><w:p><w:r><w:t>nested</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl>";
+        let notes = "<w:footnotes xmlns:w=\"u\"><w:footnote w:type=\"separator\" w:id=\"-1\"><w:p><w:r><w:separator/></w:r></w:p></w:footnote></w:footnotes>";
+        let bytes = ooxml(&[
+            ("word/document.xml", &document(body)),
+            ("word/footnotes.xml", notes),
+        ]);
+        let (dir, mut file) = open_zip(&bytes);
+        let text = docx_text(&dir, &mut file).unwrap();
+        assert_eq!(
+            text,
+            "| a | b |\n| --- | --- |\n| c |  |\n\n| nested |\n| --- |\n"
+        );
+    }
+
+    #[test]
+    fn docx_without_a_document_part_is_an_error() {
+        let bytes = ooxml(&[("word/styles.xml", "<w:styles/>")]);
+        let (dir, mut file) = open_zip(&bytes);
+        let err = docx_text(&dir, &mut file).unwrap_err();
+        assert!(err.contains("no word/document.xml"), "{err}");
+        // a document without any text is empty, not an error
+        let bytes = ooxml(&[("word/document.xml", &document("<w:p/>"))]);
+        let (dir, mut file) = open_zip(&bytes);
+        assert_eq!(docx_text(&dir, &mut file).unwrap(), "\n");
+    }
+
+    // ------------------------------------------- SQLite (WP-15)
+
+    use fixtures::{SqlObject, SqliteOpts, Val};
+
+    fn sample_sqlite() -> Vec<u8> {
+        let users = SqlObject::table(
+            "users",
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score REAL, data BLOB, note TEXT)",
+            (1..=7)
+                .map(|i| {
+                    vec![
+                        Val::Null,
+                        Val::text(&format!("u{i}")),
+                        Val::Real(i as f64 / 3.0),
+                        if i == 1 { Val::blob(16) } else { Val::Null },
+                        if i % 2 == 0 { Val::text("even") } else { Val::Null },
+                    ]
+                })
+                .collect(),
+        )
+        .rows_per_page(3);
+        let big = SqlObject::table(
+            "big",
+            "CREATE TABLE big (id INTEGER PRIMARY KEY, txt TEXT)",
+            vec![
+                vec![Val::Null, Val::text(&"L".repeat(3000))],
+                vec![Val::Null, Val::text("short")],
+            ],
+        );
+        let wr = SqlObject::table(
+            "wr",
+            "CREATE TABLE wr (a TEXT, b INTEGER, c TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID",
+            vec![
+                vec![Val::text("a"), Val::Int(2), Val::text("ca2")],
+                vec![Val::text("a"), Val::Int(9), Val::text("ca")],
+                vec![Val::text("x"), Val::Int(1), Val::text("cx1")],
+            ],
+        )
+        .without_rowid();
+        let team = SqlObject::table(
+            "team",
+            "CREATE TABLE team (name TEXT, city TEXT, PRIMARY KEY (name, city))",
+            vec![
+                vec![Val::text("bob"), Val::text("NYC")],
+                vec![Val::text("alice"), Val::text("LA")],
+            ],
+        );
+        let idx = SqlObject::index(
+            "idx_users_name",
+            "users",
+            "CREATE INDEX idx_users_name ON users(name)",
+            (1..=7)
+                .map(|i| vec![Val::text(&format!("u{i}")), Val::Int(i)])
+                .collect(),
+        );
+        let auto = SqlObject::index(
+            "sqlite_autoindex_team_1",
+            "team",
+            "",
+            vec![
+                vec![Val::text("alice"), Val::text("LA"), Val::Int(2)],
+                vec![Val::text("bob"), Val::text("NYC"), Val::Int(1)],
+            ],
+        );
+        sqlite_db(&[
+            users,
+            big,
+            wr,
+            team,
+            idx,
+            auto,
+            SqlObject::other("view", "v", "v", "CREATE VIEW v AS SELECT id FROM users"),
+            SqlObject::other(
+                "trigger",
+                "trg",
+                "users",
+                "CREATE TRIGGER trg AFTER INSERT ON users BEGIN SELECT 1; END",
+            ),
+        ])
+    }
+
+    fn sqlite_render(bytes: &[u8]) -> Result<String, String> {
+        sqlite_text_from(&mut std::io::Cursor::new(bytes), SQLITE_PAGE_BUDGET)
+    }
+
+    fn sqlite_open(bytes: &[u8]) -> Result<String, String> {
+        let dir = std::env::temp_dir().join(format!("ka-readers-sqlite-{}", std::process::id()));
+        std::fs::write(&dir, bytes).unwrap();
+        let text = sqlite_text(&mut std::fs::File::open(&dir).unwrap());
+        std::fs::remove_file(&dir).ok();
+        text
+    }
+
+    #[test]
+    fn sqlite_renders_header_schema_counts_and_sample_rows() {
+        let bytes = sample_sqlite();
+        // the public entry point reads a real file; the cursor path below
+        // shares it
+        let text = sqlite_open(&bytes).unwrap();
+        assert_eq!(text, sqlite_render(&bytes).unwrap());
+        let head = "\
+# SQLite 3 Database
+page size 512 · 17 pages (8.5 KB) · UTF-8 · user_version 0 · application_id 0
+4 tables, 1 indexes, 1 views, 1 triggers
+
+## Schema
+- table `users` — CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score REAL, data BLOB, note TEXT);
+- table `big` — CREATE TABLE big (id INTEGER PRIMARY KEY, txt TEXT);
+- table `wr` — CREATE TABLE wr (a TEXT, b INTEGER, c TEXT, PRIMARY KEY (a, b)) WITHOUT ROWID;
+- table `team` — CREATE TABLE team (name TEXT, city TEXT, PRIMARY KEY (name, city));
+- index `idx_users_name` on `users` — CREATE INDEX idx_users_name ON users(name);
+- index `sqlite_autoindex_team_1` on `team` (automatic)
+- view `v` — CREATE VIEW v AS SELECT id FROM users;
+- trigger `trg` on `users` — CREATE TRIGGER trg AFTER INSERT ON users BEGIN SELECT 1; END;
+
+## Tables
+### `users` (7 rows)
+| id | name | score | data | note |
+| --- | --- | --- | --- | --- |
+| 1 | u1 | 0.3333333333333333 | <blob 16 bytes> | NULL |
+| 2 | u2 | 0.6666666666666666 | NULL | even |
+| 3 | u3 | 1 | NULL | NULL |
+| 4 | u4 | 1.3333333333333333 | NULL | even |
+| 5 | u5 | 1.6666666666666667 | NULL | NULL |
+(5 of 7 rows shown)
+### `big` (2 rows)
+| id | txt |
+| --- | --- |
+";
+        assert!(text.starts_with(head), "{text}");
+        // the 3000-character overflowed value is clipped with an ellipsis
+        let clipped = text[head.len()..].lines().next().unwrap();
+        assert_eq!(
+            clipped,
+            format!("| 1 | {}… |", "L".repeat(SQLITE_TEXT_CHARS))
+        );
+        assert!(text.contains("| 2 | short |\n"), "{text}");
+        assert!(
+            text.ends_with(
+                "### `wr` (3 rows, WITHOUT ROWID)
+| a | b | c |
+| --- | --- | --- |
+| a | 2 | ca2 |
+| a | 9 | ca |
+| x | 1 | cx1 |
+### `team` (2 rows)
+| name | city |
+| --- | --- |
+| bob | NYC |
+| alice | LA |
+"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn sqlite_header_fields_and_utf16_text_decode() {
+        let objects = [SqlObject::table(
+            "t",
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)",
+            vec![
+                vec![Val::Null, Val::text("naïve ☃")],
+                vec![Val::Null, Val::Int(-1)],
+                vec![Val::Null, Val::Real(f64::INFINITY)],
+            ],
+        )];
+        let opts = SqliteOpts {
+            encoding: 2,
+            user_version: 7,
+            application_id: 0x1122_3344,
+            ..Default::default()
+        };
+        let bytes = sqlite_db_with(&objects, &opts);
+        let text = sqlite_render(&bytes).unwrap();
+        assert!(
+            text.contains("· UTF-16le · user_version 7 · application_id 287454020\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("| 1 | naïve ☃ |\n| 2 | -1 |\n| 3 | inf |\n"),
+            "{text}"
+        );
+        let opts = SqliteOpts {
+            encoding: 3,
+            ..Default::default()
+        };
+        let text = sqlite_render(&sqlite_db_with(&objects, &opts)).unwrap();
+        assert!(text.contains("· UTF-16be ·"), "{text}");
+        assert!(text.contains("| 1 | naïve ☃ |"), "{text}");
+        // 64 KiB pages are stored as 1; WAL mode, freelist and both
+        // id fields show in the metadata line
+        let opts = SqliteOpts {
+            page_size: 65_536,
+            ..Default::default()
+        };
+        let mut bytes = sqlite_db_with(&objects, &opts);
+        bytes[18] = 2;
+        bytes[36..40].copy_from_slice(&3u32.to_be_bytes());
+        let text = sqlite_render(&bytes).unwrap();
+        assert!(
+            text.contains("page size 65536 · 2 pages (128.0 KB)"),
+            "{text}"
+        );
+        assert!(text.contains("3 free pages · WAL journal mode"), "{text}");
+        // an empty database is a valid, boring read
+        let text = sqlite_render(&sqlite_db(&[])).unwrap();
+        assert!(text.contains("1 pages (512 B)"), "{text}");
+        assert!(text.contains("(the database defines no objects)"), "{text}");
+        assert!(text.ends_with("## Tables\n(no user tables)\n"), "{text}");
+    }
+
+    #[test]
+    fn sqlite_header_validation_rejects_bad_files() {
+        let bad = |bytes: &[u8], needle: &str| {
+            let err = sqlite_render(bytes).unwrap_err();
+            assert!(err.contains(needle), "{needle:?} not in {err:?}");
+        };
+        bad(b"", "file is truncated (the 100-byte header is incomplete)");
+        bad(b"SQLite format 3\0", "file is truncated");
+        let mut bytes = sample_sqlite();
+        bad(&bytes[..99], "file is truncated");
+        bytes[0] = b'X';
+        bad(&bytes, "not a SQLite 3 database");
+        let mut bytes = sample_sqlite();
+        bytes[16..18].copy_from_slice(&300u16.to_be_bytes());
+        bad(&bytes, "invalid page size 300");
+        bytes[16..18].copy_from_slice(&256u16.to_be_bytes());
+        bad(&bytes, "invalid page size 256");
+        let mut bytes = sample_sqlite();
+        bytes[20] = 100;
+        bad(&bytes, "reserved bytes");
+        bytes[20] = 0;
+        bytes[44..48].copy_from_slice(&5u32.to_be_bytes());
+        bad(&bytes, "unsupported schema format 5");
+        bytes[44..48].copy_from_slice(&4u32.to_be_bytes());
+        bytes[56..60].copy_from_slice(&9u32.to_be_bytes());
+        bad(&bytes, "invalid text encoding 9");
+        bytes[56..60].copy_from_slice(&1u32.to_be_bytes());
+        // a header page count the file cannot back up is a truncation
+        // once a page beyond the end is wanted
+        bytes[28..32].copy_from_slice(&1000u32.to_be_bytes());
+        let text = sqlite_render(&bytes).unwrap();
+        assert!(text.contains("1000 pages"), "{text}");
+        bytes[24..28].copy_from_slice(&2u32.to_be_bytes()); // counters disagree: the file size decides
+        assert!(sqlite_render(&bytes).unwrap().contains("17 pages (8.5 KB)"));
+    }
+
+    #[test]
+    fn sqlite_varint_and_record_serial_types_decode() {
+        for v in [
+            0,
+            1,
+            127,
+            128,
+            300,
+            16_383,
+            16_384,
+            1 << 55,
+            1 << 56,
+            i64::MAX as u64,
+            1 << 63,
+            u64::MAX,
+        ] {
+            let encoded = svarint(v);
+            assert_eq!(read_varint(&encoded, 0).unwrap(), (v, encoded.len()));
+            let bits = (64 - v.leading_zeros()) as usize;
+            assert_eq!(encoded.len(), bits.div_ceil(7).clamp(1, 9), "{v}");
+        }
+        assert!(read_varint(&[0x80], 0).unwrap_err().contains("varint"));
+        assert!(
+            read_varint(&[0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88], 0)
+                .unwrap_err()
+                .contains("varint")
+        );
+        // the 9-byte form: 8 × 7 bits then a whole byte
+        assert_eq!(
+            read_varint(
+                &[0x80; 8].iter().copied().chain([0x7F]).collect::<Vec<u8>>(),
+                0
+            )
+            .unwrap(),
+            (0x7F, 9)
+        );
+        assert_eq!(read_varint(&[0xFF; 9], 0).unwrap(), (u64::MAX, 9));
+
+        let encoded = record(
+            &[
+                Val::Null,
+                Val::Int(300),
+                Val::Int(-5),
+                Val::Int(-70_000),
+                Val::Real(2.5),
+                Val::Int(0),
+                Val::Int(1),
+                Val::text("héllo"),
+                Val::Blob(vec![0x00, 0x01, 0x02]),
+                Val::Int(i64::MIN),
+                Val::Int(i64::MAX),
+            ],
+            1,
+        );
+        let mut values = Vec::new();
+        decode_record(&encoded, 1, false, &mut values).unwrap();
+        assert_eq!(
+            values,
+            vec![
+                SqlValue::Null,
+                SqlValue::Int(300),
+                SqlValue::Int(-5),
+                SqlValue::Int(-70_000),
+                SqlValue::Real(2.5),
+                SqlValue::Int(0),
+                SqlValue::Int(1),
+                SqlValue::Text("héllo".to_string()),
+                SqlValue::Blob(3),
+                SqlValue::Int(i64::MIN),
+                SqlValue::Int(i64::MAX),
+            ]
+        );
+        // serial types as tight as SQLite picks them: NULL, 2/1/3-byte
+        // ints, f64, the 0/1 literals, text (6 UTF-8 bytes), blob,
+        // 8-byte ints
+        assert_eq!(encoded[..12], [12, 0, 2, 1, 3, 7, 8, 9, 25, 18, 6, 6]);
+        // corruption is an error; a payload cut by the sample cap ends
+        // in an explicit marker instead
+        let mut values = Vec::new();
+        let err = decode_record(&[9, 0, 0], 1, false, &mut values).unwrap_err();
+        assert!(err.contains("header longer"), "{err}");
+        let mut cut = record(&[Val::text("abcdef")], 1);
+        cut.pop();
+        let mut values = Vec::new();
+        let err = decode_record(&[5, 0, 2, 1, 99], 1, false, &mut values).unwrap_err();
+        assert!(err.contains("a value runs past its payload"), "{err}");
+        let mut values = Vec::new();
+        assert!(
+            decode_record(&cut, 1, false, &mut values)
+                .unwrap_err()
+                .contains("runs past")
+        );
+        let mut values = Vec::new();
+        decode_record(&cut, 1, true, &mut values).unwrap();
+        assert_eq!(values, vec![SqlValue::Cut]);
+        let mut values = Vec::new();
+        let err = decode_record(&[3, 10, 0], 1, true, &mut values).unwrap_err();
+        assert!(err.contains("reserved serial type 10"), "{err}");
+    }
+
+    #[test]
+    fn sqlite_corruption_is_a_clear_error_never_a_panic() {
+        let corrupt = |bytes: &[u8], needle: &str| {
+            let err = sqlite_render(bytes).unwrap_err();
+            assert!(err.contains(needle), "{needle:?} not in {err:?}");
+        };
+        // page 4 is the first leaf of `users`, page 7 its interior root,
+        // page 8 the first overflow page of `big`, page 14 `wr`'s leaf
+        let mut bytes = sample_sqlite();
+        bytes[3 * 512] = 0x07;
+        corrupt(&bytes, "page 4 has unknown b-tree type 0x07");
+        let mut bytes = sample_sqlite();
+        bytes[3 * 512 + 3..3 * 512 + 5].copy_from_slice(&400u16.to_be_bytes());
+        corrupt(&bytes, "page 4 declares 400 cells, more than fit");
+        let mut bytes = sample_sqlite();
+        bytes[3 * 512 + 8..3 * 512 + 10].copy_from_slice(&0xFFFFu16.to_be_bytes());
+        corrupt(&bytes, "cell 0 points outside its page");
+        let mut bytes = sample_sqlite();
+        bytes[6 * 512 + 8..6 * 512 + 12].copy_from_slice(&7u32.to_be_bytes());
+        corrupt(&bytes, "page 7 appears twice in one b-tree — a cycle");
+        let mut bytes = sample_sqlite();
+        bytes[7 * 512..7 * 512 + 4].copy_from_slice(&8u32.to_be_bytes());
+        corrupt(&bytes, "overflow page 8 appears twice");
+        let mut bytes = sample_sqlite();
+        bytes.truncate(13 * 512);
+        corrupt(
+            &bytes,
+            "file is truncated (page 14 extends past the end of the file)",
+        );
+        let mut bytes = sample_sqlite();
+        bytes[28..32].copy_from_slice(&5u32.to_be_bytes());
+        corrupt(&bytes, "page 7 is outside the 5-page file");
+        // a root page that is not a b-tree page at all
+        let objects = [SqlObject::table(
+            "t",
+            "CREATE TABLE t (x)",
+            vec![vec![Val::Int(1)]],
+        )];
+        let mut bytes = sqlite_db(&objects);
+        bytes[512] = 0x00;
+        let err = sqlite_render(&bytes).unwrap_err();
+        assert_eq!(
+            err,
+            "sqlite: corrupt (page 2 has unknown b-tree type 0x00) — while reading table `t`"
+        );
+    }
+
+    #[test]
+    fn sqlite_row_cap_and_page_budget_report_lower_bounds() {
+        let rows = (1..=1005).map(|i| vec![Val::Null, Val::Int(i)]).collect();
+        let objects = [
+            SqlObject::table("t", "CREATE TABLE t (id INTEGER PRIMARY KEY, n)", rows)
+                .rows_per_page(32),
+        ];
+        let text = sqlite_render(&sqlite_db(&objects)).unwrap();
+        assert!(text.contains("### `t` (1000+ rows)\n"), "{text}");
+        assert!(text.contains("(5 of 1000+ rows shown)\n"), "{text}");
+        assert!(!text.contains("| 1001 |"), "{text}");
+        // a page budget spent on the schema leaves the tables unread but
+        // reported; spent mid-walk it caps the count
+        let bytes = sample_sqlite();
+        let err = sqlite_text_from(&mut std::io::Cursor::new(&bytes), 1).unwrap_err();
+        assert_eq!(err, SQLITE_OVER_BUDGET);
+        let text = sqlite_text_from(&mut std::io::Cursor::new(&bytes), 3).unwrap();
+        assert!(
+            text.contains("### `users` (0+ rows)\n(no rows)\n"),
+            "{text}"
+        );
+        let text = sqlite_text_from(&mut std::io::Cursor::new(&bytes), 5).unwrap();
+        assert!(
+            text.contains("### `users` (3+ rows)\n| id | name | score | data | note |\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn sqlite_mutated_and_truncated_files_never_panic() {
+        // deterministic bit-flips and truncations over a valid database:
+        // every outcome is a rendered text or an error message
+        let bytes = sample_sqlite();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut ok, mut err) = (0, 0);
+        for round in 0..4000u32 {
+            let mut copy = bytes.clone();
+            if round % 10 == 0 {
+                copy.truncate((next() as usize) % copy.len());
+            } else {
+                for _ in 0..=round % 3 {
+                    let at = next() as usize % copy.len();
+                    copy[at] ^= 1 << (next() % 8);
+                }
+            }
+            match sqlite_render(&copy) {
+                Ok(text) => {
+                    ok += 1;
+                    assert!(text.starts_with("# SQLite 3 Database"), "{text}");
+                }
+                Err(e) => {
+                    err += 1;
+                    assert!(
+                        e.starts_with("sqlite:") || e.starts_with("not a SQLite"),
+                        "{e}"
+                    );
+                }
+            }
+        }
+        assert!(
+            ok > 0 && err > 0,
+            "mutated files render ({ok}) or error ({err})"
+        );
+    }
+
+    #[test]
+    fn sqlite_table_shape_reads_the_ddl() {
+        let shape = table_shape(
+            "CREATE TABLE main.t (id INTEGER PRIMARY KEY AUTOINCREMENT, \"first name\" VARCHAR(20) NOT NULL, \
+             price DECIMAL(10, 2) DEFAULT 0, [bracket] TEXT, `tick` INTEGER, -- trailing comment\n extra REAL)",
+        );
+        assert_eq!(
+            shape.columns,
+            ["id", "first name", "price", "bracket", "tick", "extra"]
+        );
+        assert_eq!(shape.rowid_alias, Some(0));
+        assert_eq!(shape.pk, [0]);
+        assert!(!shape.without_rowid);
+
+        let shape =
+            table_shape("CREATE TABLE t2 (a INT, b TEXT, PRIMARY KEY (b COLLATE NOCASE DESC, a))");
+        assert_eq!(shape.columns, ["a", "b"]);
+        assert_eq!(shape.pk, [1, 0]);
+        assert_eq!(shape.rowid_alias, None);
+
+        let shape = table_shape(
+            "CREATE TABLE t3 (a INTEGER NOT NULL, b TEXT, CONSTRAINT \"pk name\" PRIMARY KEY(a ASC))",
+        );
+        assert_eq!(shape.pk, [0]);
+        assert_eq!(shape.rowid_alias, Some(0));
+
+        let shape = table_shape(
+            "CREATE TABLE t4 (a INTEGER PRIMARY KEY DESC, b, UNIQUE(a, b), CHECK (a > 0))",
+        );
+        assert_eq!(shape.pk, [0]);
+        assert_eq!(shape.rowid_alias, None);
+
+        let shape = table_shape(
+            "CREATE TABLE \"my table\" (\"c,d\" TEXT DEFAULT ',', e TEXT) WITHOUT ROWID",
+        );
+        assert_eq!(shape.columns, ["c,d", "e"]);
+        assert!(shape.without_rowid);
+        assert!(!table_shape("CREATE TABLE t (x)").without_rowid);
+        assert_eq!(table_shape("CREATE TABLE x").columns, Vec::<String>::new());
+        assert_eq!(table_shape("").columns, Vec::<String>::new());
+
+        // rows store the primary key first; the alias never applies there
+        let wr = TableShape {
+            columns: vec!["c".into(), "a".into(), "b".into()],
+            without_rowid: true,
+            pk: vec![2, 1],
+            rowid_alias: None,
+        };
+        assert_eq!(record_order(&wr, 3), [2, 1, 0]);
+        assert_eq!(
+            render_row(
+                &[SqlValue::Int(1), SqlValue::Int(2), SqlValue::Int(3)],
+                0,
+                &wr
+            ),
+            ["3", "2", "1"]
+        );
+        let rowid = TableShape {
+            columns: vec!["id".into(), "v".into()],
+            rowid_alias: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_row(&[SqlValue::Null, SqlValue::Text("x|y".into())], 42, &rowid),
+            ["42", "x\\|y"]
+        );
+        assert_eq!(render_row(&[], 7, &rowid), ["7", "NULL"]);
+        let plain = TableShape::default();
+        assert_eq!(
+            render_row(&[SqlValue::Blob(5), SqlValue::Cut], 0, &plain),
+            ["<blob 5 bytes>", "…"]
+        );
+    }
+
+    #[test]
+    fn sqlite_tables_cap_at_50_and_nameless_columns_fall_back_to_coln() {
+        // the virtual table and the nameless-column table lead the schema
+        // so both render inside the 50-table cap; 53 more regular tables
+        // overflow it and produce the truncation notice
+        let mut objects: Vec<SqlObject> = vec![
+            SqlObject::other(
+                "table",
+                "fts",
+                "fts",
+                "CREATE VIRTUAL TABLE fts USING fts5(a)",
+            ),
+            SqlObject::table("nosql", "", vec![vec![Val::Int(9), Val::text("z")]]),
+        ];
+        objects.extend((1..=53).map(|i| {
+            SqlObject::table(
+                &format!("t{i:02}"),
+                &format!("CREATE TABLE t{i:02} (x)"),
+                vec![vec![Val::Int(i.into())]],
+            )
+        }));
+        let text = sqlite_render(&sqlite_db(&objects)).unwrap();
+        assert!(
+            text.contains("55 tables, 0 indexes, 0 views, 0 triggers\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("### `fts` (virtual table — its rows live in shadow tables)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("| col1 | col2 |\n| --- | --- |\n| 9 | z |\n"),
+            "{text}"
+        );
+        assert!(text.contains("### `t48` (1 rows)\n"), "{text}");
+        assert!(text.contains("… (5 more tables not shown)\n"), "{text}");
+        assert!(!text.contains("### `t49`"), "{text}");
     }
 }

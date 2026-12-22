@@ -88,5 +88,11 @@ required-features = ["test-util"]
 name = "untrusted_repo_gate"
 required-features = ["test-util"]
 
+# wp15_readers_contracts builds real OOXML/SQLite fixtures via the
+# test-util fixture module.
+[[test]]
+name = "wp15_readers_contracts"
+required-features = ["test-util"]
+
 [lints]
 workspace = true

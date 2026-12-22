@@ -87,8 +87,10 @@ fn read_hand_def(default_hashes: bool) -> HandDef {
             "Read a file. Returns numbered lines. Use offset/limit for ranges, `outline: true` \
              for a compact symbol table (LSP or structural scan), or `symbol: \"Name\"` to read \
              just one symbol's span.{hash_note} Directories return a shallow listing. PDFs return \
-             extracted text; zip/jar/apk/whl and tar/tar.gz archives list their members, and \
-             archive_entry reads one member."
+             extracted text; xlsx workbooks render every sheet as a table, docx documents their \
+             headings, lists, tables and footnotes; sqlite/sqlite3/db files render their schema \
+             and sample rows; other zip/jar/apk/whl and tar/tar.gz archives list their members, \
+             and archive_entry reads one raw member."
         ),
         parameters: json!({
             "type": "object",
@@ -770,7 +772,12 @@ fn read_blocking(
         .and_then(|mut f| f.read(&mut head))
         .unwrap_or(0);
     let kind = crate::readers::classify(&head[..head_len]);
-    if archive_entry.is_some() && matches!(kind, crate::readers::Kind::Other) {
+    if archive_entry.is_some()
+        && matches!(
+            kind,
+            crate::readers::Kind::Other | crate::readers::Kind::Sqlite
+        )
+    {
         return ToolOutput::err(format!(
             "read {}: archive_entry was given, but the file has no zip/tar/gzip \
              signature — it is not an archive",
@@ -783,6 +790,7 @@ fn read_blocking(
         crate::readers::Kind::Gzip | crate::readers::Kind::Tar => {
             return read_tar(path, kind, meta, offset, limit, archive_entry, spill);
         }
+        crate::readers::Kind::Sqlite => return read_sqlite(path, offset, limit, spill),
         crate::readers::Kind::Other => {}
     }
 
@@ -974,11 +982,10 @@ fn render_extracted(
         let pointer = spill.park(&text).ok();
         let mut excerpt: String = text.chars().take(20_000).collect();
         excerpt.push('\n');
-        let mut out = render_window(
-            offset.saturating_sub(1),
-            &excerpt.lines().map(str::to_string).collect::<Vec<_>>(),
-            excerpt.lines().count(),
-        );
+        let lines: Vec<String> = excerpt.lines().map(str::to_string).collect();
+        let start = offset.saturating_sub(1);
+        let window: Vec<String> = lines.iter().skip(start).take(limit).cloned().collect();
+        let mut out = render_window(start, &window, lines.len());
         match pointer {
             Some(ptr) => {
                 out.push_str(&format!(
@@ -1031,9 +1038,11 @@ fn read_pdf(
     }
 }
 
-/// ZIP family: no `archive_entry` → member listing; with one → that
-/// member's text. Archives are NOT minted into the ledger (they are
-/// not edit targets).
+/// ZIP family: an Office Open XML container (xlsx workbook, docx
+/// document) read as itself renders semantically; otherwise no
+/// `archive_entry` → member listing, with one → that member's raw text
+/// (also for xlsx/docx: an explicit member always reads raw). Archives
+/// are NOT minted into the ledger (they are not edit targets).
 fn read_zip(
     path: &std::path::Path,
     offset: usize,
@@ -1050,6 +1059,12 @@ fn read_zip(
         Err(e) => return ToolOutput::err(format!("read {}: {e}", path.display())),
     };
     let Some(entry) = entry else {
+        if let Some(rendered) = read_ooxml(path, &dir, &mut file) {
+            return match rendered {
+                Ok((text, label)) => render_extracted(text, label, offset, limit, spill),
+                Err(e) => ToolOutput::err(format!("read {}: {e}", path.display())),
+            };
+        }
         return ToolOutput::ok(dir.listing());
     };
     match dir.read(&mut file, entry, MEMBER_CAP) {
@@ -1071,6 +1086,53 @@ fn read_zip(
                 spill,
             )
         }
+        Err(e) => ToolOutput::err(format!("read {}: {e}", path.display())),
+    }
+}
+
+/// An OOXML document inside a ZIP: a workbook when `xl/workbook.xml`
+/// is present (or an `.xlsx` with `xl/` parts), a document when
+/// `word/document.xml` is (or a `.docx` with `word/` parts); `None`
+/// for any other archive. The text comes with the label the excerpt
+/// trailer names.
+fn read_ooxml(
+    path: &std::path::Path,
+    dir: &crate::readers::ZipDir,
+    file: &mut std::fs::File,
+) -> Option<Result<(String, &'static str), String>> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let has_parts = |prefix: &str| dir.entries().iter().any(|e| e.name.starts_with(prefix));
+    let is_xlsx = dir.find("xl/workbook.xml").is_some() || (ext == "xlsx" && has_parts("xl/"));
+    let is_docx = dir.find("word/document.xml").is_some() || (ext == "docx" && has_parts("word/"));
+    if is_xlsx {
+        Some(crate::readers::xlsx_text(dir, file).map(|text| (text, "workbook")))
+    } else if is_docx {
+        Some(crate::readers::docx_text(dir, file).map(|text| (text, "document")))
+    } else {
+        None
+    }
+}
+
+/// SQLite database (`SQLite format 3` magic): header, schema DDL and
+/// per-table row counts with sample rows, parsed straight off the
+/// bytes — no SQL runs. Never minted into the ledger (not an edit
+/// target).
+fn read_sqlite(
+    path: &std::path::Path,
+    offset: usize,
+    limit: usize,
+    spill: &std::sync::Arc<crate::hands::Spill>,
+) -> ToolOutput {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return ToolOutput::err(format!("read {}: {e}", path.display())),
+    };
+    match crate::readers::sqlite_text(&mut file) {
+        Ok(text) => render_extracted(text, "database", offset, limit, spill),
         Err(e) => ToolOutput::err(format!("read {}: {e}", path.display())),
     }
 }
