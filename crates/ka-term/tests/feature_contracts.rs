@@ -996,6 +996,10 @@ fn input_layer_commands_stay_in_the_catalog() {
         themes.contains("default"),
         "the catalog teaches `default`: {themes}"
     );
+    assert!(
+        themes.contains("auto"),
+        "the catalog teaches `auto`: {themes}"
+    );
 }
 
 #[test]
@@ -1565,6 +1569,7 @@ fn plain_render_contract() {
         offset: 0,
         expanded: false,
         queued: 0,
+        edit: ka_term::tui::AskEdit::default(),
     };
     let rows = ask_lines(&ask);
     assert!(rows.contains(&"> 1. allow".to_string()), "{rows:?}");
@@ -1873,4 +1878,102 @@ fn hunks_bisect_and_race_slash_contracts() {
             "{name} must appear in slash catalog"
         );
     }
+}
+
+/// Inline image previews + OSC 11 / COLORFGBG auto theme contract: the
+/// zero-dependency protocol detection and encoders, the X11 background
+/// reply parser, and the auto theme resolution documented in README.
+#[test]
+fn image_preview_and_theme_auto_contract() {
+    use ka_engine::config::ImagePreviewMode as Mode;
+    use ka_term::color_depth::{colorfgbg_is_light, is_light_rgb, parse_osc11_response};
+    use ka_term::image_preview::{
+        ImageProtocol as P, detect_protocol, encode_iterm2, encode_kitty_png, encode_sixel_png,
+    };
+    use ka_term::theme::{DEFAULT_NAME, LIGHT_NAME, auto_theme};
+
+    let env = |table: &'static [(&'static str, &'static str)]| {
+        move |key: &str| {
+            table
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_string())
+        }
+    };
+    assert_eq!(detect_protocol(Mode::Auto, false, env(&[])), P::None);
+    assert_eq!(
+        detect_protocol(Mode::Auto, false, env(&[("KITTY_WINDOW_ID", "1")])),
+        P::Kitty
+    );
+    assert_eq!(
+        detect_protocol(Mode::Auto, false, env(&[("TERM_PROGRAM", "iTerm.app")])),
+        P::ITerm2
+    );
+    assert_eq!(
+        detect_protocol(Mode::Auto, false, env(&[("TERM", "foot-sixel")])),
+        P::Sixel
+    );
+    assert_eq!(detect_protocol(Mode::Sixel, true, env(&[])), P::None);
+    assert_eq!(detect_protocol(Mode::Off, false, env(&[])), P::None);
+
+    // Encoders frame the three protocols (PNG decoder covered by unit
+    // tests; a minimal 1×1 RGBA PNG exercises the real path here).
+    let tiny = ka_term::image_preview::b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+    )
+    .unwrap();
+    assert!(
+        encode_kitty_png(&tiny, 1, 1, 7)
+            .unwrap()
+            .starts_with("\x1b_Ga=T,f=100,i=7,")
+    );
+    assert!(encode_iterm2(&tiny, 1, 1).starts_with("\x1b]1337;File=inline=1;"));
+    assert!(
+        encode_sixel_png(&tiny, (320, 180))
+            .unwrap()
+            .starts_with("\x1bP\"1;1;1;1")
+    );
+
+    // COLORFGBG / OSC 11 resolution: light background -> essence-light
+    assert_eq!(colorfgbg_is_light(Some("15;0")), Some(false));
+    assert_eq!(colorfgbg_is_light(Some("0;15")), Some(true));
+    let white = parse_osc11_response("\x1b]11;rgb:ffff/ffff/ffff\x07").unwrap();
+    assert!(is_light_rgb(white.0, white.1, white.2));
+    assert_eq!(auto_theme(Some("15;0"), Some(white)), LIGHT_NAME);
+    assert_eq!(auto_theme(Some("15;0"), None), DEFAULT_NAME);
+}
+
+/// Ask modal argument editing contract: the stub surfaces still
+/// serialize a PendingAsk answer as a plain Command::Answer without
+/// edited_args, while an ask carrying args exposes the edit lane.
+#[test]
+fn ask_edited_args_wire_contract() {
+    use ka_protocol::{AskId, AskQuestion, Command};
+    let q = AskQuestion {
+        text: "run?".into(),
+        options: vec!["allow".into(), "deny".into()],
+        detail: None,
+        args: Some(serde_json::json!({"command": "ls"})),
+    };
+    let wire = serde_json::to_string(&q).unwrap();
+    assert!(wire.contains("\"args\":{\"command\":\"ls\"}"));
+    let plain: AskQuestion =
+        serde_json::from_str(r#"{"text":"ok?","options":["allow","deny"]}"#).unwrap();
+    assert_eq!(plain.args, None);
+    let answer = Command::Answer {
+        question: AskId("q1".into()),
+        choice: 0,
+        edited_args: Some(serde_json::json!({"command": "pwd"})),
+    };
+    let wire = serde_json::to_string(&answer).unwrap();
+    assert!(wire.contains("\"edited_args\":{\"command\":\"pwd\"}"));
+    let legacy: Command = serde_json::from_str(r#"{"type":"answer","question":"q1","choice":0}"#)
+        .unwrap_or_else(|e| panic!("legacy answer wire: {e}"));
+    assert!(matches!(
+        legacy,
+        Command::Answer {
+            edited_args: None,
+            ..
+        }
+    ));
 }

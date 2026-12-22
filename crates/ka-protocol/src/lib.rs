@@ -314,6 +314,12 @@ pub struct AskQuestion {
     /// options. Additive: absent in older strands, never required.
     #[serde(default)]
     pub detail: Option<String>,
+    /// Optional structured tool arguments associated with this ask so
+    /// surfaces can display or let the user edit them before approving
+    /// (the engine poses them for tool-approval asks only). Additive:
+    /// absent on older engines and non-tool asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<serde_json::Value>,
 }
 
 /// Surface → engine commands.
@@ -728,6 +734,11 @@ pub enum Command {
         question: AskId,
         /// Chosen option index.
         choice: usize,
+        /// Optional edited tool arguments supplied by the user before
+        /// approving. Ignored on deny; re-validated fail-closed by the
+        /// engine before execution. Additive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edited_args: Option<serde_json::Value>,
     },
 }
 
@@ -1187,6 +1198,12 @@ mod tests {
         roundtrip_command(Command::Answer {
             question: AskId("q1".into()),
             choice: 0,
+            edited_args: None,
+        });
+        roundtrip_command(Command::Answer {
+            question: AskId("q1".into()),
+            choice: 0,
+            edited_args: Some(serde_json::json!({"command": "ls"})),
         });
         roundtrip_command(Command::Tan {
             text: "why does the spill GC keep the newest file".into(),
@@ -1351,6 +1368,16 @@ mod tests {
                 text: "Proceed?".into(),
                 options: vec!["yes".into(), "no".into()],
                 detail: Some("--- a/f.rs\n+++ b/f.rs\n@@\n".into()),
+                args: None,
+            }],
+        });
+        roundtrip_event(Event::Ask {
+            id: AskId("q1".into()),
+            questions: vec![AskQuestion {
+                text: "Proceed?".into(),
+                options: vec!["yes".into(), "no".into()],
+                detail: None,
+                args: Some(serde_json::json!({"path": "src/lib.rs"})),
             }],
         });
         roundtrip_event(Event::ContextBreakdown {
@@ -1497,6 +1524,76 @@ mod tests {
             prompts: Vec::new(),
             disabled: Vec::new(),
         });
+    }
+
+    /// `AskQuestion.args` and `Command::Answer.edited_args` are additive:
+    /// absent on the wire they read as `None`, `None` never serializes,
+    /// and a present value round-trips byte-identically.
+    #[test]
+    fn ask_args_and_edited_args_are_additive() {
+        let legacy: Event = from_line(
+            r#"{"type":"ask","id":"ask-1","questions":[{"text":"run?","options":["allow","deny"]}]}"#,
+        )
+        .unwrap();
+        let Event::Ask { questions, .. } = &legacy else {
+            panic!("expected an ask: {legacy:?}");
+        };
+        assert_eq!(questions[0].args, None);
+        assert_eq!(questions[0].detail, None);
+        // None is omitted: older surfaces see the shape they always saw
+        let wire = to_line(&legacy).unwrap();
+        assert!(!wire.contains("args"), "{wire}");
+
+        let with_args = Event::Ask {
+            id: AskId("ask-2".into()),
+            questions: vec![AskQuestion {
+                text: "run?".into(),
+                options: vec!["allow".into(), "deny".into()],
+                detail: None,
+                args: Some(serde_json::json!({"command": "cargo test"})),
+            }],
+        };
+        let wire = to_line(&with_args).unwrap();
+        assert!(
+            wire.contains(r#""args":{"command":"cargo test"}"#),
+            "{wire}"
+        );
+        roundtrip_event(with_args);
+
+        let legacy_answer: Command =
+            from_line(r#"{"type":"answer","question":"ask-1","choice":0}"#).unwrap();
+        assert!(
+            matches!(
+                legacy_answer,
+                Command::Answer {
+                    choice: 0,
+                    edited_args: None,
+                    ..
+                }
+            ),
+            "{legacy_answer:?}"
+        );
+        let plain = to_line(&Command::Answer {
+            question: AskId("ask-1".into()),
+            choice: 0,
+            edited_args: None,
+        })
+        .unwrap();
+        assert_eq!(
+            plain,
+            "{\"type\":\"answer\",\"question\":\"ask-1\",\"choice\":0}\n"
+        );
+        let edited = to_line(&Command::Answer {
+            question: AskId("ask-1".into()),
+            choice: 0,
+            edited_args: Some(serde_json::json!({"path": "b.rs"})),
+        })
+        .unwrap();
+        assert!(
+            edited.contains(r#""edited_args":{"path":"b.rs"}"#),
+            "{edited}"
+        );
+        roundtrip_command(from_line(&edited).unwrap());
     }
 
     #[test]

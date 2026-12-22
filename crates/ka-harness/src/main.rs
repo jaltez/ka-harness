@@ -1841,6 +1841,20 @@ are file-edited only"
             }
         }
         "tui.notify_unfocused" => cfg.tui.notify_unfocused = Some(parse_bool(key, value)?),
+        "tui.image_preview" => {
+            cfg.tui.image_preview = Some(match value {
+                "auto" => ka_engine::config::ImagePreviewMode::Auto,
+                "kitty" => ka_engine::config::ImagePreviewMode::Kitty,
+                "iterm2" => ka_engine::config::ImagePreviewMode::Iterm2,
+                "sixel" => ka_engine::config::ImagePreviewMode::Sixel,
+                "off" => ka_engine::config::ImagePreviewMode::Off,
+                other => {
+                    return Err(format!(
+                        "-- tui.image_preview: expected auto|kitty|iterm2|sixel|off, got {other:?}"
+                    ));
+                }
+            });
+        }
         "tui.diff_dock" => cfg.tui.diff_dock = Some(parse_bool(key, value)?),
         "tui.diff_budget_lines" => cfg.tui.diff_budget_lines = Some(parse_value(key, value)?),
         "tools.max_parallel" => {
@@ -2330,6 +2344,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "tui.notify_unfocused",
     "tui.diff_dock",
     "tui.diff_budget_lines",
+    "tui.image_preview",
     "tools.max_parallel",
     "tools.bash.background_after_ms",
     "tools.bash.output_filter",
@@ -2484,6 +2499,14 @@ fn config_get(cfg: &Config, key: &str) -> Result<String, String> {
             .map(|v| v.join(","))
             .unwrap_or_else(|| "(default)".into())),
         "tui.notify_unfocused" => Ok(cfg.tui.notify_unfocused.unwrap_or(false).to_string()),
+        "tui.image_preview" => Ok(match cfg.effective_image_preview() {
+            ka_engine::config::ImagePreviewMode::Auto => "auto",
+            ka_engine::config::ImagePreviewMode::Kitty => "kitty",
+            ka_engine::config::ImagePreviewMode::Iterm2 => "iterm2",
+            ka_engine::config::ImagePreviewMode::Sixel => "sixel",
+            ka_engine::config::ImagePreviewMode::Off => "off",
+        }
+        .to_string()),
         "tui.diff_dock" => Ok(cfg.effective_diff_dock().to_string()),
         "tui.diff_budget_lines" => Ok(cfg
             .tui
@@ -3729,6 +3752,7 @@ async fn run_headless(
                 .send(Command::Answer {
                     question: id.clone(),
                     choice: deny_choice(questions),
+                    edited_args: None,
                 })
                 .await
                 .map_err(|_| "engine closed during ask")?;
@@ -7468,6 +7492,7 @@ mod audit_fix_tests {
             text: "proceed?".to_string(),
             options: opts.iter().map(|s| s.to_string()).collect(),
             detail: None,
+            args: None,
         };
         assert_eq!(deny_choice(&[ask(&["allow once", "always", "deny"])]), 2);
         assert_eq!(deny_choice(&[ask(&["allow", "deny"])]), 1);
@@ -8266,6 +8291,7 @@ mod wp04b_config_keys_tests {
             ("sandbox.net_deny_domains", "evil.example"),
             ("sandbox.protect_git_internals", "false"),
             ("tui.theme", "solarized"),
+            ("tui.image_preview", "sixel"),
             ("tui.title", "false"),
             ("tui.osc_resume", "false"),
             ("tui.status_line", "model,diff,cost"),
@@ -8320,6 +8346,7 @@ mod wp04b_config_keys_tests {
             ("sandbox.net_deny_domains", "evil.example"),
             ("sandbox.protect_git_internals", "false"),
             ("tui.theme", "solarized"),
+            ("tui.image_preview", "sixel"),
             ("tui.title", "false"),
             ("tui.osc_resume", "false"),
             ("tui.status_line", "model,diff,cost"),
@@ -8355,6 +8382,7 @@ mod wp04b_config_keys_tests {
         assert!(apply_config_key(&mut cfg, "guards.spend_usd", "-1").is_err());
         assert!(apply_config_key(&mut cfg, "tui.status_line", "bogus").is_err());
         assert!(apply_config_key(&mut cfg, "tui.notify_on", "bogus").is_err());
+        assert!(apply_config_key(&mut cfg, "tui.image_preview", "bogus").is_err());
         assert!(apply_config_key(&mut cfg, "routing.escalate.on", "vibes").is_err());
         assert!(apply_config_key(&mut cfg, "routing.escalate.return_on", "always").is_err());
         assert!(apply_config_key(&mut cfg, "history.persistence", "forever").is_err());

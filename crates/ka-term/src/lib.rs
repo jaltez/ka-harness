@@ -14,6 +14,7 @@ pub mod fx;
 pub mod ghost;
 pub mod git;
 pub mod icons;
+pub mod image_preview;
 pub mod keys;
 pub mod markdown;
 pub mod mermaid;

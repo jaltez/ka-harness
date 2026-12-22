@@ -508,6 +508,7 @@ async fn run_bare_turn(
                                 .send(ka_protocol::Command::Answer {
                                     question: id.clone(),
                                     choice,
+                                    edited_args: None,
                                 })
                                 .await
                                 .ok();

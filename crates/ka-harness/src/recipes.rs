@@ -257,6 +257,7 @@ async fn execute_steps(rendered: &[String]) -> Result<ExitCode, String> {
                     .send(ka_protocol::Command::Answer {
                         question: id.clone(),
                         choice: crate::deny_choice(questions),
+                        edited_args: None,
                     })
                     .await
                     .map_err(|_| "engine closed during ask")?;

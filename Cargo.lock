@@ -1191,6 +1191,7 @@ name = "ka-term"
 version = "0.15.2"
 dependencies = [
  "crossterm",
+ "flate2",
  "futures-util",
  "ignore",
  "ka-engine",
@@ -1198,6 +1199,7 @@ dependencies = [
  "ka-sandbox",
  "ka-strand",
  "ratatui",
+ "rustix",
  "serde_json",
  "tokio",
  "toml",

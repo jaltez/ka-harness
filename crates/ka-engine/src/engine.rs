@@ -7614,6 +7614,7 @@ async fn run_tui_race(ctx: &mut Ctx, prompt: String, models: Vec<String>, verify
                             .send(Command::Answer {
                                 question: id,
                                 choice: crate::hands::teams::deny_choice(&questions),
+                                edited_args: None,
                             })
                             .await;
                     }
@@ -7920,6 +7921,7 @@ async fn engine_ask(
                 text: question,
                 options,
                 detail: None,
+                args: None,
             }],
         })
         .await
@@ -7930,7 +7932,7 @@ async fn engine_ask(
                 match maybe {
                     None => return None,
                     Some(Command::Abort) => return None,
-                    Some(Command::Answer { question: q, choice }) if q == id => {
+                    Some(Command::Answer { question: q, choice, .. }) if q == id => {
                         return Some(choice);
                     }
                     // answered asks own the channel until they resolve:
@@ -12740,6 +12742,7 @@ mod tests {
             .send(Command::Answer {
                 question: ask_id,
                 choice: 0,
+                edited_args: None,
             })
             .await
             .unwrap();
@@ -12850,6 +12853,7 @@ mod tests {
             .send(Command::Answer {
                 question: ask_id,
                 choice: 1,
+                edited_args: None,
             })
             .await
             .unwrap();
@@ -14240,6 +14244,7 @@ mod contract_e2e_tests {
                             .send(Command::Answer {
                                 question: id.clone(),
                                 choice,
+                                edited_args: None,
                             })
                             .await;
                     }
@@ -14656,6 +14661,7 @@ require_human_approval = ["bash"]
             .send(Command::Answer {
                 question: ask_id,
                 choice: 1,
+                edited_args: None,
             })
             .await
             .unwrap();

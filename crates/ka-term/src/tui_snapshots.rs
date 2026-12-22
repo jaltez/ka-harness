@@ -201,6 +201,8 @@ fn draw(state: &mut RenderInput, (term_w, term_h): (u16, u16)) -> Buffer {
                 state.input.vim.label(),
                 ghost_suggestion(&input_snapshot, cursor, &mut state.mention_cache)
                     .map(|g| g.suffix(&input_snapshot)),
+                None,
+                &std::cell::Cell::new(None),
             );
         })
         .expect("a TestBackend draw never fails")
@@ -1410,6 +1412,7 @@ fn ask(question: &str, detail: Option<String>, selected: usize) -> PendingAsk {
         offset: 0,
         expanded: false,
         queued: 0,
+        edit: AskEdit::default(),
     }
 }
 

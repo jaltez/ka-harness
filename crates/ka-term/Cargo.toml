@@ -19,9 +19,14 @@ ka-strand = { workspace = true }
 toml = { workspace = true }
 tokio = { workspace = true }
 unicode-width = { workspace = true }
+# WP-14: the Ask modal's inline JSON argument editor (serde_json) and the
+# sixel image preview's pure-Rust PNG inflate (flate2). Both already sit
+# in the binary graph through ka-engine.
+serde_json = { workspace = true }
+flate2 = { workspace = true }
+# WP-14: the terminal-background probe (OSC 11) waits on /dev/tty with a
+# deadline through rustix's safe `poll` (crossterm already links rustix).
+rustix = { workspace = true, features = ["event", "fs"] }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-serde_json = { workspace = true }

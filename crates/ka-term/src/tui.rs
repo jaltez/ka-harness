@@ -2449,6 +2449,9 @@ fn pane(chunk: ratatui::layout::Rect, mode: FrameMode) -> ratatui::layout::Rect 
 /// left — except in the `d` pager, where the detail takes the whole
 /// body and the question and the options step aside.
 fn ask_geometry(ask: &PendingAsk, width: usize, max_rows: usize) -> (usize, usize, usize) {
+    if ask.edit.editing {
+        return ask_edit_geometry(ask, width, max_rows);
+    }
     let Some(detail) = ask.detail.as_deref() else {
         let opts = ask.options.len();
         let question = wrap_rows(&ask.question, width).len();
@@ -2472,6 +2475,36 @@ fn ask_geometry(ask: &PendingAsk, width: usize, max_rows: usize) -> (usize, usiz
         budget,
         ask_detail_lines(detail, budget >= 3, width).len(),
     )
+}
+
+/// The edit-mode geometry at `width` × `max_rows`: the question keeps
+/// at most half the rows (never the last one), the error line (when
+/// set) takes one, and the editor window gets the rest. `total` is the
+/// draft's row count after wrapping.
+fn ask_edit_geometry(ask: &PendingAsk, width: usize, max_rows: usize) -> (usize, usize, usize) {
+    let err = usize::from(ask.edit.err.is_some());
+    let question = wrap_rows(&ask.question, width).len();
+    let q_room = question.min(max_rows.saturating_sub(err + 1) / 2).max(1);
+    let budget = max_rows.saturating_sub(q_room + err).max(1);
+    let total = ask_edit_rows(&ask.edit.buf, width).len();
+    (q_room, budget, total)
+}
+
+/// Pin a freshly opened editor's window (`top` still `None`) where the
+/// renderer shows it; a pinned window is left alone.
+fn ask_editor_pin(ask: &mut PendingAsk, width: usize, budget: usize) {
+    if ask.edit.editing && ask.edit.top.is_none() {
+        let (row, _) = ask_edit_cursor(&ask.edit.buf, width, ask.edit.cursor);
+        ask.edit.keep_visible(row, budget);
+    }
+}
+
+/// The editor window's first row for the ask as it stands: `top`
+/// pinned or following the cursor, so a draft opened at its end, or a
+/// window that shrank (a resize), always shows the cursor.
+fn ask_edit_window_top(ask: &PendingAsk, width: usize, budget: usize) -> usize {
+    let (row, _) = ask_edit_cursor(&ask.edit.buf, width, ask.edit.cursor);
+    ask_edit_top(ask.edit.top, row, budget)
 }
 
 /// The detail's visible rows: the window starting `offset` rows into
@@ -2533,6 +2566,24 @@ fn ask_modal_body(
         .take(q_room)
         .map(|r| TuiLine::from(Span::styled(r.text, strong)))
         .collect();
+    if ask.edit.editing {
+        // the editor window: the draft's rows from `top`, then the
+        // save error in red — the options step aside while editing
+        rows.extend(
+            ask_edit_rows(&ask.edit.buf, width)
+                .into_iter()
+                .skip(ask_edit_window_top(ask, width, budget))
+                .take(budget)
+                .map(|(_, r, _)| TuiLine::from(r.text)),
+        );
+        if let Some(err) = &ask.edit.err {
+            rows.push(TuiLine::from(Span::styled(
+                trunc_cols(err, width),
+                Style::new().fg(crate::palette::ERR),
+            )));
+        }
+        return rows;
+    }
     if let Some(detail) = &ask.detail {
         rows.extend(ask_detail_window(detail, ask.offset, budget, width));
     }
@@ -2577,12 +2628,63 @@ fn ask_width(area_w: u16) -> usize {
     80.min(area_w).saturating_sub(4) as usize
 }
 
+/// One key in the argument editor. Every key is consumed (`None`): the
+/// draft takes printable characters, ⏎ a newline, Tab two spaces;
+/// ←/→ move by a character, ↑/↓ by a line, Home/End to the line's
+/// ends, PageUp/PageDown by ten lines; Backspace/Delete remove; Ctrl+S
+/// or Ctrl+⏎ validate and save; Esc leaves the editor, keeping a
+/// saved edit. The window follows the cursor inside `budget` rows of
+/// `width` columns — the same geometry the renderer uses.
+fn ask_edit_key(
+    ask: &mut PendingAsk,
+    raw: crossterm::event::KeyEvent,
+    width: usize,
+    budget: usize,
+) {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let save = matches!(
+        (raw.code, raw.modifiers),
+        (KeyCode::Char('s'), KeyModifiers::CONTROL) | (KeyCode::Enter, KeyModifiers::CONTROL)
+    );
+    if save {
+        ask.edit.save();
+        return;
+    }
+    let (line, col) = ask.edit.line_col();
+    let key = modal_key(raw);
+    match key.code {
+        KeyCode::Esc => ask.edit.cancel(),
+        KeyCode::Left => ask.edit.cursor = ask.edit.cursor.saturating_sub(1),
+        KeyCode::Right => ask.edit.cursor = (ask.edit.cursor + 1).min(ask.edit.buf.chars().count()),
+        KeyCode::Up => ask.edit.move_to(line.saturating_sub(1), col),
+        KeyCode::Down => ask.edit.move_to(line + 1, col),
+        KeyCode::Home => ask.edit.move_to(line, 0),
+        KeyCode::End => ask.edit.move_to(line, usize::MAX),
+        KeyCode::PageUp => ask.edit.move_to(line.saturating_sub(10), col),
+        KeyCode::PageDown => ask.edit.move_to(line + 10, col),
+        KeyCode::Enter => ask.edit.insert('\n'),
+        KeyCode::Tab => {
+            ask.edit.insert(' ');
+            ask.edit.insert(' ');
+        }
+        KeyCode::Backspace => ask.edit.backspace(),
+        KeyCode::Delete => ask.edit.delete(),
+        KeyCode::Char(c) => ask.edit.insert(c),
+        _ => {}
+    }
+    if ask.edit.editing {
+        let (row, _) = ask_edit_cursor(&ask.edit.buf, width, ask.edit.cursor);
+        ask.edit.keep_visible(row, budget);
+    }
+}
+
 /// One key on the ask on screen. `Some(choice)` is an answer to send;
 /// `None` left the lane alone or only moved its view. Arrows move the
 /// selection, ⏎/space confirm it, `1-9` pick directly, and Esc denies
 /// — except inside the `d` pager, where it backs out to the question
 /// first: a full-screen diff must not turn a habitual Esc into a deny.
-/// `j`/`k` and PgUp/PgDn page the detail inside its `shown` rows.
+/// `j`/`k` and PgUp/PgDn page the detail inside its `shown` rows. `e`
+/// opens the argument editor when the ask carries arguments.
 fn ask_key(
     ask: &mut PendingAsk,
     code: crossterm::event::KeyCode,
@@ -2610,6 +2712,7 @@ fn ask_key(
                 return Some(idx);
             }
         }
+        KeyCode::Char('e') if ask.edit.can_edit() => ask.edit.begin(),
         KeyCode::Char('d') if ask.detail.is_some() => {
             ask.expanded = !ask.expanded;
             ask.offset = 0;
@@ -2647,6 +2750,13 @@ fn ask_hints(ask: &PendingAsk, scrollable: bool) -> &'static [(&'static str, &'s
         ("⏎", "confirm"),
         ("esc", "deny"),
     ];
+    const BASE_EDIT: &[(&str, &str)] = &[
+        ("↑↓", "select"),
+        ("1-9", "pick"),
+        ("⏎", "confirm"),
+        ("esc", "deny"),
+        ("e", "edit args"),
+    ];
     const WITH_DIFF: &[(&str, &str)] = &[
         ("↑↓", "select"),
         ("1-9", "pick"),
@@ -2655,18 +2765,50 @@ fn ask_hints(ask: &PendingAsk, scrollable: bool) -> &'static [(&'static str, &'s
         ("pgdn/pgup · j/k", "diff"),
         ("d", "expand"),
     ];
+    const WITH_DIFF_EDIT: &[(&str, &str)] = &[
+        ("↑↓", "select"),
+        ("1-9", "pick"),
+        ("⏎", "confirm"),
+        ("esc", "deny"),
+        ("pgdn/pgup · j/k", "diff"),
+        ("d", "expand"),
+        ("e", "edit args"),
+    ];
     const PAGER: &[(&str, &str)] = &[
         ("↑↓", "select"),
         ("⏎", "confirm"),
         ("d / esc", "back"),
         ("pgdn/pgup · j/k", "diff"),
     ];
-    if ask.expanded {
+    const EDITING: &[(&str, &str)] = &[("ctrl+s · ctrl+⏎", "save"), ("esc", "cancel edit")];
+    let editable = ask.edit.can_edit();
+    if ask.edit.editing {
+        EDITING
+    } else if ask.expanded {
         PAGER
     } else if scrollable {
-        WITH_DIFF
+        if editable { WITH_DIFF_EDIT } else { WITH_DIFF }
+    } else if editable {
+        BASE_EDIT
     } else {
         BASE
+    }
+}
+
+/// The ask's title: the brand and "permission", an `[edited]` badge
+/// once a saved edit replaces the arguments, and the queue depth.
+fn ask_title(ask: &PendingAsk) -> String {
+    let edited = if ask.edit.saved.is_some() {
+        " [edited]"
+    } else {
+        ""
+    };
+    match ask.queued {
+        0 => format!(" {} permission{edited} ", crate::icons::brand()),
+        n => format!(
+            " {} permission{edited} · {n} queued ",
+            crate::icons::brand()
+        ),
     }
 }
 
@@ -4532,6 +4674,9 @@ pub struct PendingAsk {
     /// answered one at a time, never auto-denied: a second `Event::Ask`
     /// while one is open queues here instead of orphaning the first.
     pub queued: usize,
+    /// The inline argument editor (`e`): what the call carries, the
+    /// draft while editing, and the validated replacement once saved.
+    pub edit: AskEdit,
 }
 
 impl PendingAsk {
@@ -4548,8 +4693,216 @@ impl PendingAsk {
             offset: 0,
             expanded: false,
             queued: 0,
+            edit: AskEdit {
+                args: question.args.clone(),
+                ..AskEdit::default()
+            },
         }
     }
+
+    /// The answer `choice` sends for this ask: the option, plus the
+    /// saved edit (`Command::Answer.edited_args`) when there is one.
+    fn answer(&self, choice: usize) -> Command {
+        Command::Answer {
+            question: self.id.clone(),
+            choice,
+            edited_args: self.edit.saved.clone(),
+        }
+    }
+}
+
+/// The Ask modal's inline argument editor. The engine poses a tool
+/// approval with the call's arguments (`AskQuestion.args`); `e` opens
+/// them here as pretty-printed JSON, Ctrl+S validates the draft into
+/// `saved` (the engine re-validates fail-closed before anything runs),
+/// and Esc leaves the editor without touching the ask.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AskEdit {
+    /// The call's arguments as posed — `Some` is what offers `e`.
+    pub args: Option<serde_json::Value>,
+    /// The editor is open and owns the keyboard.
+    pub editing: bool,
+    /// The draft (JSON text).
+    pub buf: String,
+    /// Cursor: a char index into `buf`.
+    pub cursor: usize,
+    /// First editor row on screen (visual rows, after wrapping);
+    /// `None` while the window still ends at the cursor row (the state
+    /// `begin` opens in).
+    pub top: Option<usize>,
+    /// Why the last save was refused — shown inline, editing continues.
+    pub err: Option<String>,
+    /// A saved, validated JSON object: what the answer carries as
+    /// `edited_args`.
+    pub saved: Option<serde_json::Value>,
+}
+
+impl AskEdit {
+    /// Whether `e` has anything to open (a tool-approval ask).
+    pub fn can_edit(&self) -> bool {
+        self.args.is_some()
+    }
+
+    /// Open the editor on the current arguments (the saved edit when
+    /// there is one), cursor at the end.
+    pub fn begin(&mut self) {
+        let Some(current) = self.saved.clone().or_else(|| self.args.clone()) else {
+            return;
+        };
+        self.buf = ask_pretty(&current);
+        self.cursor = self.buf.chars().count();
+        self.top = None;
+        self.err = None;
+        self.editing = true;
+    }
+
+    /// Leave the editor: the draft is dropped, a saved edit stays.
+    pub fn cancel(&mut self) {
+        self.editing = false;
+        self.err = None;
+    }
+
+    /// Validate the draft: a JSON object becomes the saved edit and the
+    /// editor closes; anything else is an inline error and editing
+    /// continues. Returns whether the save landed.
+    pub fn save(&mut self) -> bool {
+        match serde_json::from_str::<serde_json::Value>(&self.buf) {
+            Ok(value) if value.is_object() => {
+                self.saved = Some(value);
+                self.editing = false;
+                self.err = None;
+                true
+            }
+            Ok(_) => {
+                self.err = Some("edited arguments must be a JSON object".to_string());
+                false
+            }
+            Err(e) => {
+                self.err = Some(format!("invalid JSON: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Byte offset of the cursor.
+    fn byte(&self) -> usize {
+        self.buf
+            .char_indices()
+            .nth(self.cursor)
+            .map_or(self.buf.len(), |(at, _)| at)
+    }
+
+    /// `(line, column)` of the cursor: the line's index among
+    /// `buf`'s lines, the column in chars within that line.
+    fn line_col(&self) -> (usize, usize) {
+        let (row, col) = cursor_row_col(&self.buf, self.cursor);
+        (row, col)
+    }
+
+    /// Move the cursor to `col` of `line` (clamped to the line's end).
+    fn move_to(&mut self, line: usize, col: usize) {
+        let mut start = 0usize;
+        for (i, l) in self.buf.split('\n').enumerate() {
+            if i == line {
+                self.cursor = start + col.min(l.chars().count());
+                return;
+            }
+            start += l.chars().count() + 1;
+        }
+        self.cursor = self.buf.chars().count();
+    }
+
+    fn insert(&mut self, c: char) {
+        let at = self.byte();
+        self.buf.insert(at, c);
+        self.cursor += 1;
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let end = self.byte();
+        let start = self.buf[..end]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(at, _)| at);
+        self.buf.replace_range(start..end, "");
+        self.cursor -= 1;
+    }
+
+    fn delete(&mut self) {
+        let at = self.byte();
+        if at >= self.buf.len() {
+            return;
+        }
+        let end = self.buf[at..]
+            .char_indices()
+            .nth(1)
+            .map_or(self.buf.len(), |(i, _)| at + i);
+        self.buf.replace_range(at..end, "");
+    }
+
+    /// Pin the window so visual row `cursor_row` stays inside it.
+    fn keep_visible(&mut self, cursor_row: usize, budget: usize) {
+        self.top = Some(ask_edit_top(self.top, cursor_row, budget));
+    }
+}
+
+/// The editor window's first row out of [`AskEdit::top`] for a cursor
+/// on visual row `cursor_row` in a `budget`-row window: `None` ends
+/// the window at the cursor; a pinned top moves only when the cursor
+/// would leave the window.
+fn ask_edit_top(top: Option<usize>, cursor_row: usize, budget: usize) -> usize {
+    let budget = budget.max(1);
+    match top {
+        None => cursor_row.saturating_sub(budget - 1),
+        Some(top) if cursor_row < top => cursor_row,
+        Some(top) if cursor_row >= top + budget => cursor_row + 1 - budget,
+        Some(top) => top,
+    }
+}
+
+/// The arguments as the editor shows them: pretty JSON, two-space
+/// indents. Unserializable input (never, for parsed JSON) reads as `{}`.
+fn ask_pretty(value: &serde_json::Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// The editor's visual rows: every logical line of `buf` wrapped at
+/// `width`, flattened in order. `(line index, the row, the visual index
+/// where that line's rows start)` lets the cursor map its `(line,
+/// column)` onto a row and a column on screen.
+fn ask_edit_rows(buf: &str, width: usize) -> Vec<(usize, VisualRow, usize)> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    let mut visual = 0usize;
+    for (line, text) in buf.split('\n').enumerate() {
+        let rows = wrap_rows(text, width);
+        for row in rows {
+            out.push((line, row, visual));
+        }
+        visual = out.len();
+    }
+    out
+}
+
+/// The cursor's `(visual row, column)` among [`ask_edit_rows`]: the
+/// row holding the cursor's column and the column's offset inside it.
+fn ask_edit_cursor(buf: &str, width: usize, cursor: usize) -> (usize, usize) {
+    let width = width.max(1);
+    let (line, col) = cursor_row_col(buf, cursor);
+    let text = buf.split('\n').nth(line).unwrap_or("");
+    let rows = ask_edit_rows(buf, width);
+    let base = rows
+        .iter()
+        .find(|(l, _, _)| *l == line)
+        .map_or(0, |(_, _, v)| *v);
+    let row = wrap_rows(text, width);
+    let within = visual_cursor_row(&row, col);
+    let start = row[within].start;
+    let x = (col - start).min(width - 1);
+    (base + within, x)
 }
 
 /// Agent summaries injected by the CLI for `/agents` (ka-term stays
@@ -6143,6 +6496,45 @@ type TuiTerminal = ratatui::Terminal<ThemeBackend>;
 struct ThemeBackend {
     inner: ratatui::backend::CrosstermBackend<std::io::BufWriter<std::io::Stdout>>,
     scratch: Vec<(u16, u16, ratatui::buffer::Cell)>,
+    // What `render` wants drawn as an inline image this frame (an
+    // `/image` preview): the sequence and the cell rect it was laid out
+    // for. `None` = no image on screen.
+    inline_slot: std::rc::Rc<std::cell::Cell<Option<InlineImage>>>,
+    // What the terminal currently shows: a frame re-emits the image
+    // only after a clear, a move, or a change of content.
+    emitted: Option<InlineImage>,
+    // Where ratatui last left the cursor (None = hidden). An image
+    // write hides and moves it; it is put back afterwards.
+    cursor: Option<ratatui::layout::Position>,
+}
+
+/// An inline image the backend draws after a frame: a terminal
+/// graphics sequence (kitty APC, iTerm2 `OSC 1337`, sixel DCS) placed
+/// at a reserved cell rectangle. ratatui's own cells there stay the
+/// frame's — the image is a layer the terminal composes on top — so
+/// its diff state is never touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineImage {
+    /// The rectangle the image fills (the preview frame's inner area).
+    pub rect: ratatui::layout::Rect,
+    /// The graphics-protocol sequence.
+    pub seq: std::sync::Arc<str>,
+}
+
+/// The image id ka places its one inline preview under (kitty): the
+/// delete-on-close command names it, so nothing else on screen is touched.
+pub const IMAGE_ID: u32 = 137;
+
+/// Emit the clear-on-close sequence for a protocol: kitty keeps an
+/// image as a layer of its own (redrawing cells does not remove it),
+/// iTerm2 and sixel images live in the cells a full repaint rewrites.
+fn clear_inline_image(protocol: crate::image_preview::ImageProtocol) {
+    use std::io::Write as _;
+    if protocol == crate::image_preview::ImageProtocol::Kitty {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(crate::image_preview::kitty_delete(IMAGE_ID).as_bytes());
+        let _ = out.flush();
+    }
 }
 
 impl ratatui::backend::Backend for ThemeBackend {
@@ -6181,10 +6573,14 @@ impl ratatui::backend::Backend for ThemeBackend {
     }
 
     fn hide_cursor(&mut self) -> std::io::Result<()> {
+        self.cursor = None;
         self.inner.hide_cursor()
     }
 
     fn show_cursor(&mut self) -> std::io::Result<()> {
+        // ratatui sets the position right after showing; keep the last
+        // known one until it does
+        self.cursor = self.cursor.or(Some(ratatui::layout::Position::ORIGIN));
         self.inner.show_cursor()
     }
 
@@ -6196,10 +6592,14 @@ impl ratatui::backend::Backend for ThemeBackend {
         &mut self,
         position: P,
     ) -> std::io::Result<()> {
-        self.inner.set_cursor_position(position)
+        self.cursor = Some(position.into());
+        self.inner
+            .set_cursor_position(self.cursor.unwrap_or(ratatui::layout::Position::ORIGIN))
     }
 
     fn clear(&mut self) -> std::io::Result<()> {
+        // a cleared screen shows no image: the next frame places it again
+        self.emitted = None;
         self.inner.clear()
     }
 
@@ -6212,8 +6612,48 @@ impl ratatui::backend::Backend for ThemeBackend {
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        ratatui::backend::Backend::flush(&mut self.inner)
+        ratatui::backend::Backend::flush(&mut self.inner)?;
+        // the inline image rides after the frame's cells and cursor,
+        // raw: the cursor is hidden and parked on the rect, the image
+        // is written, and the cursor goes back where ratatui put it
+        let want = self.inline_slot.take();
+        if want != self.emitted {
+            use std::io::Write as _;
+            if let Some(bytes) = inline_image_bytes(want.as_ref(), self.cursor) {
+                let mut out = std::io::stdout().lock();
+                let _ = out.write_all(bytes.as_bytes());
+                let _ = out.flush();
+            }
+            self.emitted = want;
+        }
+        Ok(())
     }
+}
+
+/// What one inline-image change writes to the terminal: hide the
+/// cursor, park it on the rect's first cell, emit the sequence, then
+/// put the cursor back where ratatui left it (shown again when it was
+/// visible). `None` when there is nothing to write — no image and a
+/// hidden cursor.
+fn inline_image_bytes(
+    image: Option<&InlineImage>,
+    cursor: Option<ratatui::layout::Position>,
+) -> Option<String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if let Some(image) = image {
+        let _ = write!(
+            out,
+            "\x1b[?25l\x1b[{};{}H{}",
+            image.rect.y + 1,
+            image.rect.x + 1,
+            image.seq
+        );
+    }
+    if let Some(pos) = cursor {
+        let _ = write!(out, "\x1b[{};{}H\x1b[?25h", pos.y + 1, pos.x + 1);
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// How long a busy turn batches redraws: the spinner's own frame step.
@@ -6285,7 +6725,12 @@ pub async fn run(
     let bindings = crate::keys::Bindings::resolve(surface.keybindings())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let mut startup_notes: Vec<String> = Vec::new();
-    if let Some(name) = &tui.theme {
+    let (startup_theme, auto_osc11_probe) = startup_theme_setting(
+        tui.theme.as_deref(),
+        std::env::var("COLORFGBG").ok().as_deref(),
+        auto_theme_probe_allowed(false),
+    );
+    if let Some(name) = &startup_theme {
         match crate::theme::load(
             name,
             &session_cwd,
@@ -6326,6 +6771,9 @@ pub async fn run(
             std::io::stdout(),
         )),
         scratch: Vec::new(),
+        inline_slot: std::rc::Rc::new(std::cell::Cell::new(None)),
+        emitted: None,
+        cursor: None,
     }) {
         Ok(t) => t,
         Err(e) => {
@@ -6366,6 +6814,7 @@ pub async fn run(
         let _ = std::io::Write::write_all(&mut std::io::stdout(), b"\x1b[?1007h");
         let _ = std::io::Write::flush(&mut std::io::stdout());
     }
+    let inline_slot = terminal.backend().inline_slot.clone();
     let result = app(
         &mut terminal,
         &mut commands,
@@ -6387,6 +6836,8 @@ pub async fn run(
         diff_budget_lines,
         session_cwd.clone(),
         surface,
+        auto_osc11_probe,
+        inline_slot,
     )
     .await;
     let _ = crossterm::execute!(
@@ -6436,6 +6887,127 @@ fn theme_picker(cwd: &std::path::Path) -> Modal {
     Modal::Theme { names, selected }
 }
 
+/// Startup theme resolution from `[tui] theme`:
+/// `(theme name to load now, whether an OSC 11 probe follows the first
+/// frame)`. An explicit `"auto"` checks `COLORFGBG` instantly and, on
+/// an interactive color TTY, refines it with OSC 11 after the first
+/// frame; an unset theme checks `COLORFGBG` alone (zero startup cost,
+/// `essence-light` on a light terminal); any other name loads as is.
+fn startup_theme_setting(
+    theme: Option<&str>,
+    colorfgbg: Option<&str>,
+    probe_allowed: bool,
+) -> (Option<String>, bool) {
+    match theme {
+        Some(crate::theme::AUTO_NAME) => (
+            Some(crate::theme::auto_theme(colorfgbg, None).to_string()),
+            probe_allowed,
+        ),
+        Some(name) => (Some(name.to_string()), false),
+        None => {
+            let light = crate::color_depth::colorfgbg_is_light(colorfgbg) == Some(true);
+            (light.then(|| crate::theme::LIGHT_NAME.to_string()), false)
+        }
+    }
+}
+
+/// How long the post-first-frame / `/theme auto` OSC 11 probe waits.
+const OSC11_PROBE_TIMEOUT: Duration = Duration::from_millis(60);
+
+/// Whether an OSC 11 background probe may run: interactive stdin and
+/// stdout, `NO_COLOR` unset, and not in `/plain`.
+fn auto_theme_probe_allowed(plain_mode: bool) -> bool {
+    use std::io::IsTerminal;
+    crate::color_depth::osc11_probe_allowed(
+        std::env::var("NO_COLOR").ok().as_deref(),
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        plain_mode,
+    )
+}
+
+/// Ask the terminal for its background color (`OSC 11`) and read the
+/// reply from `/dev/tty` with a strict deadline. Called only where
+/// crossterm's event reader is not polling stdin (after the first
+/// frame before the select loop, or inside a key handler), so the
+/// reply is consumed here and never reaches the composer as keys.
+#[cfg(unix)]
+fn probe_osc11(timeout: Duration) -> Option<(u16, u16, u16)> {
+    use rustix::event::{PollFd, PollFlags};
+    use rustix::fs::{Mode, OFlags};
+    let mut out = std::io::stdout();
+    std::io::Write::write_all(&mut out, crate::color_depth::OSC11_QUERY).ok()?;
+    std::io::Write::flush(&mut out).ok()?;
+    let fd = rustix::fs::open(
+        "/dev/tty",
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let deadline = Instant::now() + timeout;
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let millis = i32::try_from(remaining.as_millis().max(1)).unwrap_or(i32::MAX);
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        match rustix::event::poll(&mut fds, millis) {
+            Ok(0) => return None,
+            Ok(_) => {
+                if !fds[0].revents().intersects(PollFlags::IN) {
+                    return None;
+                }
+            }
+            Err(e) if e == rustix::io::Errno::INTR => continue,
+            Err(_) => return None,
+        }
+        let mut chunk = [0u8; 64];
+        match rustix::io::read(&fd, &mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e == rustix::io::Errno::INTR || e == rustix::io::Errno::AGAIN => continue,
+            Err(_) => return None,
+        }
+        let text = String::from_utf8_lossy(&buf);
+        if let Some(rgb) = crate::color_depth::parse_osc11_response(&text) {
+            return Some(rgb);
+        }
+        if buf.len() >= 512 {
+            return None;
+        }
+        // a complete terminator with an unparsable payload stops early
+        if buf.contains(&0x07) || buf.windows(2).any(|w| w == b"\x1b\\") {
+            return None;
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn probe_osc11(_timeout: Duration) -> Option<(u16, u16, u16)> {
+    None
+}
+
+/// Resolve and apply the automatic theme for `/theme auto`: COLORFGBG
+/// gives the instant answer; on an interactive TTY outside `/plain`
+/// with NO_COLOR unset, a 60 ms OSC 11 probe refines it.
+fn apply_auto_theme(
+    transcript: &mut Transcript,
+    cwd: &std::path::Path,
+    plain_mode: bool,
+) -> Result<String, String> {
+    let colorfgbg = std::env::var("COLORFGBG").ok();
+    let probed = if auto_theme_probe_allowed(plain_mode) {
+        probe_osc11(OSC11_PROBE_TIMEOUT)
+    } else {
+        None
+    };
+    let name = crate::theme::auto_theme(colorfgbg.as_deref(), probed);
+    apply_theme(name, transcript, cwd)?;
+    Ok(format!("theme · auto · {}", crate::theme::label(name)))
+}
+
 /// Load and apply a theme by name for `/theme` and the picker. Notes
 /// ride the transcript; `default` resolves to `essence-dark`.
 fn apply_theme(
@@ -6480,9 +7052,20 @@ async fn app(
     // the resolved config chain: the read-only panels (/hooks,
     // /permissions, /doctor) print the same layers the engine loaded
     surface: crate::theme::SurfaceConfig,
+    // `[tui] theme = "auto"` on an interactive color TTY: probe OSC 11
+    // once after the first frame (never before it — zero ready_ms cost)
+    auto_osc11_probe: bool,
+    // where `render` publishes the inline image each frame and the
+    // backend picks it up at flush (an `/image` preview)
+    inline_slot: std::rc::Rc<std::cell::Cell<Option<InlineImage>>>,
 ) -> std::io::Result<(Exit, Option<String>, Option<String>)> {
     use crossterm::event::{Event as TermEvent, KeyCode, KeyModifiers};
     let _ = agents.clone();
+    // `[tui] image_preview`: how (and whether) attached images preview
+    let image_preview_mode = surface.config.effective_image_preview();
+    // an explicit `[tui] theme = "auto"` runs the OSC 11 probe once,
+    // after the first frame is on screen (never delaying ready_ms)
+    let mut pending_osc11 = auto_osc11_probe;
 
     let mut scroll: Option<usize> = None;
     let mut transcript = Transcript::default();
@@ -6573,6 +7156,10 @@ async fn app(
     // and image-path pastes; each staging drops an `[Image #N]` chip
     // at the caret and the chips order the outgoing parts on send
     let mut pending_images: Vec<ka_protocol::ImagePart> = Vec::new();
+    // the inline preview on screen (`/image preview [N]`, or the peek
+    // right after staging): never captures input — the next key closes
+    // it and is handled as usual
+    let mut image_peek: Option<ImagePeek> = None;
     let mut sidebar = SidebarState {
         cwd: shorten_cwd(&std::env::current_dir().unwrap_or_default()),
         // branch detection is a git subprocess — run it off the first
@@ -6872,6 +7459,8 @@ async fn app(
                             ghost_suggestion(&input_snapshot, cursor, &mut mention_cache)
                                 .map(|g| g.suffix(&input_snapshot))
                         }),
+                    image_peek.as_ref(),
+                    &inline_slot,
                 );
             })?;
 
@@ -6888,6 +7477,26 @@ async fn app(
             }
             dirty = false;
             last_draw = Some(Instant::now());
+            if pending_osc11 {
+                pending_osc11 = false;
+                if let Some((r, g, b)) = probe_osc11(OSC11_PROBE_TIMEOUT) {
+                    let want = if crate::color_depth::is_light_rgb(r, g, b) {
+                        crate::theme::LIGHT_NAME
+                    } else {
+                        crate::theme::DEFAULT_NAME
+                    };
+                    if let Ok(theme) = crate::theme::load(
+                        want,
+                        &session_cwd,
+                        crate::theme::surface_trusted(&session_cwd),
+                    ) {
+                        crate::theme::apply(Some(&theme));
+                        needs_repaint = true;
+                        dirty = true;
+                        continue;
+                    }
+                }
+            }
         }
 
         tokio::select! {
@@ -6903,6 +7512,9 @@ async fn app(
                     if key.kind == crossterm::event::KeyEventKind::Release {
                         continue;
                     }
+                    // the inline image preview closes on any key, and
+                    // the key goes on to whatever it would have done
+                    dismiss_image_peek(&mut image_peek, &mut needs_repaint);
                     // Ctrl+C, ahead of every other capture (asks, modals,
                     // popups all swallow chars): busy aborts the run; a
                     // reverse search is cancelled; a non-empty input is
@@ -6949,6 +7561,7 @@ async fn app(
                     // Ask dialog captures input first — the whole ask lane
                     // moves here: answering advances to the next waiting ask
                     if let Some(ask) = pending.as_mut() {
+                        let raw = key;
                         let key = modal_key(key);
                         // the same window the renderer gives the detail:
                         // the transcript pane's rows less the WARN frame
@@ -6958,15 +7571,31 @@ async fn app(
                             view_rows,
                             pinned_todos_h(busy, &sidebar.todos, FrameMode::of(term_w, term_h)),
                         );
-                        let (_, budget, total) =
-                            ask_geometry(ask, ask_width(tx_width.get()), max_rows);
+                        let width = ask_width(tx_width.get());
+                        let (_, budget, total) = ask_geometry(ask, width, max_rows);
+                        // the argument editor owns every key while it is
+                        // open: nothing reaches the option list, and no
+                        // key can answer or deny from inside it
+                        if ask.edit.editing {
+                            ask_edit_key(ask, raw, width, budget);
+                            continue;
+                        }
                         if let Some(choice) = ask_key(ask, key.code, budget, total) {
-                            let id = ask.id.clone();
+                            let answer = ask.answer(choice);
+                            let edited = ask.edit.saved.is_some();
                             let label = ask.options.get(choice).cloned().unwrap_or_default();
                             next_ask(&mut pending, &mut ask_queue);
-                            transcript.push_separated(Line::Info(format!("· {label}")));
-                            let _ =
-                                commands.send(Command::Answer { question: id, choice }).await;
+                            transcript.push_separated(Line::Info(if edited {
+                                format!("· {label} · edited args")
+                            } else {
+                                format!("· {label}")
+                            }));
+                            let _ = commands.send(answer).await;
+                        } else {
+                            // the editor just opened (`e`): pin its window
+                            // where the renderer shows it, so the first
+                            // moves scroll only at the window's edge
+                            ask_editor_pin(ask, width, budget);
                         }
                         continue;
                     }
@@ -9107,7 +9736,12 @@ async fn app(
                                     }
                                     Some(name) => {
                                         let cwd = PLAN_CWD.get().cloned().unwrap_or_default();
-                                        match apply_theme(name, &mut transcript, &cwd) {
+                                        let result = if name == crate::theme::AUTO_NAME {
+                                            apply_auto_theme(&mut transcript, &cwd, plain_mode)
+                                        } else {
+                                            apply_theme(name, &mut transcript, &cwd)
+                                        };
+                                        match result {
                                             Ok(note) => {
                                                 needs_repaint = true;
                                                 pop_toast(&mut toast, note);
@@ -9235,6 +9869,9 @@ async fn app(
                             // nothing color-coded.
                             if text.trim() == "/plain" {
                                 plain_mode = !plain_mode;
+                                // no graphics under /plain: a preview on
+                                // screen goes with the decorated view
+                                dismiss_image_peek(&mut image_peek, &mut needs_repaint);
                                 needs_repaint = true;
                                 transcript.push_separated(Line::Info(if plain_mode {
                                     "plain view on — transcript as plain text, \
@@ -9343,6 +9980,50 @@ async fn app(
                                 continue;
                             }
                             // /image: stage an attachment instead of a prompt
+                            // /image preview [N]: draw a staged image inline
+                            // (default: the last one staged) through the
+                            // terminal's graphics protocol
+                            if text.trim() == "/image preview" || text.starts_with("/image preview ") {
+                                let arg = text
+                                    .trim()
+                                    .strip_prefix("/image preview")
+                                    .map(str::trim)
+                                    .filter(|a| !a.is_empty());
+                                let index = match arg {
+                                    None => pending_images.len(),
+                                    Some(n) => match n.parse::<usize>() {
+                                        Ok(n) => n,
+                                        Err(_) => {
+                                            transcript.push_separated(Line::Warn(
+                                                "usage: /image preview [N]".into(),
+                                            ));
+                                            continue;
+                                        }
+                                    },
+                                };
+                                let term = terminal
+                                    .size()
+                                    .map(|s| (s.width, s.height))
+                                    .unwrap_or((80, 24));
+                                let env = |key: &str| std::env::var(key).ok();
+                                match image_peek_for(
+                                    &pending_images,
+                                    index,
+                                    image_preview_mode,
+                                    plain_mode,
+                                    term,
+                                    env,
+                                ) {
+                                    Ok(peek) => {
+                                        dismiss_image_peek(&mut image_peek, &mut needs_repaint);
+                                        transcript.push_separated(Line::Info(text.clone()));
+                                        image_peek = Some(peek);
+                                        dirty = true;
+                                    }
+                                    Err(note) => transcript.push_separated(Line::Info(note)),
+                                }
+                                continue;
+                            }
                             if text.starts_with("/image ") || text == "/image" {
                                 match handle_image_command(&text, &mut pending_images) {
                                     Some(Ok(note)) => {
@@ -9353,6 +10034,21 @@ async fn app(
                                         input.cursor = 0;
                                         input.insert_str(&image_chip(pending_images.len()));
                                         pop_toast(&mut toast, note);
+                                        // best effort: the image draws
+                                        // inline right away where the
+                                        // terminal can show it
+                                        dismiss_image_peek(&mut image_peek, &mut needs_repaint);
+                                        let term = terminal
+                                            .size()
+                                            .map(|s| (s.width, s.height))
+                                            .unwrap_or((80, 24));
+                                        image_peek = staged_image_peek(
+                                            &pending_images,
+                                            image_preview_mode,
+                                            plain_mode,
+                                            term,
+                                        );
+                                        needs_repaint = false;
                                     }
                                     Some(Err(e)) => {
                                         transcript.push_separated(Line::Info(e));
@@ -9392,6 +10088,21 @@ async fn app(
                                         pop_toast(&mut toast, note);
                                         // the staged slot drops its chip at the caret
                                         input.insert_str(&image_chip(pending_images.len()));
+                                        // best effort: the pasted image
+                                        // draws inline right away where the
+                                        // terminal can show it
+                                        dismiss_image_peek(&mut image_peek, &mut needs_repaint);
+                                        let term = terminal
+                                            .size()
+                                            .map(|s| (s.width, s.height))
+                                            .unwrap_or((80, 24));
+                                        image_peek = staged_image_peek(
+                                            &pending_images,
+                                            image_preview_mode,
+                                            plain_mode,
+                                            term,
+                                        );
+                                        needs_repaint = false;
                                     }
                                     Err(e) => transcript.push_separated(Line::Info(e)),
                                 }
@@ -11350,6 +12061,10 @@ async fn app(
             }
         }
     }
+    // a preview still on screen must not outlive the alt screen: clear
+    // it now (kitty keeps an image as a layer the alt-screen exit
+    // leaves behind)
+    dismiss_image_peek(&mut image_peek, &mut needs_repaint);
     let exit = exit.unwrap_or(Exit::Quit);
     // TUI-07: the armed handoff captures the dump text; run() prints it
     // once the terminal is back on the primary screen in cooked mode
@@ -12371,6 +13086,153 @@ fn image_part_from_path(path: &std::path::Path) -> Result<ka_protocol::ImagePart
     image_part_from_bytes(&bytes).map_err(|e| format!("image {}: {e}", path.display()))
 }
 
+/// The inline preview on screen: a staged image drawn through the
+/// terminal's graphics protocol (`/image preview [N]`, or the peek
+/// right after `/image <path>` / `/clip`). It never captures input —
+/// the next key closes it and is handled as usual.
+#[derive(Debug, Clone)]
+pub struct ImagePeek {
+    /// The staged image (1-based).
+    pub index: usize,
+    /// Its media type, as the magic bytes say.
+    pub media_type: &'static str,
+    /// Pixel dimensions from the header.
+    pub dims: (u32, u32),
+    /// The protocol the sequence speaks (and what closes it).
+    pub protocol: crate::image_preview::ImageProtocol,
+    /// The graphics sequence, laid out for `cells`.
+    pub seq: std::sync::Arc<str>,
+    /// The cells the image fills.
+    pub cells: (u16, u16),
+}
+
+/// A staged image previews on its own (`/image <path>`, `/clip`) only
+/// up to this payload size (base64 bytes): a larger one keeps its chip
+/// and toast, and `/image preview` still draws it on request.
+pub const IMAGE_PEEK_AUTO_B64: usize = 1024 * 1024;
+
+/// The preview frame for a peek: centered in `area` — the frame (its
+/// border and padding around the image, widened to carry its title)
+/// and the inner rectangle the image fills (centered in the frame's
+/// inner area). `None` when the image does not fit; a title may clip.
+pub fn image_peek_rect(
+    peek: &ImagePeek,
+    area: ratatui::layout::Rect,
+) -> Option<(ratatui::layout::Rect, ratatui::layout::Rect)> {
+    let image_w = peek.cells.0.saturating_add(4);
+    let height = peek.cells.1.saturating_add(4);
+    let title_w = u16::try_from(image_peek_title(peek).chars().count()).unwrap_or(u16::MAX);
+    let frame = centered(image_w.max(title_w.saturating_add(2)), height, area);
+    if frame.width < image_w || frame.height < height {
+        return None;
+    }
+    Some((
+        frame,
+        ratatui::layout::Rect {
+            x: frame.x + 2 + (frame.width.saturating_sub(image_w)) / 2,
+            y: frame.y + 2,
+            width: peek.cells.0,
+            height: peek.cells.1,
+        },
+    ))
+}
+
+/// The preview frame's title: `image #N · WxH · protocol`.
+pub fn image_peek_title(peek: &ImagePeek) -> String {
+    use crate::image_preview::ImageProtocol;
+    let protocol = match peek.protocol {
+        ImageProtocol::Kitty => "kitty",
+        ImageProtocol::ITerm2 => "iterm2",
+        ImageProtocol::Sixel => "sixel",
+        ImageProtocol::None => "off",
+    };
+    format!(
+        " image #{} · {}×{} · {} · any key closes ",
+        peek.index, peek.dims.0, peek.dims.1, protocol
+    )
+}
+
+/// Build the inline preview of staged image `index` (1-based) for a
+/// `term`-sized terminal: the protocol is detected from `env` (never
+/// under `/plain`), the image's header gives its size, and the room is
+/// at most 60 columns and half the rows the frame leaves free. `Err`
+/// is the note to print when this terminal — or this image — cannot
+/// preview.
+pub fn image_peek_for(
+    images: &[ka_protocol::ImagePart],
+    index: usize,
+    mode: ka_engine::config::ImagePreviewMode,
+    plain_mode: bool,
+    term: (u16, u16),
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<ImagePeek, String> {
+    use crate::image_preview::{self as preview, ImageProtocol};
+    let Some(part) = index.checked_sub(1).and_then(|i| images.get(i)) else {
+        return Err(format!(
+            "no image #{index} — `/image <path>` stages one (`/clip` pastes one)"
+        ));
+    };
+    if plain_mode {
+        return Err(
+            "inline previews are off in /plain — the attachment itself is unaffected".to_string(),
+        );
+    }
+    let protocol = preview::detect_protocol(mode, plain_mode, env);
+    if protocol == ImageProtocol::None {
+        return Err(format!(
+            "[Image #{index}] {} — this terminal shows no inline image protocol; \
+             set [tui] image_preview = \"kitty\" | \"iterm2\" | \"sixel\" to force one",
+            part.media_type
+        ));
+    }
+    let bytes = preview::b64decode(&part.data)?;
+    let dims = preview::image_dimensions(&bytes).ok_or_else(|| {
+        format!(
+            "[Image #{index}] {} — its dimensions cannot be read for a preview",
+            part.media_type
+        )
+    })?;
+    let media_type = sniff_image_bytes(&bytes).unwrap_or("image/*");
+    let max_cols = 60u16.min(term.0.saturating_sub(12)).max(1);
+    let max_rows = (term.1.saturating_sub(12) / 2).max(1);
+    let cells = preview::preview_cells(protocol, dims.0, dims.1, max_cols, max_rows);
+    let seq = preview::encode_inline(protocol, &bytes, cells, max_cols, max_rows, IMAGE_ID)?;
+    Ok(ImagePeek {
+        index,
+        media_type,
+        dims,
+        protocol,
+        seq: seq.into(),
+        cells,
+    })
+}
+
+/// The peek after a staging: the image just staged (`images`' last),
+/// when it is small enough to draw without a pause. Any refusal is
+/// silent here — the chip and toast already confirm the staging.
+fn staged_image_peek(
+    images: &[ka_protocol::ImagePart],
+    mode: ka_engine::config::ImagePreviewMode,
+    plain_mode: bool,
+    term: (u16, u16),
+) -> Option<ImagePeek> {
+    images
+        .last()
+        .filter(|part| part.data.len() <= IMAGE_PEEK_AUTO_B64)?;
+    let env = |key: &str| std::env::var(key).ok();
+    image_peek_for(images, images.len(), mode, plain_mode, term, env).ok()
+}
+
+/// Close the preview: the terminal's image goes away (kitty keeps it
+/// as a layer of its own) and the next frame repaints every cell, so
+/// whatever the image covered comes back.
+fn dismiss_image_peek(peek: &mut Option<ImagePeek>, needs_repaint: &mut bool) {
+    if let Some(open) = peek.take() {
+        clear_inline_image(open.protocol);
+        *needs_repaint = true;
+    }
+}
+
 /// Attach `/image <path>`: validate, stage, and confirm in the
 /// transcript. Returns `None` when the text is not an /image command.
 fn handle_image_command(
@@ -12892,7 +13754,9 @@ fn builtin_slash_commands() -> Vec<(String, String)> {
         ),
         (
             "/image".to_string(),
-            "attach an image [path] — drops an [Image #N] chip in the draft".to_string(),
+            "attach an image [path] — drops an [Image #N] chip in the draft; /image preview [N] \
+             draws a staged image inline (kitty / iTerm2 / sixel)"
+                .to_string(),
         ),
         ("/agents".to_string(), "list available agents".to_string()),
         (
@@ -12905,7 +13769,7 @@ fn builtin_slash_commands() -> Vec<(String, String)> {
         ),
         (
             "/theme".to_string(),
-            "switch the theme live: /theme [name|default]".to_string(),
+            "switch the theme live: /theme [name|default|auto]".to_string(),
         ),
         (
             "/style".to_string(),
@@ -16897,6 +17761,11 @@ fn render(
     // TUI-09: the ghost continuation at the caret, already resolved to
     // the not-yet-typed remainder (None = nothing to suggest)
     ghost: Option<String>,
+    // the inline image preview on screen: its frame is drawn here and
+    // its placement (sequence + cell rect) published to `inline_zone`
+    // for the backend to write after the frame (None = no preview)
+    image_peek: Option<&ImagePeek>,
+    inline_zone: &std::cell::Cell<Option<InlineImage>>,
 ) {
     use ratatui::layout::Constraint::{Length, Min};
     use ratatui::layout::Rect;
@@ -18826,10 +19695,7 @@ fn render(
             modal_area.height.saturating_sub(4) as usize,
         );
         let title = TuiLine::styled(
-            match ask.queued {
-                0 => format!(" {} permission ", crate::icons::brand()),
-                n => format!(" {} permission · {n} queued ", crate::icons::brand()),
-            },
+            ask_title(ask),
             Style::new()
                 .fg(crate::palette::WARN)
                 .add_modifier(Modifier::BOLD),
@@ -18840,6 +19706,22 @@ fn render(
                 .wrap(Wrap { trim: false }),
             rect,
         );
+        // the argument editor's hardware cursor: inside the frame's
+        // border and padding, on the question's rows, then the draft's
+        // window from `top` — the same arithmetic `ask_modal_body` lays
+        // the rows out with
+        if ask.edit.editing {
+            let width = width.saturating_sub(4) as usize;
+            let max_rows = modal_area.height.saturating_sub(4) as usize;
+            let (q_room, _, _) = ask_edit_geometry(ask, width, max_rows);
+            let (row, col) = ask_edit_cursor(&ask.edit.buf, width, ask.edit.cursor);
+            let (_, budget, _) = ask_edit_geometry(ask, width, max_rows);
+            let top = ask_edit_window_top(ask, width, budget);
+            let y = rect.y + 2 + q_room as u16 + row.saturating_sub(top) as u16;
+            if y < rect.bottom().saturating_sub(2) {
+                frame.set_cursor_position((rect.x + 2 + col as u16, y));
+            }
+        }
         let buf = frame.buffer_mut();
         drop_shadow(buf, rect);
         if rect.height >= 2 {
@@ -18849,6 +19731,50 @@ fn render(
                 rect.right().saturating_sub(2),
                 rect.bottom() - 1,
                 ask_hints(ask, total > budget),
+            );
+        }
+    }
+
+    // ── inline image preview: a frame the backend fills after the
+    // flush ── the image itself never passes through ratatui's cells:
+    // `render` reserves the rectangle (this frame, cleared beneath),
+    // publishes sequence + inner rect to the backend, and the backend
+    // writes it raw once the frame's cells and cursor are out
+    inline_zone.set(None);
+    if let Some(peek) = image_peek {
+        if let Some((rect, inner)) = image_peek_rect(peek, modal_area) {
+            frame.render_widget(ratatui::widgets::Clear, rect);
+            frame.render_widget(
+                Paragraph::new(TuiLine::raw("")).block(frame_block(
+                    TuiLine::styled(
+                        image_peek_title(peek),
+                        Style::new()
+                            .fg(crate::palette::ACCENT)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    crate::palette::ACCENT,
+                )),
+                rect,
+            );
+            drop_shadow(frame.buffer_mut(), rect);
+            inline_zone.set(Some(InlineImage {
+                rect: inner,
+                seq: peek.seq.clone(),
+            }));
+        } else {
+            // no room for the frame: say so, never draw over the chrome
+            let text = vec![TuiLine::raw(format!(
+                "[Image #{}] {} — the terminal is too small for an inline preview",
+                peek.index, peek.media_type
+            ))];
+            let width = 64.min(modal_area.width);
+            let rect = centered(width, 3, modal_area);
+            frame.render_widget(ratatui::widgets::Clear, rect);
+            frame.render_widget(
+                Paragraph::new(text)
+                    .block(modal_frame(" image "))
+                    .wrap(Wrap { trim: false }),
+                rect,
             );
         }
     }
@@ -19560,7 +20486,10 @@ pub(crate) fn help_modal_rows(width: usize) -> Vec<ratatui::text::Line<'static>>
             ("/search", "transcript hits with jump: /search <text>"),
             ("/copy", "copy a transcript block — ⏎, w saves to file"),
             ("/clip", "attach a clipboard image"),
-            ("/image", "attach an image [path]"),
+            (
+                "/image",
+                "attach an image [path] · /image preview [N] shows one inline",
+            ),
         ],
         key_style,
         width,
@@ -19582,7 +20511,10 @@ pub(crate) fn help_modal_rows(width: usize) -> Vec<ratatui::text::Line<'static>>
     rows(
         &mut text,
         &[
-            ("/theme", "switch the theme live: /theme [name|default]"),
+            (
+                "/theme",
+                "switch the theme live: /theme [name|default|auto]",
+            ),
             ("/style", "switch the output style: /style [name|off]"),
             ("/changelog", "what's new in this build"),
             ("/queue", "pending follow-ups — ⏎/d dequeues"),
@@ -21677,6 +22609,8 @@ mod tests {
                             false,
                             None,
                             None,
+                            None,
+                            &std::cell::Cell::new(None),
                         )
                     })
                     .unwrap();
@@ -21773,6 +22707,8 @@ mod tests {
                         false,
                         None,
                         None,
+                        None,
+                        &std::cell::Cell::new(None),
                     )
                 })
                 .unwrap();
@@ -21965,6 +22901,8 @@ mod tests {
                     false,
                     None,
                     None,
+                    None,
+                    &std::cell::Cell::new(None),
                 );
             })
             .unwrap();
@@ -22368,6 +23306,7 @@ mod tests {
             offset: 0,
             expanded: false,
             queued: 0,
+            edit: AskEdit::default(),
         };
         let (terminal, _, _) = draw_overlay(Some(&ask), None, None, None);
         let text: String = terminal
@@ -23997,6 +24936,7 @@ mod tests {
             offset: 0,
             expanded: false,
             queued: 0,
+            edit: AskEdit::default(),
         };
         let row = working_row(Some(&ask), Some(t0), now);
         let text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -25272,6 +26212,7 @@ mod tests {
                     text: (*q).to_string(),
                     options: vec!["allow".into(), "deny".into()],
                     detail: None,
+                    args: None,
                 })
                 .collect(),
         };
@@ -25362,6 +26303,7 @@ mod tests {
             offset: 0,
             expanded: false,
             queued: 0,
+            edit: AskEdit::default(),
         };
         let (width, max_rows) = (60usize, 12usize);
         let (q, budget, total) = ask_geometry(&base, width, max_rows);
@@ -25474,6 +26416,7 @@ mod tests {
         // a stacked ask names what waits behind it in its title row
         let stacked = PendingAsk {
             queued: 2,
+            edit: AskEdit::default(),
             ..base.clone()
         };
         assert_eq!(ask_hints(&stacked, false)[3], ("esc", "deny"));
@@ -28463,6 +29406,7 @@ mod tests {
             offset: 0,
             expanded: false,
             queued: 0,
+            edit: AskEdit::default(),
         };
         let rows = ask_modal_body(&ask, 40, 20);
         let text = |l: &ratatui::text::Line<'static>| {
@@ -28567,6 +29511,7 @@ mod tests {
             offset: 0,
             expanded: false,
             queued: 0,
+            edit: AskEdit::default(),
         };
         for max_rows in [6usize, 10, 20] {
             let rows = ask_modal_body(&ask, 76, max_rows);
@@ -28583,6 +29528,613 @@ mod tests {
                 .join("\n");
             assert!(text.contains("deny"), "{max_rows}: options lost: {text}");
         }
+    }
+
+    /// A tool-approval ask: one that carries the call's arguments.
+    fn tool_ask(args: serde_json::Value) -> PendingAsk {
+        PendingAsk {
+            id: AskId("a".into()),
+            question: "run `cargo test`?".into(),
+            options: vec![
+                "allow".into(),
+                "always".into(),
+                "session".into(),
+                "deny".into(),
+            ],
+            selected: 0,
+            detail: None,
+            offset: 0,
+            expanded: false,
+            queued: 0,
+            edit: AskEdit {
+                args: Some(args),
+                ..AskEdit::default()
+            },
+        }
+    }
+
+    fn raw_key(
+        code: crossterm::event::KeyCode,
+        mods: crossterm::event::KeyModifiers,
+    ) -> crossterm::event::KeyEvent {
+        crossterm::event::KeyEvent::new(code, mods)
+    }
+
+    /// `e` opens the argument editor on an ask that carries arguments:
+    /// the draft is the pretty JSON with the cursor at its end, the
+    /// footer offers the edit before and the save keys while it is
+    /// open. An ask without arguments (a loop gate, a sandbox grant)
+    /// offers nothing.
+    #[test]
+    fn ask_e_key_opens_the_argument_editor() {
+        use crossterm::event::KeyCode;
+        let mut ask = tool_ask(serde_json::json!({"command": "cargo test"}));
+        assert!(
+            ask_hints(&ask, false).contains(&("e", "edit args")),
+            "{:?}",
+            ask_hints(&ask, false)
+        );
+        assert_eq!(ask_key(&mut ask, KeyCode::Char('e'), 0, 0), None);
+        assert!(ask.edit.editing);
+        assert_eq!(ask.edit.buf, "{\n  \"command\": \"cargo test\"\n}");
+        assert_eq!(ask.edit.cursor, ask.edit.buf.chars().count());
+        assert_eq!(ask.edit.top, None, "the window ends at the cursor");
+        assert_eq!(
+            ask_edit_window_top(&ask, 60, 40),
+            0,
+            "a short draft shows from the top"
+        );
+        ask_editor_pin(&mut ask, 60, 40);
+        assert_eq!(ask.edit.top, Some(0));
+        let hints = ask_hints(&ask, false);
+        assert!(hints.contains(&("ctrl+s · ctrl+⏎", "save")), "{hints:?}");
+        assert!(hints.contains(&("esc", "cancel edit")), "{hints:?}");
+        assert!(!hints.contains(&("esc", "deny")), "{hints:?}");
+        // no arguments: `e` does nothing and is never advertised
+        let mut plain = tool_ask(serde_json::json!({}));
+        plain.edit = AskEdit::default();
+        assert_eq!(ask_key(&mut plain, KeyCode::Char('e'), 0, 0), None);
+        assert!(!plain.edit.editing);
+        assert!(!ask_hints(&plain, true).contains(&("e", "edit args")));
+    }
+
+    /// Saving validates: broken JSON keeps the editor open with the
+    /// parse error inline (and in the body), a non-object is refused,
+    /// a JSON object saves — closing the editor, badging the title and
+    /// riding the answer as `edited_args`.
+    #[test]
+    fn ask_editor_validates_the_draft_inline() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut ask = tool_ask(serde_json::json!({"command": "cargo test"}));
+        ask.edit.begin();
+        ask_edit_key(&mut ask, raw_key(KeyCode::Home, KeyModifiers::NONE), 60, 12);
+        ask_edit_key(
+            &mut ask,
+            raw_key(KeyCode::Char('x'), KeyModifiers::NONE),
+            60,
+            12,
+        );
+        let save = raw_key(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        ask_edit_key(&mut ask, save, 60, 12);
+        assert!(ask.edit.editing, "a parse error keeps the editor open");
+        assert!(
+            ask.edit
+                .err
+                .as_deref()
+                .is_some_and(|e| e.starts_with("invalid JSON")),
+            "{:?}",
+            ask.edit.err
+        );
+        assert!(ask.edit.saved.is_none());
+        let rows = plain_text(&ask_modal_body(&ask, 60, 12));
+        assert!(
+            rows.iter().any(|r| r.starts_with("invalid JSON")),
+            "the error shows inline: {rows:?}"
+        );
+        assert!(rows.iter().any(|r| r == "x}"), "{rows:?}");
+
+        // a JSON array is valid JSON but not arguments
+        ask.edit.buf = "[1, 2]".into();
+        ask_edit_key(&mut ask, save, 60, 12);
+        assert!(ask.edit.editing);
+        assert_eq!(
+            ask.edit.err.as_deref(),
+            Some("edited arguments must be a JSON object")
+        );
+
+        // Ctrl+Enter saves too
+        ask.edit.buf = "{\"command\": \"cargo build\"}".into();
+        ask_edit_key(
+            &mut ask,
+            raw_key(KeyCode::Enter, KeyModifiers::CONTROL),
+            60,
+            12,
+        );
+        assert!(!ask.edit.editing);
+        assert_eq!(ask.edit.err, None);
+        assert_eq!(
+            ask.edit.saved,
+            Some(serde_json::json!({"command": "cargo build"}))
+        );
+        assert!(ask_title(&ask).contains("[edited]"), "{}", ask_title(&ask));
+        let Command::Answer {
+            choice,
+            edited_args: Some(edited),
+            ..
+        } = ask.answer(0)
+        else {
+            panic!("the answer carries the edit: {:?}", ask.answer(0));
+        };
+        assert_eq!(
+            (choice, edited),
+            (0, serde_json::json!({"command": "cargo build"}))
+        );
+        // the footer is back to the decision keys (the edit can be reopened)
+        assert!(ask_hints(&ask, false).contains(&("esc", "deny")));
+        assert!(ask_hints(&ask, false).contains(&("e", "edit args")));
+
+        // an untouched ask answers without an edit
+        let Command::Answer {
+            edited_args: None, ..
+        } = tool_ask(serde_json::json!({"command": "cargo test"})).answer(3)
+        else {
+            panic!("no edit, no edited_args");
+        };
+    }
+
+    /// Esc leaves the editor without answering or denying the ask, and
+    /// a saved edit survives it (reopening starts from the saved value).
+    #[test]
+    fn ask_editor_esc_cancels_without_answering() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut ask = tool_ask(serde_json::json!({"command": "cargo test"}));
+        ask.edit.begin();
+        ask_edit_key(&mut ask, raw_key(KeyCode::Esc, KeyModifiers::NONE), 60, 12);
+        assert!(!ask.edit.editing, "esc left the editor");
+        assert!(ask.edit.saved.is_none(), "nothing was saved");
+        assert!(ask.edit.err.is_none());
+        assert_eq!(ask.selected, 0, "the selection never moved");
+        // saved, then reopened and cancelled: the edit stays
+        ask.edit.begin();
+        ask.edit.buf = "{\"command\": \"cargo build\"}".into();
+        assert!(ask.edit.save());
+        ask.edit.begin();
+        assert!(ask.edit.buf.contains("cargo build"), "reopens on the edit");
+        ask_edit_key(&mut ask, raw_key(KeyCode::Esc, KeyModifiers::NONE), 60, 12);
+        assert!(!ask.edit.editing);
+        assert_eq!(
+            ask.edit.saved,
+            Some(serde_json::json!({"command": "cargo build"}))
+        );
+    }
+
+    /// The editing keys edit the draft: typing inserts at the cursor,
+    /// ⏎ breaks the line, Tab indents, Backspace/Delete remove, the
+    /// arrows / Home / End / ↑ / ↓ move the cursor by char and by line.
+    #[test]
+    fn ask_editor_keys_edit_the_draft() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut ask = tool_ask(serde_json::json!({"command": "cargo test"}));
+        ask.edit.begin();
+        // from the end: Backspace removes the closing brace, typing extends
+        ask_edit_key(&mut ask, key(KeyCode::Backspace), 60, 12);
+        assert!(ask.edit.buf.ends_with('\n'), "{}", ask.edit.buf);
+        ask_edit_key(&mut ask, key(KeyCode::Char('}')), 60, 12);
+        assert!(ask.edit.buf.ends_with("}"));
+        // Home on the last line, then Right/Left
+        ask_edit_key(&mut ask, key(KeyCode::Home), 60, 12);
+        let (line, col) = ask.edit.line_col();
+        assert_eq!((line, col), (2, 0));
+        ask_edit_key(&mut ask, key(KeyCode::Right), 60, 12);
+        assert_eq!(ask.edit.line_col(), (2, 1));
+        ask_edit_key(&mut ask, key(KeyCode::Left), 60, 12);
+        assert_eq!(ask.edit.line_col(), (2, 0));
+        // End jumps to the line's end
+        ask_edit_key(&mut ask, key(KeyCode::End), 60, 12);
+        assert_eq!(ask.edit.line_col(), (2, 1));
+        // ↑ keeps the column on the middle line; ↓ comes back
+        ask_edit_key(&mut ask, key(KeyCode::Up), 60, 12);
+        assert_eq!(ask.edit.line_col(), (1, 1));
+        ask_edit_key(&mut ask, key(KeyCode::Down), 60, 12);
+        assert_eq!(ask.edit.line_col(), (2, 1));
+        // a newline and a Tab (two spaces) insert at the cursor
+        ask_edit_key(&mut ask, key(KeyCode::Enter), 60, 12);
+        assert_eq!(ask.edit.line_col(), (3, 0));
+        ask_edit_key(&mut ask, key(KeyCode::Tab), 60, 12);
+        assert!(ask.edit.buf.ends_with("}\n  "), "{}", ask.edit.buf);
+        // Delete removes forward, Backspace backward
+        ask_edit_key(&mut ask, key(KeyCode::Left), 60, 12);
+        ask_edit_key(&mut ask, key(KeyCode::Delete), 60, 12);
+        assert!(ask.edit.buf.ends_with("}\n "), "{}", ask.edit.buf);
+        ask_edit_key(&mut ask, key(KeyCode::Backspace), 60, 12);
+        assert!(ask.edit.buf.ends_with("}\n"), "{}", ask.edit.buf);
+        // a plain ⏎ inside the editor never answers, digits never pick
+        assert!(ask.edit.editing);
+        assert_eq!(ask.selected, 0);
+        // Ctrl chords other than the save keys type nothing
+        let before = ask.edit.buf.clone();
+        ask_edit_key(
+            &mut ask,
+            raw_key(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            60,
+            12,
+        );
+        assert_eq!(ask.edit.buf, before);
+    }
+
+    /// The editor window follows the cursor inside the budget: `top`
+    /// moves only when the cursor would leave the window, and the body
+    /// shows exactly the window plus the question.
+    #[test]
+    fn ask_editor_window_follows_the_cursor() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut ask = tool_ask(serde_json::json!({
+            "a": "one", "b": "two", "c": "three", "d": "four", "e": "five", "f": "six"
+        }));
+        ask.edit.begin();
+        let (q, budget, total) = ask_geometry(&ask, 60, 8);
+        assert_eq!(q, 1, "one question row");
+        assert_eq!(budget, 7, "the rest is the editor");
+        assert!(total > budget, "eight draft rows: {total}");
+        // the cursor starts on the last line: the window ends there
+        // (unpinned, and pinned just the same — the app pins on open)
+        assert_eq!(ask_edit_window_top(&ask, 60, budget), 1);
+        ask_editor_pin(&mut ask, 60, budget);
+        assert_eq!(ask.edit.top, Some(1));
+        let rows = plain_text(&ask_modal_body(&ask, 60, 8));
+        assert_eq!(rows.len(), 8, "question + seven rows: {rows:?}");
+        assert!(rows.last().is_some_and(|r| r == "}"), "{rows:?}");
+        assert_eq!(rows[1], "  \"a\": \"one\",", "{rows:?}");
+        // ↑ walks up: inside the window nothing moves (the window is
+        // pinned as soon as the cursor moves)…
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        ask_edit_key(&mut ask, up, 60, budget);
+        assert_eq!(ask.edit.line_col().0, 6);
+        assert_eq!(ask.edit.top, Some(1), "still inside the window");
+        for _ in 0..6 {
+            ask_edit_key(&mut ask, up, 60, budget);
+        }
+        // …and past its top the window follows the cursor
+        assert_eq!(ask.edit.line_col().0, 0);
+        assert_eq!(ask.edit.top, Some(0), "the window followed the cursor");
+        let rows = plain_text(&ask_modal_body(&ask, 60, 8));
+        assert_eq!(rows[1], "{", "{rows:?}");
+        assert_eq!(
+            rows.last(),
+            Some(&"  \"f\": \"six\"".to_string()),
+            "{rows:?}"
+        );
+        // PageDown from the top lands ten lines down and the window ends there
+        ask_edit_key(
+            &mut ask,
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            60,
+            budget,
+        );
+        assert_eq!(ask.edit.line_col().0, 7);
+        assert_eq!(ask.edit.top, Some(1));
+        let rows = plain_text(&ask_modal_body(&ask, 60, 8));
+        assert_eq!(rows.last(), Some(&"}".to_string()), "{rows:?}");
+    }
+
+    /// A long draft line wraps instead of clipping, and the cursor maps
+    /// onto the wrapped row and column the renderer places it at.
+    #[test]
+    fn ask_editor_wraps_long_lines_and_maps_the_cursor() {
+        let mut buf = String::from("{\"command\": \"");
+        buf.push_str(&"cargo test --all-features ".repeat(6));
+        buf.push_str("\"}");
+        let (row, col) = ask_edit_cursor(&buf, 20, buf.chars().count());
+        assert!(row > 0, "the line wraps: {row}");
+        assert!(col < 20, "the column stays inside the width: {col}");
+        // the cursor at the very start is the first row, first column
+        assert_eq!(ask_edit_cursor(&buf, 20, 0), (0, 0));
+        // every visual row is at most the width
+        for (_, r, _) in ask_edit_rows(&buf, 20) {
+            assert!(r.text.chars().count() <= 20, "{r:?}");
+        }
+    }
+
+    /// The ask a tool call poses carries its arguments into the dialog
+    /// (`Event::Ask` → `PendingAsk.edit.args`), so `e` is offered there
+    /// and nowhere else.
+    #[test]
+    fn pending_ask_carries_the_posed_arguments() {
+        let with = PendingAsk::from_event(
+            &AskId("ask-1".into()),
+            &ka_protocol::AskQuestion {
+                text: "run `cargo test`?".into(),
+                options: vec!["allow".into(), "deny".into()],
+                detail: None,
+                args: Some(serde_json::json!({"command": "cargo test"})),
+            },
+        );
+        assert_eq!(
+            with.edit.args,
+            Some(serde_json::json!({"command": "cargo test"}))
+        );
+        assert!(with.edit.can_edit() && !with.edit.editing && with.edit.saved.is_none());
+        let without = PendingAsk::from_event(
+            &AskId("ask-2".into()),
+            &ka_protocol::AskQuestion {
+                text: "continue?".into(),
+                options: vec!["allow".into(), "deny".into()],
+                detail: None,
+                args: None,
+            },
+        );
+        assert!(!without.edit.can_edit());
+    }
+
+    /// A 1×1 RGBA PNG (the smallest real image), as `/image` stages it.
+    fn tiny_png_part() -> ka_protocol::ImagePart {
+        let bytes = crate::image_preview::b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::image_preview::image_dimensions(&bytes),
+            Some((1, 1)),
+            "the fixture is a real 1×1 PNG"
+        );
+        ka_protocol::ImagePart {
+            data: crate::image_preview::b64encode(&bytes),
+            media_type: "image/png".into(),
+        }
+    }
+
+    fn peek_term_env(_: &str) -> Option<String> {
+        None
+    }
+
+    /// `/image preview` builds a peek per protocol: the frame title
+    /// names the image, its size and the protocol; the frame wraps the
+    /// image's cells with a border and padding. `/plain`, an unknown
+    /// terminal, a missing index and `off` are refused with a note,
+    /// never a crash.
+    #[test]
+    fn image_peek_builds_per_protocol_and_refuses_cleanly() {
+        use crate::image_preview::ImageProtocol;
+        use ka_engine::config::ImagePreviewMode as Mode;
+        let images = vec![tiny_png_part(), tiny_png_part()];
+        let kitty = image_peek_for(&images, 2, Mode::Kitty, false, (100, 40), peek_term_env)
+            .expect("kitty previews a PNG");
+        assert_eq!(kitty.protocol, ImageProtocol::Kitty);
+        assert_eq!(kitty.dims, (1, 1));
+        assert_eq!(kitty.cells, (1, 1), "never scaled up");
+        assert!(
+            kitty.seq.starts_with("\x1b_Ga=T,f=100,i=137,"),
+            "{}",
+            kitty.seq
+        );
+        assert_eq!(kitty.media_type, "image/png");
+        assert_eq!(
+            image_peek_title(&kitty),
+            " image #2 · 1×1 · kitty · any key closes "
+        );
+        let (frame, inner) =
+            image_peek_rect(&kitty, ratatui::layout::Rect::new(0, 0, 100, 30)).unwrap();
+        assert_eq!(
+            (frame.width, frame.height),
+            (43, 5),
+            "wide enough for the title"
+        );
+        assert_eq!((frame.x, frame.y), (28, 12), "centered");
+        assert_eq!(
+            (inner.x, inner.y, inner.width, inner.height),
+            (49, 14, 1, 1),
+            "the one cell, centered in the frame"
+        );
+
+        let iterm = image_peek_for(&images, 1, Mode::Iterm2, false, (100, 40), peek_term_env)
+            .expect("iterm2 previews a PNG");
+        assert!(
+            iterm.seq.starts_with("\x1b]1337;File=inline=1;size="),
+            "{}",
+            iterm.seq
+        );
+        assert!(iterm.seq.ends_with("\x07"));
+        let sixel = image_peek_for(&images, 1, Mode::Sixel, false, (100, 40), peek_term_env)
+            .expect("sixel previews a PNG");
+        assert!(sixel.seq.starts_with("\x1bP\"1;1;1;1"), "{}", sixel.seq);
+
+        // no protocol: a note that names the chip and the way out
+        let err = image_peek_for(&images, 1, Mode::Auto, false, (100, 40), peek_term_env)
+            .expect_err("an unknown terminal previews nothing");
+        assert!(err.contains("[Image #1] image/png"), "{err}");
+        assert!(err.contains("image_preview"), "{err}");
+        let err = image_peek_for(&images, 1, Mode::Kitty, true, (100, 40), peek_term_env)
+            .expect_err("no previews under /plain");
+        assert!(err.contains("/plain"), "{err}");
+        let err = image_peek_for(&images, 3, Mode::Kitty, false, (100, 40), peek_term_env)
+            .expect_err("no such image");
+        assert!(err.contains("no image #3"), "{err}");
+        // `off` stays off whatever the environment says
+        let forced = image_peek_for(&images, 1, Mode::Off, false, (100, 40), |k| {
+            (k == "TERM_PROGRAM").then(|| "iTerm.app".to_string())
+        })
+        .expect_err("off stays off");
+        assert!(forced.contains("image_preview"), "{forced}");
+
+        // the auto peek after staging: only for a small image, silent otherwise
+        assert!(staged_image_peek(&images, Mode::Kitty, false, (100, 40)).is_some());
+        assert!(staged_image_peek(&images, Mode::Auto, false, (100, 40)).is_none());
+        assert!(staged_image_peek(&[], Mode::Kitty, false, (100, 40)).is_none());
+        let mut big = tiny_png_part();
+        big.data = "A".repeat(IMAGE_PEEK_AUTO_B64 + 1);
+        assert!(
+            staged_image_peek(&[big], Mode::Kitty, false, (100, 40)).is_none(),
+            "a big image keeps its chip and toast"
+        );
+    }
+
+    /// A frame that does not fit the area is refused, never clipped:
+    /// the inner rectangle must be the image's exact cells.
+    #[test]
+    fn image_peek_rect_never_shrinks_the_image() {
+        let peek = ImagePeek {
+            index: 1,
+            media_type: "image/png",
+            dims: (300, 100),
+            protocol: crate::image_preview::ImageProtocol::Kitty,
+            seq: "".into(),
+            cells: (30, 10),
+        };
+        assert!(image_peek_rect(&peek, ratatui::layout::Rect::new(0, 0, 33, 13)).is_none());
+        let (frame, inner) =
+            image_peek_rect(&peek, ratatui::layout::Rect::new(0, 0, 34, 14)).unwrap();
+        assert_eq!(
+            (frame.width, frame.height),
+            (34, 14),
+            "the image fits; the title clips"
+        );
+        assert_eq!(
+            (inner.x, inner.y, inner.width, inner.height),
+            (2, 2, 30, 10)
+        );
+        // with room, the frame widens for the title and the image centers
+        let (frame, inner) =
+            image_peek_rect(&peek, ratatui::layout::Rect::new(0, 0, 100, 30)).unwrap();
+        assert!(frame.width > 34, "{}", frame.width);
+        assert_eq!((inner.width, inner.height), (30, 10));
+        assert!(
+            (inner.x - frame.x).abs_diff(frame.right() - inner.right()) <= 1,
+            "centered (odd leftover space aside)"
+        );
+    }
+
+    /// The backend's image write: cursor hidden and parked on the
+    /// rect, the sequence, then the cursor back where ratatui left it
+    /// (shown again only when it was visible); nothing at all when
+    /// there is no image and no cursor.
+    #[test]
+    fn inline_image_bytes_wrap_the_sequence_in_cursor_hygiene() {
+        use ratatui::layout::{Position, Rect};
+        let image = InlineImage {
+            rect: Rect::new(10, 4, 30, 10),
+            seq: "\x1b_Ga=T;q\x1b\\".into(),
+        };
+        assert_eq!(
+            inline_image_bytes(Some(&image), Some(Position::ORIGIN)),
+            Some("\x1b[?25l\x1b[5;11H\x1b_Ga=T;q\x1b\\\x1b[1;1H\x1b[?25h".to_string())
+        );
+        assert_eq!(
+            inline_image_bytes(Some(&image), None),
+            Some("\x1b[?25l\x1b[5;11H\x1b_Ga=T;q\x1b\\".to_string()),
+            "a hidden cursor stays hidden"
+        );
+        assert_eq!(
+            inline_image_bytes(None, Some(Position::new(3, 7))),
+            Some("\x1b[8;4H\x1b[?25h".to_string()),
+            "a removed image only puts the cursor back"
+        );
+        assert_eq!(inline_image_bytes(None, None), None);
+    }
+
+    /// The rendered frame reserves the preview's rectangle (its title
+    /// in an accent frame) and publishes the image placement — inner
+    /// rect and sequence — for the backend; without a peek the slot is
+    /// cleared, so a closed preview is never re-emitted.
+    #[test]
+    fn render_reserves_the_image_peek_frame_and_publishes_its_placement() {
+        let peek = ImagePeek {
+            index: 1,
+            media_type: "image/png",
+            dims: (120, 40),
+            protocol: crate::image_preview::ImageProtocol::Kitty,
+            seq: "\x1b_Ga=T;q\x1b\\".into(),
+            cells: (12, 4),
+        };
+        let draw = |peek: Option<&ImagePeek>, zone: &std::cell::Cell<Option<InlineImage>>| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+            let mut t = Transcript::default();
+            let tx_width = std::cell::Cell::new(0u16);
+            terminal
+                .draw(|f| {
+                    super::render(
+                        f,
+                        &mut t,
+                        None,
+                        "",
+                        0,
+                        false,
+                        None,
+                        Instant::now(),
+                        0,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &Meters::default(),
+                        &SidebarState::default(),
+                        false,
+                        true,
+                        "◆",
+                        &std::cell::Cell::new(None::<StripZones>),
+                        None,
+                        &std::cell::Cell::new(None::<TitleArrows>),
+                        &std::cell::Cell::new(None::<ratatui::layout::Rect>),
+                        &std::cell::Cell::new(None::<ratatui::layout::Rect>),
+                        &std::cell::Cell::new(None::<(ratatui::layout::Rect, usize)>),
+                        &std::cell::Cell::new(
+                            None::<(ratatui::layout::Rect, usize, usize, usize, usize)>,
+                        ),
+                        &tx_width,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        None,
+                        peek,
+                        zone,
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let zone = std::cell::Cell::new(None);
+        let text = draw(Some(&peek), &zone);
+        assert!(
+            text.contains("image #1 · 120×40 · kitty · any key closes"),
+            "{text}"
+        );
+        let placement = zone.take().expect("the frame published the image");
+        assert_eq!(placement.seq, peek.seq);
+        assert_eq!((placement.rect.width, placement.rect.height), (12, 4));
+        assert!(placement.rect.x > 0 && placement.rect.y > 0);
+        // the rows under the image are the frame's own (bordered, blank)
+        let title_row = text
+            .lines()
+            .position(|l| l.contains("image #1"))
+            .expect("a title row");
+        let body = text.lines().nth(title_row + 2).unwrap();
+        assert!(body.contains('│'), "the frame's own border: {body}");
+        assert!(
+            !body.contains('❯'),
+            "nothing of the composer bleeds through: {body}"
+        );
+        // no peek: the slot is cleared and no frame is drawn
+        zone.set(Some(InlineImage {
+            rect: ratatui::layout::Rect::new(0, 0, 1, 1),
+            seq: "x".into(),
+        }));
+        let text = draw(None, &zone);
+        assert!(zone.take().is_none(), "a closed preview clears the slot");
+        assert!(!text.contains("image #1"), "{text}");
     }
 
     #[test]
@@ -29354,6 +30906,8 @@ mod tests {
                         false,
                         None,
                         None,
+                        None,
+                        &std::cell::Cell::new(None),
                     )
                 })
                 .unwrap();
@@ -29557,6 +31111,8 @@ mod tests {
                         false,
                         None,
                         None,
+                        None,
+                        &std::cell::Cell::new(None),
                     )
                 })
                 .unwrap();
@@ -29653,6 +31209,8 @@ mod tests {
                         false,
                         None,
                         None,
+                        None,
+                        &std::cell::Cell::new(None),
                     )
                 })
                 .unwrap();
@@ -29720,6 +31278,8 @@ mod tests {
                         false,
                         None,
                         None,
+                        None,
+                        &std::cell::Cell::new(None),
                     )
                 })
                 .unwrap();
@@ -29805,6 +31365,8 @@ mod tests {
                         false,
                         None,
                         None,
+                        None,
+                        &std::cell::Cell::new(None),
                     )
                 })
                 .unwrap();
@@ -30071,6 +31633,8 @@ mod tests {
                         false,
                         None,
                         None,
+                        None,
+                        &std::cell::Cell::new(None),
                     )
                 })
                 .unwrap();
@@ -30150,6 +31714,8 @@ mod tests {
                     false,
                     None,
                     None,
+                    None,
+                    &std::cell::Cell::new(None),
                 )
             })
             .unwrap();
@@ -30756,6 +32322,8 @@ mod tests {
                             false,
                             None,
                             None,
+                            None,
+                            &std::cell::Cell::new(None),
                         )
                     })
                     .unwrap();
@@ -31128,6 +32696,7 @@ mod tests {
             offset: 0,
             expanded: false,
             queued: 0,
+            edit: AskEdit::default(),
         };
         let (terminal, modal_zone, popup_zone) = draw_overlay(Some(&ask), None, None, None);
         assert!(
@@ -32396,6 +33965,8 @@ mod tests {
                     false,
                     None,
                     None,
+                    None,
+                    &std::cell::Cell::new(None),
                 )
             })
             .unwrap();
@@ -32521,6 +34092,8 @@ mod tests {
                         false,
                         None,
                         None,
+                        None,
+                        &std::cell::Cell::new(None),
                     )
                 })
                 .unwrap();
@@ -32638,5 +34211,41 @@ mod tests {
         assert_eq!(dock.scroll, 5);
         dock.scroll_up(50);
         assert_eq!(dock.scroll, 0);
+    }
+
+    /// Startup theme resolution: unset checks COLORFGBG instantly (no
+    /// probe, zero ready_ms cost); explicit "auto" resolves COLORFGBG
+    /// now and schedules the post-first-frame OSC 11 probe only when
+    /// the probe is allowed; any other name loads untouched.
+    #[test]
+    fn startup_theme_records_the_auto_probe_after_the_first_frame() {
+        use crate::theme::{DEFAULT_NAME, LIGHT_NAME};
+        assert_eq!(startup_theme_setting(None, None, true), (None, false));
+        assert_eq!(
+            startup_theme_setting(None, Some("15;0"), true),
+            (None, false)
+        );
+        assert_eq!(
+            startup_theme_setting(None, Some("0;15"), true),
+            (Some(LIGHT_NAME.to_string()), false),
+            "unset + light COLORFGBG picks essence-light at 0 ms, never probes"
+        );
+        assert_eq!(
+            startup_theme_setting(Some("auto"), Some("0;15"), true),
+            (Some(LIGHT_NAME.to_string()), true)
+        );
+        assert_eq!(
+            startup_theme_setting(Some("auto"), Some("15;0"), true),
+            (Some(DEFAULT_NAME.to_string()), true)
+        );
+        assert_eq!(
+            startup_theme_setting(Some("auto"), None, false),
+            (Some(DEFAULT_NAME.to_string()), false),
+            "NO_COLOR / non-TTY / plain: no OSC 11 probe"
+        );
+        assert_eq!(
+            startup_theme_setting(Some("solarized"), Some("0;15"), true),
+            (Some("solarized".to_string()), false)
+        );
     }
 }

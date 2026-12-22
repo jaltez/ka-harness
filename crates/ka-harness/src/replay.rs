@@ -346,6 +346,7 @@ pub async fn run(opts: ReplayOpts) -> Result<ExitCode, String> {
                         .send(Command::Answer {
                             question: id,
                             choice: crate::deny_choice(&questions),
+                            edited_args: None,
                         })
                         .await;
                 }

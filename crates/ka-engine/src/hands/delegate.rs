@@ -918,6 +918,7 @@ async fn run_agent_once(
                         .send(ka_protocol::Command::Answer {
                             question: id,
                             choice,
+                            edited_args: None,
                         })
                         .await;
                 }

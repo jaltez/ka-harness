@@ -17,7 +17,10 @@
 //! - `POST /sessions/{id}/answer` `{"id":"<ask id>","choice":<usize>}`
 //!   (or `{"id":...,"answer":"allow"}`) → answers the pending ask →
 //!   `{"ok":true}`; 409 when nothing is pending or the id is stale,
-//!   400 for an out-of-bounds choice or unknown answer
+//!   400 for an out-of-bounds choice or unknown answer. An optional
+//!   `"edited_args"` object replaces the call's arguments before an
+//!   approving answer runs (the engine re-validates them fail-closed);
+//!   the parked ask's questions carry the current arguments as `args`
 //! - `POST /sessions/{id}/steer` `{"text":...}` → queues the text for
 //!   the next tool-batch boundary (`Command::Steer`) → `{"ok":true}`
 //! - `POST /sessions/{id}/abort` → aborts the turn → `{"ok":true}`
@@ -975,10 +978,26 @@ async fn answer(socket: &mut tokio::net::TcpStream, session: &Session, body: &[u
         respond(socket, 503, r#"{"error":"engine closed"}"#).await;
         return;
     };
+    // edited tool arguments ride an approving answer; `null` and absent
+    // mean "run the call as asked", anything but an object is refused
+    let edited_args = match v.get("edited_args") {
+        None | Some(Value::Null) => None,
+        Some(value) if value.is_object() => Some(value.clone()),
+        Some(_) => {
+            respond(
+                socket,
+                400,
+                r#"{"error":"edited_args must be a JSON object"}"#,
+            )
+            .await;
+            return;
+        }
+    };
     if commands
         .send(Command::Answer {
             question: AskId(ask_id),
             choice,
+            edited_args,
         })
         .await
         .is_err()
@@ -1996,6 +2015,70 @@ mod tests {
             1,
             "exactly one denied call: {text}"
         );
+        stream.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        ka_strand::set_data_dir_override(None);
+    }
+
+    /// The parked ask publishes the call's arguments (`args`), and
+    /// `/answer` forwards `edited_args`: the engine runs the EDITED
+    /// command — never the original — and refuses a non-object outright.
+    #[tokio::test]
+    async fn answer_route_forwards_edited_args() {
+        let (addr, dir) = asking_server("edited-args").await;
+        let id = new_session(addr).await;
+        let _ = wait_session(addr, &id, |v| v["pending_ask"].is_null()).await;
+        let (stream, buf) = open_stream(addr, &format!("/sessions/{id}/events"), None).await;
+
+        prompt(addr, &id, "run it").await;
+        let parked = wait_session(addr, &id, |v| !v["pending_ask"].is_null()).await;
+        let ask_id = parked["pending_ask"]["id"].as_str().unwrap().to_string();
+        let args = &parked["pending_ask"]["questions"][0]["args"];
+        assert!(
+            args["command"]
+                .as_str()
+                .is_some_and(|c| c.contains("serve -ran")),
+            "the parked ask carries the call's arguments: {parked}"
+        );
+        // a non-object is a 400 and leaves the ask parked
+        let (status, _) = http_post(
+            addr,
+            &format!("/sessions/{id}/answer"),
+            None,
+            &json!({ "id": ask_id, "choice": 0, "edited_args": "rm -rf /" }).to_string(),
+        )
+        .await;
+        assert_eq!(status, 400);
+        let still = wait_session(addr, &id, |v| !v["pending_ask"].is_null()).await;
+        assert_eq!(still["pending_ask"]["id"], ask_id, "{still}");
+
+        // the edit: the edited command runs, the original never does
+        let (status, body) = http_post(
+            addr,
+            &format!("/sessions/{id}/answer"),
+            None,
+            &json!({
+                "id": ask_id,
+                "choice": 0,
+                "edited_args": { "command": "printf '%s%s' serve -edited" }
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let text = wait_contains(&buf, "serve-edited", 10).await;
+        assert!(
+            text.contains("serve-edited"),
+            "the edited command ran: {text}"
+        );
+        // the ask event itself quotes the original command (`serve -ran`,
+        // with a space); its OUTPUT (`serve-ran`) is what must never show
+        assert!(
+            !text.contains("serve-ran"),
+            "the original command never ran: {text}"
+        );
+        let settled = wait_session(addr, &id, |v| v["busy"] == false).await;
+        assert!(settled["pending_ask"].is_null(), "{settled}");
         stream.abort();
         let _ = std::fs::remove_dir_all(&dir);
         ka_strand::set_data_dir_override(None);

@@ -37,16 +37,32 @@ use crate::icons;
 /// The built-in default theme's internal name.
 pub const DEFAULT_NAME: &str = "essence-dark";
 
+/// The built-in light theme's internal name.
+pub const LIGHT_NAME: &str = "essence-light";
+
+/// The `[tui] theme` / `/theme` name that follows the terminal
+/// background (`essence-light` on a light terminal, `essence-dark` on
+/// a dark one).
+pub const AUTO_NAME: &str = "auto";
+
 /// Themes compiled into the binary. A same-named file in the project or
 /// user theme directory shadows the built-in.
 const BUILTIN: &[(&str, &str)] = &[
     // No overrides: `palette.rs` is the source of the default.
     (DEFAULT_NAME, ""),
-    (
-        "essence-light",
-        include_str!("../themes/essence-light.toml"),
-    ),
+    (LIGHT_NAME, include_str!("../themes/essence-light.toml")),
 ];
+
+/// Resolve the automatic theme from `COLORFGBG` (instant) and an
+/// optional `OSC 11` RGB probe (authoritative when it answered). Falls
+/// back to `essence-dark` when neither says light.
+pub fn auto_theme(colorfgbg: Option<&str>, osc_rgb: Option<(u16, u16, u16)>) -> &'static str {
+    let light = match osc_rgb {
+        Some((r, g, b)) => crate::color_depth::is_light_rgb(r, g, b),
+        None => crate::color_depth::colorfgbg_is_light(colorfgbg).unwrap_or(false),
+    };
+    if light { LIGHT_NAME } else { DEFAULT_NAME }
+}
 
 /// The embedded TOML for `name`, if any.
 fn builtin(name: &str) -> Option<&'static str> {
@@ -646,6 +662,24 @@ mod tests {
         assert!(
             !names.iter().any(|n| n == "default"),
             "default is an alias, not a row: {names:?}"
+        );
+    }
+
+    #[test]
+    fn auto_theme_follows_colorfgbg_and_osc11() {
+        assert_eq!(auto_theme(None, None), DEFAULT_NAME);
+        assert_eq!(auto_theme(Some("15;0"), None), DEFAULT_NAME);
+        assert_eq!(auto_theme(Some("0;15"), None), LIGHT_NAME);
+        // an OSC 11 answer outranks COLORFGBG in both directions
+        assert_eq!(
+            auto_theme(Some("15;0"), Some((0xffff, 0xffff, 0xffff))),
+            LIGHT_NAME
+        );
+        assert_eq!(auto_theme(Some("0;15"), Some((0, 0, 0))), DEFAULT_NAME);
+        assert_eq!(auto_theme(None, Some((0xf000, 0xf000, 0xf000))), LIGHT_NAME);
+        assert_eq!(
+            auto_theme(None, Some((0x1000, 0x1000, 0x1000))),
+            DEFAULT_NAME
         );
     }
 }

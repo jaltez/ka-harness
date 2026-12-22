@@ -64,6 +64,10 @@ webpki-roots = "1"
 # gzip for the read hand's rich readers (no C miniz, no zlib-ng).
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 unicode-width = "0.2"
+# WP-14: the TUI's terminal-background probe (OSC 11) polls /dev/tty
+# with a deadline through rustix's safe `poll` — already in the binary
+# graph through crossterm, so this adds zero crate names.
+rustix = { version = "0.38", default-features = false, features = ["std"] }
 schemars = "1"
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "linux-native"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }

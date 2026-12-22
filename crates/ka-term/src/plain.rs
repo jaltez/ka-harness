@@ -484,9 +484,27 @@ pub fn modal_lines(
 }
 
 /// The permission ask as plain lines: question, detail, numbered
-/// options with the selection marker, and the deny hint.
+/// options with the selection marker, and the deny hint. A saved edit
+/// marks the question `[edited]`; while the argument editor is open
+/// its draft and save error stand in for the options.
 pub fn ask_lines(ask: &PendingAsk) -> Vec<String> {
-    let mut rows = vec![ask.question.clone()];
+    let head = if ask.edit.saved.is_some() {
+        format!("{} [edited]", ask.question)
+    } else {
+        ask.question.clone()
+    };
+    let mut rows = vec![head];
+    if ask.edit.editing {
+        rows.push(String::new());
+        rows.push("editing arguments (JSON):".to_string());
+        rows.extend(ask.edit.buf.lines().map(str::to_string));
+        if let Some(err) = &ask.edit.err {
+            rows.push(format!("error: {err}"));
+        }
+        rows.push(String::new());
+        rows.push("ctrl+s saves the edit · esc leaves the editor".to_string());
+        return rows;
+    }
     if let Some(d) = &ask.detail {
         rows.push(String::new());
         rows.extend(d.lines().map(str::to_string));
@@ -498,6 +516,9 @@ pub fn ask_lines(ask: &PendingAsk) -> Vec<String> {
     }
     rows.push(String::new());
     rows.push("enter answers the marked option · esc denies".to_string());
+    if ask.edit.can_edit() {
+        rows.push("e edits the arguments before answering".to_string());
+    }
     if ask.queued > 0 {
         rows.push(format!(
             "{} more ask{} waiting behind this one",
@@ -602,11 +623,62 @@ mod tests {
             offset: 0,
             expanded: false,
             queued: 0,
+            edit: crate::tui::AskEdit::default(),
         };
         let rows = ask_lines(&ask);
         assert!(rows.contains(&"> 2. always".to_string()), "{rows:?}");
         assert!(rows.contains(&"  1. allow".to_string()), "{rows:?}");
         assert!(rows.contains(&"run cargo?".to_string()), "{rows:?}");
+        assert!(
+            !rows.iter().any(|r| r.starts_with("e edits")),
+            "no arguments, no edit hint: {rows:?}"
+        );
+    }
+
+    /// The editor and a saved edit show in the plain rows: the draft
+    /// with its error while editing, `[edited]` once saved.
+    #[test]
+    fn ask_lines_show_the_editor_and_a_saved_edit() {
+        let mut ask = PendingAsk {
+            id: ka_protocol::AskId("q1".into()),
+            question: "run cargo?".into(),
+            options: vec!["allow".into(), "deny".into()],
+            selected: 0,
+            detail: None,
+            offset: 0,
+            expanded: false,
+            queued: 0,
+            edit: crate::tui::AskEdit {
+                args: Some(serde_json::json!({"command": "cargo test"})),
+                ..Default::default()
+            },
+        };
+        let rows = ask_lines(&ask);
+        assert!(
+            rows.contains(&"e edits the arguments before answering".to_string()),
+            "{rows:?}"
+        );
+        ask.edit.begin();
+        ask.edit.buf = "{\"command\": ".into();
+        ask.edit.save();
+        let rows = ask_lines(&ask);
+        assert!(
+            rows.contains(&"editing arguments (JSON):".to_string()),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.starts_with("error: invalid JSON")),
+            "{rows:?}"
+        );
+        assert!(!rows.contains(&"> 1. allow".to_string()), "{rows:?}");
+        ask.edit.buf = "{\"command\": \"cargo build\"}".into();
+        assert!(ask.edit.save());
+        let rows = ask_lines(&ask);
+        assert!(
+            rows.contains(&"run cargo? [edited]".to_string()),
+            "{rows:?}"
+        );
+        assert!(rows.contains(&"> 1. allow".to_string()), "{rows:?}");
     }
 
     #[test]

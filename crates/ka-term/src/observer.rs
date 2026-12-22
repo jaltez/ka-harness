@@ -624,6 +624,7 @@ mod tests {
                     text: "run `rm -rf /tmp/x`?".into(),
                     options: vec!["allow".into()],
                     detail: None,
+                    args: None,
                 }],
             },
         );

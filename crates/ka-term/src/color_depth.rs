@@ -352,6 +352,92 @@ impl Depth {
     }
 }
 
+// ── terminal background (OSC 11 / COLORFGBG) ──────────────────────
+
+/// The `OSC 11` background-color query (BEL-terminated, `q` style):
+/// write it to the terminal and parse the reply with
+/// [`parse_osc11_response`].
+pub const OSC11_QUERY: &[u8] = b"\x1b]11;?\x07";
+
+/// Parse `COLORFGBG` (`fg;bg`, e.g. `15;0`): `Some(true)` when the
+/// background index says a light terminal (7 or 9..=15), `Some(false)`
+/// when it says dark (0..=6 or 8), `None` when absent or unreadable.
+/// Indexes above 15 carry no light/dark meaning.
+pub fn colorfgbg_is_light(value: Option<&str>) -> Option<bool> {
+    let (_, bg) = value?.rsplit_once(';')?;
+    let bg = bg.trim().parse::<u8>().ok()?;
+    match bg {
+        0..=6 | 8 => Some(false),
+        7 | 9..=15 => Some(true),
+        _ => None,
+    }
+}
+
+/// Parse an `OSC 11` background response: `\x1b]11;rgb:RRRR/GGGG/BBBB`
+/// terminated by BEL (`\x07`) or ST (`\x1b\\`), or the bare `rgb:...`
+/// payload. Each X11 component may carry 1–4 hex digits and is scaled to
+/// the full 16-bit range (`f` → `ffff`). Malformed replies are `None`.
+pub fn parse_osc11_response(response: &str) -> Option<(u16, u16, u16)> {
+    let payload = if let Some(at) = response.find("\x1b]11;") {
+        response.get(at + 5..)?
+    } else if let Some(rest) = response.strip_prefix("]11;") {
+        rest
+    } else {
+        response
+    };
+    // Cut at the first terminator; anything after it is not part of the reply.
+    let end = payload
+        .find('\x07')
+        .into_iter()
+        .chain(payload.find("\x1b\\"))
+        .min()
+        .unwrap_or(payload.len());
+    let payload = payload.get(..end)?.trim();
+    let bytes = payload.as_bytes();
+    if bytes.len() < 4 || !bytes[..4].eq_ignore_ascii_case(b"rgb:") {
+        return None;
+    }
+    let rest = payload.get(4..)?;
+    let mut parts = rest.split('/');
+    let r = scale_x11_component(parts.next()?)?;
+    let g = scale_x11_component(parts.next()?)?;
+    let b = scale_x11_component(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((r, g, b))
+}
+
+fn scale_x11_component(part: &str) -> Option<u16> {
+    if part.is_empty() || part.len() > 4 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(part, 16).ok()?;
+    let max = (1u32 << (4 * part.len())) - 1;
+    Some(((value * 65535 + max / 2) / max) as u16)
+}
+
+/// Rec. 709 luminance > 0.5 on a 16-bit RGB triple: a light terminal
+/// background.
+pub fn is_light_rgb(r: u16, g: u16, b: u16) -> bool {
+    let r = f64::from(r) / 65535.0;
+    let g = f64::from(g) / 65535.0;
+    let b = f64::from(b) / 65535.0;
+    0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5
+}
+
+/// Whether an `OSC 11` background probe may run: an interactive
+/// terminal on both ends, `NO_COLOR` unset (non-empty disables), and
+/// not in `/plain`.
+pub fn osc11_probe_allowed(
+    no_color: Option<&str>,
+    stdin_tty: bool,
+    stdout_tty: bool,
+    plain_mode: bool,
+) -> bool {
+    !plain_mode && stdin_tty && stdout_tty && no_color.is_none_or(|value| value.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -681,5 +767,102 @@ mod tests {
             assert_eq!(depth.fit(Color::Reset), Color::Reset);
             assert_eq!(depth.fit(Color::Cyan), Color::Cyan);
         }
+    }
+
+    #[test]
+    fn colorfgbg_reads_the_background_index() {
+        // dark backgrounds: 0..=6 and the bright black 8
+        for value in ["15;0", "0;0", "15;6", "15;8", "0;8", "15;0;0"] {
+            assert_eq!(colorfgbg_is_light(Some(value)), Some(false), "{value}");
+        }
+        // light backgrounds: white 7 and bright colors 9..=15
+        for value in [
+            "0;15", "0;7", "0;9", "0;10", "0;11", "0;12", "0;13", "0;14", "0;15",
+        ] {
+            assert_eq!(colorfgbg_is_light(Some(value)), Some(true), "{value}");
+        }
+        assert_eq!(colorfgbg_is_light(Some(" 0 ; 15 ")), Some(true));
+        // missing, malformed, and meaningless indexes are unknown
+        for value in [
+            None,
+            Some(""),
+            Some("garbage"),
+            Some("15"),
+            Some("15;x"),
+            Some("15;16"),
+        ] {
+            assert_eq!(colorfgbg_is_light(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn osc11_parses_x11_components_and_terminators() {
+        // 4-digit white / black, BEL terminator
+        assert_eq!(
+            parse_osc11_response("\x1b]11;rgb:ffff/ffff/ffff\x07"),
+            Some((0xffff, 0xffff, 0xffff))
+        );
+        assert_eq!(
+            parse_osc11_response("\x1b]11;rgb:0000/0000/0000\x07"),
+            Some((0, 0, 0))
+        );
+        // 1-, 2- and 3-digit components scale to the full 16-bit range
+        assert_eq!(
+            parse_osc11_response("\x1b]11;rgb:f/0/0\x1b\\"),
+            Some((0xffff, 0, 0))
+        );
+        assert_eq!(
+            parse_osc11_response("\x1b]11;rgb:00/ff/80\x07"),
+            Some((0, 0xffff, 0x8080))
+        );
+        assert_eq!(
+            parse_osc11_response("\x1b]11;rgb:800/400/c00\x07"),
+            Some((0x8008, 0x4004, 0xc00b))
+        );
+        // bare payloads are accepted too
+        assert_eq!(
+            parse_osc11_response("rgb:ffff/0000/ffff"),
+            Some((0xffff, 0, 0xffff))
+        );
+        // malformed shapes stay unresolved
+        for bad in [
+            "",
+            "\x1b]11;rgb:ffff/ffff\x07",
+            "\x1b]11;rgb:ffff/ffff/ffff/ffff\x07",
+            "\x1b]11;rgb:ffff//ffff\x07",
+            "\x1b]11;rgb:fffff/0/0\x07",
+            "\x1b]11;rgb:ggg/0/0\x07",
+            "\x1b]11;cmyk:ffff/ffff/ffff\x07",
+            "\x1b]10;rgb:ffff/ffff/ffff\x07",
+            "\x1b]11;rgb:ffff/ffff",
+        ] {
+            assert_eq!(parse_osc11_response(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn luminance_splits_light_and_dark_backgrounds() {
+        assert!(is_light_rgb(0xffff, 0xffff, 0xffff));
+        assert!(is_light_rgb(0xf0f0, 0xf0f0, 0xf0f0));
+        assert!(!is_light_rgb(0, 0, 0));
+        assert!(!is_light_rgb(0x1818, 0x1818, 0x1818));
+        // Rec. 709 weights: green reads bright, blue reads dark
+        assert!(is_light_rgb(0, 0xffff, 0));
+        assert!(!is_light_rgb(0xffff, 0, 0));
+        assert!(!is_light_rgb(0, 0, 0xffff));
+        let Some((r, g, b)) = parse_osc11_response("\x1b]11;rgb:ffff/ffff/ffff\x07") else {
+            panic!("white parses");
+        };
+        assert!(is_light_rgb(r, g, b));
+    }
+
+    #[test]
+    fn osc11_probe_needs_an_interactive_color_terminal() {
+        assert!(osc11_probe_allowed(None, true, true, false));
+        assert!(osc11_probe_allowed(Some(""), true, true, false));
+        assert!(!osc11_probe_allowed(Some("1"), true, true, false));
+        assert!(!osc11_probe_allowed(None, false, true, false));
+        assert!(!osc11_probe_allowed(None, true, false, false));
+        assert!(!osc11_probe_allowed(None, true, true, true));
     }
 }

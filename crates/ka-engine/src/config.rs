@@ -958,6 +958,29 @@ pub enum MouseMode {
     Native,
 }
 
+/// `[tui] image_preview`: how the TUI shows an attached image inline.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ImagePreviewMode {
+    /// Detect the terminal's graphics protocol from its environment:
+    /// kitty graphics (kitty, ghostty, WezTerm, Konsole), iTerm2
+    /// `OSC 1337` inline images (iTerm2, mintty), or sixel (foot,
+    /// mlterm, yaft, BlackBox). An unknown terminal previews nothing:
+    /// the attachment stays the `[Image #N]` chip (the default).
+    #[default]
+    Auto,
+    /// Force the kitty graphics protocol.
+    Kitty,
+    /// Force the iTerm2 inline-image protocol (`OSC 1337`).
+    Iterm2,
+    /// Force sixel.
+    Sixel,
+    /// Never draw inline previews.
+    Off,
+}
+
 /// TUI appearance and notifications ([tui]).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields, default)]
@@ -969,7 +992,21 @@ pub struct Tui {
     /// `symbols` tables over the palette tokens. `essence-dark` (the
     /// default; `default` is its alias) and `essence-light` are built
     /// in. Unknown = the built-in palette. `/theme` switches live.
+    /// `"auto"` follows the terminal background: `essence-light` on a
+    /// light terminal, `essence-dark` on a dark one. It asks the
+    /// terminal (`OSC 11`) right after the first frame and falls back
+    /// to `COLORFGBG`; an unset theme reads `COLORFGBG` alone, at zero
+    /// startup cost. `/theme auto` re-detects live.
     pub theme: Option<String>,
+    /// Inline image previews: `"auto"` (the default) picks the
+    /// terminal's graphics protocol from its environment — kitty
+    /// graphics (kitty, ghostty, WezTerm, Konsole), iTerm2 `OSC 1337`
+    /// (iTerm2, mintty), or sixel (foot, mlterm, yaft, BlackBox) — and
+    /// an unknown terminal previews nothing. `"kitty"`, `"iterm2"` and
+    /// `"sixel"` force one; `"off"` disables previews. Previews draw
+    /// when an image is staged (`/image <path>`, `/clip`) and for
+    /// `/image preview [N]`; never under `/plain`.
+    pub image_preview: Option<ImagePreviewMode>,
     /// Set the terminal title (tab/window label) to
     /// `ka · <session title>` and update it as the session state
     /// changes. None = true; `false` keeps your title untouched.
@@ -2435,6 +2472,9 @@ impl Config {
         if other.tui.diff_budget_lines.is_some() {
             self.tui.diff_budget_lines = other.tui.diff_budget_lines;
         }
+        if other.tui.image_preview.is_some() {
+            self.tui.image_preview = other.tui.image_preview;
+        }
         if other.keybindings.as_ref().is_some_and(|k| !k.is_empty()) {
             let mut merged = other.keybindings.clone().unwrap_or_default();
             if let Some(base) = &mut self.keybindings {
@@ -2644,6 +2684,12 @@ impl Config {
     /// on while a popup or modal is open).
     pub fn effective_mouse_capture(&self) -> bool {
         self.tui.mouse.unwrap_or_default() == MouseMode::Capture
+    }
+
+    /// The image-preview mode the TUI runs in: the configured
+    /// `[tui] image_preview`, else `auto` (detect the terminal).
+    pub fn effective_image_preview(&self) -> ImagePreviewMode {
+        self.tui.image_preview.unwrap_or_default()
     }
 
     /// Whether wide terminals (`>= 120` cols) auto-dock the live diff pane
@@ -5151,6 +5197,35 @@ rules = [
 mod tui_config_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn tui_image_preview_and_auto_theme_parse_and_overlay() {
+        let bare = Config::default();
+        assert_eq!(bare.tui.image_preview, None);
+        assert_eq!(bare.effective_image_preview(), ImagePreviewMode::Auto);
+
+        let layer = Config::parse_layer(
+            "[tui]\ntheme = \"auto\"\nimage_preview = \"sixel\"\n",
+            "user",
+        )
+        .unwrap();
+        assert_eq!(layer.tui.theme.as_deref(), Some("auto"));
+        assert_eq!(layer.tui.image_preview, Some(ImagePreviewMode::Sixel));
+        assert_eq!(layer.effective_image_preview(), ImagePreviewMode::Sixel);
+
+        // strict vocabulary: an unknown preview mode is a parse error
+        let err = Config::parse_layer("[tui]\nimage_preview = \"ascii\"\n", "bad")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ascii"), "{err}");
+
+        // upper layer overrides; unset keeps the base
+        let mut merged = layer;
+        merged
+            .overlay(Config::parse_layer("[tui]\nimage_preview = \"kitty\"\n", "project").unwrap());
+        assert_eq!(merged.tui.image_preview, Some(ImagePreviewMode::Kitty));
+        assert_eq!(merged.tui.theme.as_deref(), Some("auto"));
+    }
 
     /// Batch 5: [tui] theme/status_line/title/notify vocabulary is
     /// strict; [keybindings] merges across layers (upper wins).

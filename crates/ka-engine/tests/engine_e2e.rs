@@ -58,6 +58,7 @@ async fn settle_answering(
                         .send(Command::Answer {
                             question: id.clone(),
                             choice,
+                            edited_args: None,
                         })
                         .await
                         .ok();

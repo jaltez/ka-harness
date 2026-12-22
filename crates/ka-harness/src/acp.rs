@@ -1064,6 +1064,7 @@ async fn ask_permission(
             .send(Command::Answer {
                 question: id.clone(),
                 choice,
+                edited_args: None,
             })
             .await;
     }
@@ -1213,6 +1214,7 @@ async fn bootstrap_drain(handle: &SessionHandle, session: &str, out: &mpsc::Send
                 .send(Command::Answer {
                     question: id.clone(),
                     choice: crate::deny_choice(questions),
+                    edited_args: None,
                 })
                 .await;
             continue;
@@ -1323,6 +1325,7 @@ mod tests {
             text: text.to_string(),
             options: options.iter().map(|o| o.to_string()).collect(),
             detail: detail.map(str::to_string),
+            args: None,
         }
     }
 

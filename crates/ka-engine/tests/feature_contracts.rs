@@ -122,6 +122,7 @@ async fn run_turn(voice: &mut Voice, prompt: &str, answer: Option<usize>) -> Vec
                                 .send(Command::Answer {
                                     question: id.clone(),
                                     choice,
+                                    edited_args: None,
                                 })
                                 .await
                                 .ok();
@@ -749,6 +750,7 @@ fn config_schema_carries_every_documented_key() {
         // [tui]
         "header_glyph",
         "theme",
+        "image_preview",
         "title",
         "osc_resume",
         "status_line",
@@ -1042,7 +1044,9 @@ fn roles_extra_and_virtual_models_contract() {
 /// `[shell] persistent`, `[tui] osc_resume`, `[context] max_active_tokens`.
 #[test]
 fn documented_config_tables_parse_validate_and_overlay() {
-    use ka_engine::config::{Config, HistoryPersistence, Posture, SnapshotMode, WorktreeBaseRef};
+    use ka_engine::config::{
+        Config, HistoryPersistence, ImagePreviewMode, Posture, SnapshotMode, WorktreeBaseRef,
+    };
     use ka_protocol::Effort;
 
     let layer = Config::parse_layer(
@@ -1131,6 +1135,7 @@ persistent = true
 [tui]
 osc_resume = false
 theme = "essence-light"
+image_preview = "sixel"
 
 [context]
 max_active_tokens = 180000
@@ -1221,6 +1226,8 @@ max_honesty_retries = 2
     assert_eq!(layer.shell.persistent, Some(true));
     assert_eq!(layer.tui.osc_resume, Some(false));
     assert_eq!(layer.tui.theme.as_deref(), Some("essence-light"));
+    assert_eq!(layer.tui.image_preview, Some(ImagePreviewMode::Sixel));
+    assert_eq!(layer.effective_image_preview(), ImagePreviewMode::Sixel);
     assert_eq!(layer.context.max_active_tokens, Some(180_000));
     assert_eq!(layer.context.prewalk, Some(true));
     assert_eq!(layer.context.cache_firewall, Some(false));

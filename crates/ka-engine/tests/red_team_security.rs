@@ -513,6 +513,7 @@ async fn code_hand_blocks_dummy_readonly_exec_and_plans_traversal() -> Result<()
                     .send(Command::Answer {
                         question: id,
                         choice: 0,
+                        edited_args: None,
                     })
                     .await;
             }
@@ -580,6 +581,7 @@ async fn code_hand_blocks_dummy_readonly_exec_and_plans_traversal() -> Result<()
                     .send(Command::Answer {
                         question: id,
                         choice: 0,
+                        edited_args: None,
                     })
                     .await;
             }
@@ -783,6 +785,7 @@ async fn sensitive_read_paths_unbypassable_by_rules_allowlist_and_allow_mode() -
                                 .send(Command::Answer {
                                     question: id.clone(),
                                     choice: answer_choice,
+                                    edited_args: None,
                                 })
                                 .await;
                         }
@@ -1074,6 +1077,7 @@ async fn tainted_egress_escalates_web_fetch_even_in_allow_mode() -> Result<(), S
                                 .send(Command::Answer {
                                     question: id.clone(),
                                     choice,
+                                    edited_args: None,
                                 })
                                 .await;
                         }

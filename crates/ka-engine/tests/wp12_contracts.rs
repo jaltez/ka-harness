@@ -215,6 +215,7 @@ async fn run_turn(voice: &mut Voice, prompt: &str) -> Vec<Event> {
                             .send(Command::Answer {
                                 question: id.clone(),
                                 choice: 0,
+                                edited_args: None,
                             })
                             .await
                             .ok();

@@ -2807,6 +2807,7 @@ mod tests {
                 text: "Deploy with AKIAIOSFODNN7EXAMPLE?".into(),
                 options: vec!["yes".into(), "no".into()],
                 detail: None,
+                args: None,
             }],
         });
         exp.on_event(&Event::Note {
@@ -2856,6 +2857,7 @@ mod tests {
                 text: "Still there?".into(),
                 options: Vec::new(),
                 detail: None,
+                args: None,
             }],
         });
         exp.close_dangling_and_session();
@@ -2918,6 +2920,7 @@ mod tests {
                 text: "SECRET_QUESTION_4242".into(),
                 options: vec!["yes".into()],
                 detail: None,
+                args: None,
             }],
         });
         exp.on_event(&Event::TurnFinished {

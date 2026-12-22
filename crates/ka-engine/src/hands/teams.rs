@@ -709,6 +709,7 @@ async fn watch_member(
                             .send(ka_protocol::Command::Answer {
                                 question: id,
                                 choice,
+                                edited_args: None,
                             })
                             .await;
                     });
@@ -1038,6 +1039,7 @@ mod tests {
                 text: String::new(),
                 options: options.iter().map(|o| o.to_string()).collect(),
                 detail: None,
+                args: None,
             }]
         };
         assert_eq!(

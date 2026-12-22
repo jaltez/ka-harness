@@ -86,7 +86,12 @@ defaulting.
 - `POST /sessions/{id}/answer` `{"id":"<ask id>","choice":<usize>}` (or
   `{"id":...,"answer":"<label>"}`) → resolves the pending `ask`; 409 when
   nothing is pending or the id is stale, 400 for an out-of-bounds choice or
-  unknown answer. `POST /sessions/{id}/steer` `{"text":...}` queues a steer
+  unknown answer. A pending ask's questions carry the tool call's arguments
+  as `args`; an approving answer may add `"edited_args": {...}` (a JSON
+  object) to run the call with edited arguments instead — the engine
+  re-validates them fail-closed (hardstops, protected paths, deny rules,
+  task contracts, sandbox grants) and remembers nothing from an edited
+  approval. `POST /sessions/{id}/steer` `{"text":...}` queues a steer
   for the next tool-batch boundary; `POST /sessions/{id}/abort` aborts the
   turn; `DELETE /sessions/{id}` retires an idle session (409 while a turn
   runs).
