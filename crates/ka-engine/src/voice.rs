@@ -20050,6 +20050,9 @@ mod wp04b_voice_tests {
     /// grants it needs: one that writes outside the policy was never in
     /// the ask the user answered, so it is refused rather than run
     /// under grants nobody approved.
+    /// Unix-only: Windows has no OS sandbox backend, so `Policy::fs`
+    /// fails closed before the permission ask is posed.
+    #[cfg(unix)]
     #[tokio::test]
     async fn edited_command_needing_an_unapproved_sandbox_grant_is_refused() {
         let dir = tmp_ws("edit-grant");

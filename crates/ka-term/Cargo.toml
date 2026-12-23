@@ -24,6 +24,8 @@ unicode-width = { workspace = true }
 # in the binary graph through ka-engine.
 serde_json = { workspace = true }
 flate2 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
 # WP-14: the terminal-background probe (OSC 11) waits on /dev/tty with a
 # deadline through rustix's safe `poll` (crossterm already links rustix).
 rustix = { workspace = true, features = ["event", "fs"] }
