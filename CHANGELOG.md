@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.16.1 — 2026-12-23
+
+### Fixed
+- **Windows CI portability**: gated `edited_command_needing_an_unapproved_sandbox_grant_is_refused` on `cfg(unix)` (Windows has no OS sandbox backend so `Policy::fs` fails closed before the permission ask is posed) and scoped `ka-term`'s `rustix` dependency to `[target.'cfg(unix)'.dependencies]` (matching its `#[cfg(unix)]` `OSC 11` `/dev/tty` probe).
+
 ## 0.16.0 — 2026-12-23
 
 ### Features
