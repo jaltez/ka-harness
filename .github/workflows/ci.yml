@@ -91,36 +91,129 @@ jobs:
       # the full gate runs on the release machine before tagging
       - run: cargo run -p xtask --quiet -- bench --quick --bin target/x86_64-unknown-linux-musl/release/ka
 
-  release:
+  release-build:
     needs: [check, test, cross-platform, musl, bench]
+    if: startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: ka
+            musl: true
+            smoke: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin: ka
+            musl: true
+            smoke: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: ka
+            musl: false
+            smoke: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: ka
+            musl: false
+            smoke: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: ka.exe
+            musl: false
+            smoke: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl-tools
+        if: matrix.musl
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build (pubkey embedded for ka update verification)
+        shell: bash
+        env:
+          KA_PUBKEY: ${{ secrets.KA_PUBKEY }}
+        run: cargo build -p ka-harness --release --target ${{ matrix.target }}
+      - name: Static link check (musl)
+        if: matrix.musl
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          file "$bin" | grep -Eq 'statically linked|static-pie linked'
+          if readelf -d "$bin" | grep -q NEEDED; then
+            echo "shared-library dependency found:"; readelf -d "$bin" | grep NEEDED; exit 1
+          fi
+      - name: Smoke check
+        if: matrix.smoke
+        shell: bash
+        env:
+          KA_DATA_DIR: ${{ runner.temp }}/ka-release-data
+          XDG_CONFIG_HOME: ${{ runner.temp }}/ka-release-config
+        run: |
+          "target/${{ matrix.target }}/release/${{ matrix.bin }}" --version
+          "target/${{ matrix.target }}/release/${{ matrix.bin }}" doctor < /dev/null
+      - name: Size gate (footprint contract, stripped musl binary, 10 MB max)
+        if: matrix.musl
+        shell: bash
+        run: cargo run -p xtask --quiet -- size --bin "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+      - name: Package & checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ "${{ matrix.archive }}" = "tar.gz" ]; then
+            art="ka-${{ matrix.target }}.tar.gz"
+            tar czf "dist/$art" -C "target/${{ matrix.target }}/release" "${{ matrix.bin }}"
+          else
+            art="ka-${{ matrix.target }}.zip"
+            powershell -NoProfile -Command "Compress-Archive -Path 'target/${{ matrix.target }}/release/${{ matrix.bin }}' -DestinationPath 'dist/$art' -Force"
+          fi
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$art" > "${art}.sha256"
+            else
+              shasum -a 256 "$art" > "${art}.sha256"
+            fi
+          )
+      - name: Sign
+        shell: bash
+        env:
+          KA_SIGNING_KEY: ${{ secrets.KA_SIGNING_KEY }}
+        run: cargo run -p xtask --quiet -- sign "dist/ka-${{ matrix.target }}.${{ matrix.archive }}"
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [release-build]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
         with:
-          targets: x86_64-unknown-linux-musl
-      - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build (pubkey embedded for ka update verification)
-        env:
-          KA_PUBKEY: ${{ secrets.KA_PUBKEY }}
-        run: cargo build -p ka-harness --release --target x86_64-unknown-linux-musl
-      - name: Size gate (footprint contract, stripped musl binary, 10 MB max)
-        run: cargo run -p xtask --quiet -- size --bin target/x86_64-unknown-linux-musl/release/ka
-      - name: Package
-        run: |
-          tar czf ka-x86_64-unknown-linux-musl.tar.gz -C target/x86_64-unknown-linux-musl/release ka
-          sha256sum ka-x86_64-unknown-linux-musl.tar.gz > ka-x86_64-unknown-linux-musl.tar.gz.sha256
-      - name: Sign
-        env:
-          KA_SIGNING_KEY: ${{ secrets.KA_SIGNING_KEY }}
-        run: cargo run -p xtask --quiet -- sign ka-x86_64-unknown-linux-musl.tar.gz
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: Verify artifact inventory
+        run: ls -la dist
       - name: Publish
         uses: softprops/action-gh-release@v3
         with:
-          files: |
-            ka-x86_64-unknown-linux-musl.tar.gz
-            ka-x86_64-unknown-linux-musl.tar.gz.sig
-            ka-x86_64-unknown-linux-musl.tar.gz.sha256
+          generate_release_notes: true
+          files: dist/*
