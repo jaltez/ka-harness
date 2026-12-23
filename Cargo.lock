@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "ka-dialect"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "flate2",
  "futures-util",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "ka-engine"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "flate2",
  "getrandom 0.3.4",
@@ -1111,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "ka-harness"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "clap",
  "ed25519-dalek",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "ka-index"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "ka-strand",
  "rusqlite",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "ka-passport"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "getrandom 0.3.4",
  "ka-dialect",
@@ -1161,7 +1161,7 @@ dependencies = [
 
 [[package]]
 name = "ka-protocol"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "schemars",
  "serde",
@@ -1170,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "ka-sandbox"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "landlock",
  "serde",
@@ -1179,7 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "ka-strand"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "ka-protocol",
  "serde",
@@ -1188,7 +1188,7 @@ dependencies = [
 
 [[package]]
 name = "ka-term"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "crossterm",
  "flate2",
@@ -2735,7 +2735,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.15.2"
+version = "0.16.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.3.4",

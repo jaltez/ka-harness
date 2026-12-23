@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.16.0 — 2026-12-23
+
+### Features
+- **Inline terminal image previews (Kitty, iTerm2, Sixel)**: pure-Rust encoders (zero new dependencies; PNG decoding via `flate2` for Sixel) with `[tui] image_preview = "auto" | "kitty" | "iterm2" | "sixel" | "off"`, `/image preview [N]`, and clean fallback in `plain` mode.
+- **Auto light/dark theme detection (`OSC 11` + `COLORFGBG`)**: instant 0-ms `COLORFGBG` startup detection plus non-blocking post-first-frame `OSC 11` background probing for `[tui] theme = "auto"` and `/theme auto` (switching between `essence-dark` and `essence-light` with zero cold-start `ready_ms` penalty).
+- **Live argument editing in the `Ask` modal**: additive `AskQuestion.args` and `Command::Answer.edited_args` wire fields (also accepted by `ka serve` `POST /sessions/{id}/answer`), inline JSON editor (`e`) with live validation in `ka-term`, and fail-closed re-validation in `ka-engine` against `hardstop()`, `protected::reason`, `deny` rules, `TaskContract`, and sandbox policy (applied one-shot without widening persistent `always` rules).
+- **Pure-Rust rich readers for `.xlsx`, `.docx`, and `.sqlite`/`.sqlite3`/`.db`**: `read` semantically extracts multi-sheet OOXML workbooks (`sharedStrings`, `inlineStr`, formulas, sparse columns), Word documents (headings, paragraphs, lists, tables, footnotes/endnotes), and SQLite 3 databases (read-only binary header + B-tree traversal of `sqlite_schema` DDL, row counts, and up to 5 sample rows with `<blob N bytes>` redaction — zero SQL execution, zero new dependencies, 16 MiB OOXML decompression cap, `offset`/`limit` and `spill://` support, never minted into the edit ledger).
+- **Multi-platform signed CI releases**: tagged releases now build, smoke-check, sign (`KA_SIGNING_KEY`), and publish `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, and `x86_64-pc-windows-msvc` artifacts atomically.
 
 ### Fixed
 - **`ka --version` names the commit it was built from**: the build script now follows `.git/refs`, so a new commit on the same branch reaches the next build — it watched `.git/HEAD` alone, which a commit does not touch. The package version and `KA_PUBKEY` are declared inputs of the stamp too.
